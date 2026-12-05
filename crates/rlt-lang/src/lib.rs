@@ -979,7 +979,21 @@ pub static ES: LangConfig = LangConfig {
     sentence_start_lowercase: false,
     word_tokenizer: WordTokenizer::Generic,
     word_tagger: WordTagger::Lookup,
-    synth: None,
+    // `SpanishSynthesizer` (LT v6.8, `languagetool-language-modules/es/.../synthesis/es/
+    // SpanishSynthesizer.java`): `BaseSynthesizer` over `es-ES_synth.dict` and `es-ES_tags.txt`
+    // from the POS-dict jar. No case guard and no forbidden forms: it does not override `lookup`.
+    synth: Some(SynthConfig {
+        jar_dict_path: "org/languagetool/resource/es/es-ES_synth.dict",
+        jar_info_path: "org/languagetool/resource/es/es-ES_synth.info",
+        jar_tags_path: "org/languagetool/resource/es/es-ES_tags.txt",
+        policy: SynthPolicy {
+            keep_case_class: false,
+            case_exempt_lemmas: &[],
+            forbidden_forms: &[],
+            drop_apostrophe_initial: false,
+            compound_forms: false,
+        },
+    }),
 };
 
 /// Italian — Romance, but the **first FSA5** language: `italian.dict` ships in the LT repo in the older
