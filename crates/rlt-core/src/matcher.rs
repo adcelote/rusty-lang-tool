@@ -702,6 +702,15 @@ impl IrMatcher {
             )
         };
         if let Some(end) = matched {
+            if !unifications_hold(
+                &rule.unifications,
+                &rule.elements,
+                ctx.tokens,
+                &bufs.scratch.captures,
+                synth,
+            ) {
+                return;
+            }
             if suppressed(rule, ctx.tokens, start, end, synth, &mut bufs.anti_scratch) {
                 return;
             }
@@ -1007,6 +1016,16 @@ impl GrammarChecker for IrMatcher {
     }
 }
 
+/// A compiled `<unify>` block: the element range, any `<unify-ignore>` elements inside it,
+/// negation flag, and per-feature equivalence token matchers.
+struct CompiledUnifyBlock {
+    elem_start: usize,
+    elem_end: usize,
+    ignored: Vec<usize>,
+    negate: bool,
+    features: Vec<Vec<TokenMatcher>>,
+}
+
 /// A compiled rule: pattern elements, the marker element-range, correction templates, and the
 /// antipatterns that suppress it.
 struct CompiledRule {
@@ -1034,6 +1053,7 @@ struct CompiledRule {
     message: String,
     elements: Vec<Elem>,
     marker: Option<(usize, usize)>,
+    unifications: Vec<CompiledUnifyBlock>,
     /// Indexed like the IR rule's suggestions; `None` where a template cannot render.
     suggestions: Vec<Option<CompiledSuggestion>>,
     /// Antipattern element sequences; if any matches overlapping the rule's match, suppress it.
@@ -1852,24 +1872,7 @@ fn compile_rule(r: &Rule, synthesis: bool) -> Option<CompiledRule> {
     } else {
         compile_suggestions(&r.suggestions, synthesis)?
     };
-    let mut elements = Vec::new();
-    let mut marker_start = None;
-    let mut marker = None;
-    for c in &r.pattern {
-        match c {
-            Construct::MarkerStart => marker_start = Some(elements.len()),
-            Construct::MarkerEnd => marker = marker_start.map(|s| (s, elements.len())),
-            Construct::Token(_) | Construct::RefToken(_) | Construct::Or(_) | Construct::And(_) => {
-                elements.push(compile_construct(c)?);
-            }
-            Construct::Opaque { .. } => {} // compiled above
-            // Unsupported (and any future construct) can't be matched faithfully — skip.
-            _ => return None,
-        }
-    }
-    if elements.is_empty() {
-        return None;
-    }
+    let (elements, marker, unifications) = compile_pattern_constructs(&r.pattern, true)?;
     // Compile antipatterns; drop (rather than skip the rule for) any that cannot be matched —
     // a missing antipattern only costs precision, whereas dropping the rule costs recall.
     let antipatterns = r
@@ -1891,6 +1894,7 @@ fn compile_rule(r: &Rule, synthesis: bool) -> Option<CompiledRule> {
         message: r.message.clone(),
         elements,
         marker,
+        unifications,
         suggestions,
         antipatterns,
         adjust_case: preserves_case(&r.suggestions),
@@ -2245,32 +2249,112 @@ fn dedup_suggestions<'a>(rendered: impl Iterator<Item = (&'a [String], bool)>) -
 
 struct CompiledAntiPattern {
     elements: Vec<Elem>,
+    unifications: Vec<CompiledUnifyBlock>,
     is_fixed_linear: bool,
 }
 
+/// Compile a construct list (antipattern body) into matchable elements and `<unify>` blocks;
+/// `None` if it contains an unsupported construct or an uncompilable regex (so it cannot
+/// suppress). Markers are ignored.
 fn compile_antipattern(constructs: &[Construct]) -> Option<CompiledAntiPattern> {
-    let elements = compile_elements(constructs)?;
+    let (elements, _, unifications) = compile_pattern_constructs(constructs, false)?;
     let is_fixed_linear = elements_fixed_linear(&elements);
     Some(CompiledAntiPattern {
         elements,
+        unifications,
         is_fixed_linear,
     })
 }
 
-/// Compile a construct list (antipattern body) into matchable elements; `None` if it contains an
-/// unsupported construct or an uncompilable regex (so it cannot suppress). Markers are ignored.
-fn compile_elements(constructs: &[Construct]) -> Option<Vec<Elem>> {
+struct UnifyFrame {
+    elem_start: usize,
+    negate: bool,
+    features: Vec<Vec<TokenMatcher>>,
+    ignored: Vec<usize>,
+}
+
+type CompiledPatternParts = (Vec<Elem>, Option<(usize, usize)>, Vec<CompiledUnifyBlock>);
+
+/// Compile a construct sequence (a rule's pattern, a disambig pattern, or an antipattern) into
+/// matchable elements, optional `<marker>` range, and `<unify>` blocks.
+fn compile_pattern_constructs(
+    constructs: &[Construct],
+    allow_opaque: bool,
+) -> Option<CompiledPatternParts> {
     let mut elements = Vec::new();
+    let mut marker_start = None;
+    let mut marker = None;
+    let mut unify_stack: Vec<UnifyFrame> = Vec::new();
+    let mut unifications = Vec::new();
+    let mut ignore_depth = 0usize;
+
     for c in constructs {
         match c {
-            Construct::Token(_) | Construct::RefToken(_) | Construct::Or(_) | Construct::And(_) => {
-                elements.push(compile_construct(c)?);
+            Construct::MarkerStart => marker_start = Some(elements.len()),
+            Construct::MarkerEnd => marker = marker_start.map(|s| (s, elements.len())),
+            Construct::UnifyStart { negate, features } => {
+                if features.is_empty() {
+                    return None;
+                }
+                let mut compiled_feats = Vec::with_capacity(features.len());
+                let mut total = 1usize;
+                for f in features {
+                    let equivs: Vec<TokenMatcher> = f
+                        .equivalences
+                        .iter()
+                        .map(|(_, tp)| compile_token(tp))
+                        .collect::<Option<_>>()?;
+                    if equivs.is_empty() {
+                        return None;
+                    }
+                    total = total.checked_mul(equivs.len())?;
+                    compiled_feats.push(equivs);
+                }
+                if total > 4096 {
+                    return None;
+                }
+                unify_stack.push(UnifyFrame {
+                    elem_start: elements.len(),
+                    negate: *negate,
+                    features: compiled_feats,
+                    ignored: Vec::new(),
+                });
             }
-            Construct::MarkerStart | Construct::MarkerEnd => {}
+            Construct::UnifyEnd => {
+                let frame = unify_stack.pop()?;
+                unifications.push(CompiledUnifyBlock {
+                    elem_start: frame.elem_start,
+                    elem_end: elements.len(),
+                    ignored: frame.ignored,
+                    negate: frame.negate,
+                    features: frame.features,
+                });
+            }
+            Construct::UnifyIgnoreStart => ignore_depth += 1,
+            Construct::UnifyIgnoreEnd => ignore_depth = ignore_depth.saturating_sub(1),
+            Construct::Token(_) | Construct::RefToken(_) | Construct::Or(_) | Construct::And(_) => {
+                let elem_idx = elements.len();
+                elements.push(compile_construct(c)?);
+                if ignore_depth > 0 {
+                    for frame in &mut unify_stack {
+                        frame.ignored.push(elem_idx);
+                    }
+                }
+            }
+            Construct::Opaque { .. } if allow_opaque => {}
             _ => return None,
         }
     }
-    (!elements.is_empty()).then_some(elements)
+    if !unify_stack.is_empty() || elements.is_empty() {
+        return None;
+    }
+    Some((elements, marker, unifications))
+}
+
+/// Compile a construct list (antipattern body) into a [`CompiledPattern`]; `None` if it contains
+/// an unsupported construct or an uncompilable regex (so it cannot suppress).
+fn compile_elements(constructs: &[Construct]) -> Option<Vec<Elem>> {
+    compile_pattern_constructs(constructs, false).map(|(elements, _, _)| elements)
 }
 
 /// Compile a single-position construct (`<token>`/`<or>`/`<and>`) into an [`Elem`]; `None` if a
@@ -3378,6 +3462,19 @@ impl Readings {
 }
 
 impl Matcher {
+    /// Whether a single reading POS `tag` qualifies for unification under this element matcher,
+    /// mirroring LT's `AbstractPatternRulePerformer.testAllReadings`. For `<and>`, only the primary
+    /// element (`ms[0]`) gates which readings enter the unifier.
+    fn qualifies_tag(&self, tag: &str, tokens: &[Token], k: usize, ctx: &RefCtx<'_>) -> bool {
+        match self {
+            Matcher::One(m) => m.qualifies_tag(tag),
+            Matcher::Or(ms) => ms
+                .iter()
+                .any(|m| m.matches(tokens, k, ctx) && m.qualifies_tag(tag)),
+            Matcher::And(ms) => ms.first().is_none_or(|m| m.qualifies_tag(tag)),
+        }
+    }
+
     /// `scope="next"` exceptions of every constraint in this position, tested against `token`.
     fn blocks_next(&self, tokens: &[Token], k: usize, readings: Readings) -> bool {
         match self {
@@ -3390,6 +3487,55 @@ impl Matcher {
 }
 
 impl TokenMatcher {
+    /// Whether POS `tag` passes this matcher's `postag`/`negate_pos` filter.
+    fn qualifies_tag(&self, tag: &str) -> bool {
+        match &self.postag {
+            None => !self.negate_pos,
+            Some(p) => p.matches(tag) != self.negate_pos,
+        }
+    }
+
+    /// Whether this matcher accepts a single reading `(token, tag)` (used for unification
+    /// equivalences), checking text, single POS tag, and `Current`-scope exceptions.
+    fn matches_reading(&self, token: &Token, tag: Option<&str>) -> bool {
+        if !self.chunk_holds(token) {
+            return false;
+        }
+        let check_tag = || match &self.postag {
+            None => !self.negate_pos,
+            Some(_) if tag.is_none() => self.negate_pos,
+            Some(p) => tag.is_some_and(|t| p.matches(t) != self.negate_pos),
+        };
+        let check_text = || {
+            let surface = std::slice::from_ref(&token.text);
+            let subjects = if self.inflected && !token.lemmas.is_empty() {
+                token.lemmas.as_slice()
+            } else {
+                surface
+            };
+            match &self.text {
+                None => !self.negate,
+                Some(TextMatch::BackRef(_)) => false,
+                Some(tm) => subjects.iter().any(|s| tm.matches_subject(s) != self.negate),
+            }
+        };
+        let cheap_tag_first = self.postag.as_ref().is_some_and(TagMatch::is_cheap)
+            && self.text.as_ref().is_some_and(TextMatch::is_expensive);
+        #[allow(clippy::if_same_then_else)] // short-circuits cheap tag check before regex text check
+        let ok = if cheap_tag_first {
+            check_tag() && check_text()
+        } else {
+            check_text() && check_tag()
+        };
+        if !ok {
+            return false;
+        }
+        !self
+            .exceptions
+            .iter()
+            .any(|e| e.scope == ExceptionScope::Current && e.matches_reading(token, tag))
+    }
+
     /// Whether this matcher accepts `tokens[k]` (applying the spacebefore constraint, negation, and
     /// exceptions).
     fn matches(&self, tokens: &[Token], k: usize, ctx: &RefCtx<'_>) -> bool {
@@ -3916,6 +4062,220 @@ fn match_elements_inner(
     None
 }
 
+/// Whether every `<unify>` block in `blocks` is satisfied for the captured tokens.
+fn unifications_hold(
+    blocks: &[CompiledUnifyBlock],
+    elements: &[Elem],
+    tokens: &[Token],
+    captures: &[Option<(usize, usize)>],
+    synth: Option<&dyn Synthesizer>,
+) -> bool {
+    blocks
+        .iter()
+        .all(|b| check_unification(b, elements, tokens, captures, synth))
+}
+
+fn check_unification(
+    block: &CompiledUnifyBlock,
+    elements: &[Elem],
+    tokens: &[Token],
+    captures: &[Option<(usize, usize)>],
+    synth: Option<&dyn Synthesizer>,
+) -> bool {
+    let mut tok_pairs: Vec<(usize, usize)> = Vec::new();
+    for (ei, cap) in captures
+        .iter()
+        .enumerate()
+        .take(block.elem_end)
+        .skip(block.elem_start)
+    {
+        if block.ignored.contains(&ei) {
+            continue;
+        }
+        if let Some((ts, te)) = *cap {
+            for k in ts..te {
+                tok_pairs.push((ei, k));
+            }
+        }
+    }
+    if tok_pairs.is_empty() {
+        return true;
+    }
+    if tok_pairs.len() == 1 {
+        return !block.negate;
+    }
+    let total: usize = block.features.iter().map(Vec::len).product();
+    let unified = if total <= 64 {
+        check_unification_u64(block, elements, tokens, captures, synth, &tok_pairs, total)
+    } else {
+        check_unification_wide(block, elements, tokens, captures, synth, &tok_pairs, total)
+    };
+    unified != block.negate
+}
+
+fn reading_tuple_mask_u64(block: &CompiledUnifyBlock, token: &Token, tag: Option<&str>) -> u64 {
+    let mut r_mask = 1u64;
+    let mut stride = 1usize;
+    for equivs in &block.features {
+        let mut f_bits = 0u64;
+        for (e, eq_matcher) in equivs.iter().enumerate() {
+            if eq_matcher.matches_reading(token, tag) {
+                f_bits |= 1u64 << e;
+            }
+        }
+        if f_bits == 0 {
+            return 0;
+        }
+        let mut next = 0u64;
+        for e in 0..equivs.len() {
+            if (f_bits & (1u64 << e)) != 0 {
+                next |= r_mask << (e * stride);
+            }
+        }
+        r_mask = next;
+        stride *= equivs.len();
+    }
+    r_mask
+}
+
+fn check_unification_u64(
+    block: &CompiledUnifyBlock,
+    elements: &[Elem],
+    tokens: &[Token],
+    captures: &[Option<(usize, usize)>],
+    synth: Option<&dyn Synthesizer>,
+    tok_pairs: &[(usize, usize)],
+    total: usize,
+) -> bool {
+    let mut common = if total == 64 {
+        u64::MAX
+    } else {
+        (1u64 << total) - 1
+    };
+    for &(ei, k) in tok_pairs {
+        let ctx = RefCtx {
+            first: if elements[ei].has_ref {
+                captures[..ei].iter().flatten().next().map(|c| c.0)
+            } else {
+                None
+            },
+            synth,
+        };
+        let token = &tokens[k];
+        let mut tok_mask = 0u64;
+        if token.tags.is_empty() {
+            tok_mask |= reading_tuple_mask_u64(block, token, None);
+        } else {
+            for t in &token.tags {
+                if elements[ei].matcher.qualifies_tag(t, tokens, k, &ctx) {
+                    tok_mask |= reading_tuple_mask_u64(block, token, Some(t.as_str()));
+                }
+            }
+        }
+        common &= tok_mask;
+        if common == 0 {
+            return false;
+        }
+    }
+    common != 0
+}
+
+fn check_unification_wide(
+    block: &CompiledUnifyBlock,
+    elements: &[Elem],
+    tokens: &[Token],
+    captures: &[Option<(usize, usize)>],
+    synth: Option<&dyn Synthesizer>,
+    tok_pairs: &[(usize, usize)],
+    total: usize,
+) -> bool {
+    let words = total.div_ceil(64);
+    let mut common = vec![u64::MAX; words];
+    let rem = total % 64;
+    if rem != 0 {
+        common[words - 1] = (1u64 << rem) - 1;
+    }
+    let mut r_mask = vec![0u64; words];
+    let mut next_mask = vec![0u64; words];
+    let mut tok_mask = vec![0u64; words];
+
+    for &(ei, k) in tok_pairs {
+        let ctx = RefCtx {
+            first: if elements[ei].has_ref {
+                captures[..ei].iter().flatten().next().map(|c| c.0)
+            } else {
+                None
+            },
+            synth,
+        };
+        let token = &tokens[k];
+        tok_mask.fill(0);
+        let accum_reading = |tag: Option<&str>,
+                             r_mask: &mut [u64],
+                             next_mask: &mut [u64],
+                             tok_mask: &mut [u64]| {
+            r_mask.fill(0);
+            r_mask[0] = 1;
+            let mut cur_max_idx = 0usize;
+            let mut stride = 1usize;
+            for equivs in &block.features {
+                next_mask.fill(0);
+                let mut any = false;
+                for (e, eq_matcher) in equivs.iter().enumerate() {
+                    if !eq_matcher.matches_reading(token, tag) {
+                        continue;
+                    }
+                    any = true;
+                    let shift = e * stride;
+                    let cur_words = (cur_max_idx / 64) + 1;
+                    let w_shift = shift / 64;
+                    let b_shift = shift % 64;
+                    for wi in 0..cur_words {
+                        let val = r_mask[wi];
+                        if val == 0 {
+                            continue;
+                        }
+                        if wi + w_shift < next_mask.len() {
+                            next_mask[wi + w_shift] |= val << b_shift;
+                        }
+                        if b_shift != 0 && wi + w_shift + 1 < next_mask.len() {
+                            next_mask[wi + w_shift + 1] |= val >> (64 - b_shift);
+                        }
+                    }
+                }
+                if !any {
+                    return;
+                }
+                r_mask.copy_from_slice(next_mask);
+                cur_max_idx = (cur_max_idx + 1) * equivs.len() - 1;
+                stride *= equivs.len();
+            }
+            for (tm, rm) in tok_mask.iter_mut().zip(r_mask.iter()) {
+                *tm |= *rm;
+            }
+        };
+
+        if token.tags.is_empty() {
+            accum_reading(None, &mut r_mask, &mut next_mask, &mut tok_mask);
+        } else {
+            for t in &token.tags {
+                if elements[ei].matcher.qualifies_tag(t, tokens, k, &ctx) {
+                    accum_reading(Some(t.as_str()), &mut r_mask, &mut next_mask, &mut tok_mask);
+                }
+            }
+        }
+        let mut non_zero = false;
+        for (c, tm) in common.iter_mut().zip(tok_mask.iter()) {
+            *c &= *tm;
+            non_zero |= *c != 0;
+        }
+        if !non_zero {
+            return false;
+        }
+    }
+    common.iter().any(|&w| w != 0)
+}
+
 /// Whether any of `antipatterns` matches a token range overlapping `[start, end)` — the LT suppression
 /// rule, shared by the grammar matcher and the disambiguator.
 fn antipatterns_suppress(
@@ -3949,7 +4309,16 @@ fn antipatterns_suppress(
                 scratch.reset(&ap.elements, tokens, from);
                 match_elements_inner(&ap.elements, 0, tokens, from, scratch, synth, false)
             };
-            matches!(stop, Some(stop) if stop > from && start < stop)
+            match stop {
+                Some(stop) if stop > from && start < stop => unifications_hold(
+                    &ap.unifications,
+                    &ap.elements,
+                    tokens,
+                    &scratch.captures,
+                    synth,
+                ),
+                _ => false,
+            }
         })
     })
 }
@@ -4523,6 +4892,8 @@ struct CompiledDisambig {
     /// Cached element-0 immutable text regex: `(re_id, negate, is_sole_first_test)`.
     first_text_re: Option<(usize, bool, bool)>,
     marker: Option<(usize, usize)>,
+    /// The pattern's `<unify>` blocks, checked on every match.
+    unifications: Vec<CompiledUnifyBlock>,
     /// The antipatterns, those without `chunk`/`chunk_re` constraints first.
     antipatterns: Vec<CompiledAntiPattern>,
     /// How many of `antipatterns` have no chunk constraint: the ones that apply to a sentence
@@ -4821,6 +5192,7 @@ fn match_disambig_at(
         })
     };
     if end <= ti
+        || !unifications_hold(&rule.unifications, &rule.elements, tokens, &scratch.captures, None)
         || antipatterns_suppress(antipatterns, tokens, ti, end, None, anti_scratch)
         || rejected()
     {
@@ -4967,26 +5339,13 @@ fn apply_action(action: &CompiledAction, token: &mut Token) {
 /// contains an unmatchable construct.
 fn compile_disambig(r: &DisambigRule) -> Option<CompiledDisambig> {
     let action = compile_action(&r.action)?;
+    let (elements, marker, unifications) = compile_pattern_constructs(&r.pattern, true)?;
+    // A filter not ported leaves the rule inert rather than applying it unfiltered.
     let mut filter = None;
-    let mut elements = Vec::new();
-    let mut marker_start = None;
-    let mut marker = None;
     for c in &r.pattern {
-        match c {
-            Construct::MarkerStart => marker_start = Some(elements.len()),
-            Construct::MarkerEnd => marker = marker_start.map(|s| (s, elements.len())),
-            Construct::Token(_) | Construct::RefToken(_) | Construct::Or(_) | Construct::And(_) => {
-                elements.push(compile_construct(c)?);
-            }
-            // A filter not ported leaves the rule inert rather than applying it unfiltered.
-            Construct::Opaque { class, args } => {
-                filter = Some(DisambigFilter::compile(class, args)?);
-            }
-            _ => return None,
+        if let Construct::Opaque { class, args } = c {
+            filter = Some(DisambigFilter::compile(class, args)?);
         }
-    }
-    if elements.is_empty() {
-        return None;
     }
     // Drop (don't skip the rule for) any antipattern with an unmatchable construct — a missing
     // antipattern only costs precision, same policy as the grammar matcher.
@@ -5015,6 +5374,7 @@ fn compile_disambig(r: &DisambigRule) -> Option<CompiledDisambig> {
         first_text_re: None,
         elements,
         marker,
+        unifications,
         antipatterns,
         chunk_free_antipatterns,
         needs_chunks: uses_chunks(&r.pattern),

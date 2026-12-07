@@ -637,6 +637,21 @@ pub enum Construct {
     MarkerStart,
     /// Closing boundary of a `<marker>`. See [`Construct::MarkerStart`].
     MarkerEnd,
+    /// Opening boundary of a `<unify>…</unify>` feature-agreement block. All elements between this
+    /// and [`Construct::UnifyEnd`] (except those inside [`Construct::UnifyIgnoreStart`]..
+    /// [`Construct::UnifyIgnoreEnd`]) must agree on the listed features unless `negate` is true.
+    UnifyStart {
+        /// `negate="yes"`: the rule matches only when unification FAILS across the tokens.
+        negate: bool,
+        /// Features to unify, each carrying its equivalence `(type, TokenPat)` pairs.
+        features: Vec<UnifyFeatureDef>,
+    },
+    /// Closing boundary of a `<unify>` block.
+    UnifyEnd,
+    /// Opening boundary of a `<unify-ignore>` neutral span inside `<unify>`.
+    UnifyIgnoreStart,
+    /// Closing boundary of a `<unify-ignore>` span.
+    UnifyIgnoreEnd,
     /// A rule-level `<regexp>`: the whole rule matches a regex over the sentence text (rather than
     /// the token sequence). `mark` is the 1-based capture group delimiting the error span (the whole
     /// match when `None`); suggestions reference capture groups by `\N`.
@@ -649,7 +664,7 @@ pub enum Construct {
         case_sensitive: bool,
     },
     /// A structurally-recognized construct whose matching semantics are not yet lowered
-    /// (`<unify>`, `<phraseref>` to an undefined phrase). The `kind` is the LT element name,
+    /// (`<phraseref>` to an undefined phrase). The `kind` is the LT element name,
     /// preserved so coverage gaps are named rather than silent.
     Unsupported {
         /// The LT element name this stands in for.
@@ -663,6 +678,17 @@ pub enum Construct {
         /// Raw, un-interpreted `args` attribute, preserved verbatim for a future shim.
         args: String,
     },
+}
+
+/// One `<feature id="…">` inside a [`Construct::UnifyStart`] block, carrying its resolved
+/// `<equivalence>` token patterns from the grammar's top-level `<unification>` definitions.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct UnifyFeatureDef {
+    /// Feature name (e.g. `"numero"`, `"genero"`).
+    pub feature: String,
+    /// `(type_name, TokenPat)` pairs to test for this feature.
+    pub equivalences: Vec<(String, TokenPat)>,
 }
 
 impl Construct {

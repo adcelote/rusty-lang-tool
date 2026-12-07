@@ -23,6 +23,7 @@ pub use disambig::{
 };
 pub use rlt_morfologik::{DictMeta, Encoder, parse_info, read_triples};
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -30,7 +31,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use rlt_ir::{
     BackRef, BackRefSynth, Case, ChunkPat, Construct, ExceptionPat, ExceptionScope, RefToken, Rule,
-    SugPart, Suggestion, TokenPat,
+    SugPart, Suggestion, TokenPat, UnifyFeatureDef,
 };
 use xsd_parser_types::quick_xml::{DeserializeSync, SliceReader, XmlReader};
 
@@ -390,6 +391,8 @@ pub struct Example {
 /// Returns an error if the grammar file is missing or fails to parse.
 pub fn extract_examples(grammar_path: &Path) -> Result<Vec<Example>> {
     let doc = parse_grammar(grammar_path)?;
+    let unifications = collect_unifications(&doc);
+    let phrases = collect_phrases(&doc, &unifications);
     let mut out = Vec::new();
     // Walks rules exactly like `lower_document`, so `rule_index` lines up with the artifact.
     let mut rule_index = 0;
@@ -408,11 +411,13 @@ pub fn extract_examples(grammar_path: &Path) -> Result<Vec<Example>> {
                         full_id: format!("{}[1]", r.id.as_deref().unwrap_or("<anon>")),
                     };
                     collect_examples(r, None, &owner, &mut out);
-                    rule_index += 1;
+                    rule_index += lower_rule(r, None, &[], &phrases, &unifications).len();
                 }
                 rules::CategoryElementTypeContent::Rulegroup(g)
                     if group_enabled(g.default.as_ref()) =>
                 {
+                    // Group-level antipatterns aren't needed to count emitted rule variants,
+                    // because only `<pattern>` `<phraseref>` expansion duplicates rules.
                     // LT numbers group members by position, disabled ones included.
                     for (n, r) in g.rule.iter().enumerate() {
                         if !rule_enabled(r.default.as_ref()) {
@@ -423,7 +428,8 @@ pub fn extract_examples(grammar_path: &Path) -> Result<Vec<Example>> {
                             full_id: format!("{}[{}]", g.id, n + 1),
                         };
                         collect_examples(r, Some(&g.id), &owner, &mut out);
-                        rule_index += 1;
+                        rule_index +=
+                            lower_rule(r, Some(&g.id), &[], &phrases, &unifications).len();
                     }
                 }
                 // Disabled rules/groups don't fire by default — exclude their examples too.
@@ -492,12 +498,17 @@ fn lower_example(rule_id: &str, owner: &RuleRef, ex: &rules::ExampleElementType)
     }
 }
 
-/// Named `<phrase>` definitions (`id` → lowered constructs), for resolving `<phraseref>`.
-type Phrases = std::collections::HashMap<String, Vec<Construct>>;
+/// Top-level `<unification feature="…">` definitions: `feature -> [(type_name, TokenPat)]`.
+pub(crate) type Unifications = HashMap<String, Vec<(String, TokenPat)>>;
+
+/// Named `<phrase>` definitions (`id` → alternative lowered construct sequences), for resolving
+/// `<phraseref>` (including multi-alternative `<includephrases>` phrases).
+type Phrases = HashMap<String, Vec<Vec<Construct>>>;
 
 /// Walk the parsed document into a flat list of lowered rules.
 fn lower_document(doc: &rules::RulesElementType) -> Vec<Rule> {
-    let phrases = collect_phrases(doc);
+    let unifications = collect_unifications(doc);
+    let phrases = collect_phrases(doc, &unifications);
     let picky = |t: Option<&rules::Tags>| matches!(t, Some(rules::Tags::Picky));
     // `Language.getRulePriority` by the rule's (or its group's) id and its category; tags add up
     // over category, group and rule (`PatternRuleHandler.java:773-776`).
@@ -511,7 +522,7 @@ fn lower_document(doc: &rules::RulesElementType) -> Vec<Rule> {
     let mut out = Vec::new();
     for item in &doc.content {
         let rules::RulesElementTypeContent::Category(cat) = item else {
-            continue; // <unification> at the top level carries no rules.
+            continue; // <unification> / <phrases> at the top level carry no rules.
         };
         if !category_enabled(cat) {
             continue;
@@ -519,11 +530,12 @@ fn lower_document(doc: &rules::RulesElementType) -> Vec<Rule> {
         for c in &cat.content {
             match c {
                 rules::CategoryElementTypeContent::Rule(r) if rule_enabled(r.default.as_ref()) => {
-                    out.push(prioritized(
-                        lower_rule(r, None, &[], &phrases),
-                        cat,
-                        picky(cat.tags.as_ref()) || picky(r.tags.as_ref()),
-                    ));
+                    let is_picky = picky(cat.tags.as_ref()) || picky(r.tags.as_ref());
+                    out.extend(
+                        lower_rule(r, None, &[], &phrases, &unifications)
+                            .into_iter()
+                            .map(|rule| prioritized(rule, cat, is_picky)),
+                    );
                 }
                 rules::CategoryElementTypeContent::Rulegroup(g)
                     if group_enabled(g.default.as_ref()) =>
@@ -532,20 +544,19 @@ fn lower_document(doc: &rules::RulesElementType) -> Vec<Rule> {
                     let group_aps: Vec<Vec<Construct>> = g
                         .antipattern
                         .iter()
-                        .map(|a| lower_antipattern(a, &phrases))
+                        .flat_map(|a| lower_antipattern(a, &phrases, &unifications))
                         .collect();
                     out.extend(
                         g.rule
                             .iter()
                             .filter(|r| rule_enabled(r.default.as_ref()))
-                            .map(|r| {
-                                prioritized(
-                                    lower_rule(r, Some(&g.id), &group_aps, &phrases),
-                                    cat,
-                                    picky(cat.tags.as_ref())
-                                        || picky(g.tags.as_ref())
-                                        || picky(r.tags.as_ref()),
-                                )
+                            .flat_map(|r| {
+                                let is_picky = picky(cat.tags.as_ref())
+                                    || picky(g.tags.as_ref())
+                                    || picky(r.tags.as_ref());
+                                lower_rule(r, Some(&g.id), &group_aps, &phrases, &unifications)
+                                    .into_iter()
+                                    .map(move |rule| prioritized(rule, cat, is_picky))
                             }),
                     );
                 }
@@ -557,40 +568,142 @@ fn lower_document(doc: &rules::RulesElementType) -> Vec<Rule> {
     out
 }
 
-/// Collect all top-level `<phrases>`/`<phrase>` definitions into a lookup map.
-fn collect_phrases(doc: &rules::RulesElementType) -> Phrases {
-    let mut phrases = Phrases::new();
+/// Collect all top-level `<unification feature="…">` definitions.
+fn collect_unifications(doc: &rules::RulesElementType) -> Unifications {
+    let mut unifications = Unifications::new();
+    for item in &doc.content {
+        if let rules::RulesElementTypeContent::Unification(u) = item {
+            let equivs = u
+                .equivalence
+                .iter()
+                .map(|eq| (eq.type_.clone(), lower_token(&eq.token, false)))
+                .collect();
+            unifications.insert(u.feature.clone(), equivs);
+        }
+    }
+    unifications
+}
+
+/// Collect all top-level `<phrases>`/`<phrase>` definitions, resolving `<includephrases>` refs.
+fn collect_phrases(doc: &rules::RulesElementType, unifications: &Unifications) -> Phrases {
+    let mut raw: HashMap<String, &pattern::PhraseElementType> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
     for item in &doc.content {
         if let rules::RulesElementTypeContent::Phrases(ps) = item {
             for p in &ps.phrase {
-                phrases.insert(p.id.clone(), lower_phrase(p));
+                raw.insert(p.id.clone(), p);
+                order.push(p.id.clone());
             }
         }
     }
-    phrases
+    let mut resolved = Phrases::new();
+    let mut visiting = HashSet::new();
+    for id in &order {
+        resolve_phrase(id, &raw, unifications, &mut visiting, &mut resolved);
+    }
+    resolved
 }
 
-/// Lower a `<phrase>`'s body into constructs (token vocabulary; `<unify>`/`<includephrases>` become
-/// `Unsupported`). Phrases do not contain `<phraseref>`s, so no recursion is needed.
-fn lower_phrase(p: &pattern::PhraseElementType) -> Vec<Construct> {
-    let mut out = Vec::new();
+fn resolve_phrase<'a>(
+    id: &'a str,
+    raw: &HashMap<String, &'a pattern::PhraseElementType>,
+    unifications: &Unifications,
+    visiting: &mut HashSet<&'a str>,
+    resolved: &mut Phrases,
+) -> Vec<Vec<Construct>> {
+    if let Some(cached) = resolved.get(id) {
+        return cached.clone();
+    }
+    let Some(&p) = raw.get(id) else {
+        return vec![vec![Construct::Unsupported {
+            kind: "phraseref".to_owned(),
+        }]];
+    };
+    if !visiting.insert(id) {
+        return vec![vec![Construct::Unsupported {
+            kind: "phraseref".to_owned(),
+        }]];
+    }
+    let mut seqs: Vec<Vec<Construct>> = vec![Vec::new()];
     for c in &p.content {
         match c {
-            pattern::PhraseElementTypeContent::Token(t) => push_token(t, &mut out, false),
-            pattern::PhraseElementTypeContent::And(a) => push_and(a, &mut out, false),
-            pattern::PhraseElementTypeContent::Unify(_) => {
-                out.push(Construct::Unsupported {
-                    kind: "unify".to_owned(),
-                });
+            pattern::PhraseElementTypeContent::Token(t) => {
+                let mut one = Vec::new();
+                push_token(t, &mut one, false);
+                append_seq(&mut seqs, &one);
             }
-            pattern::PhraseElementTypeContent::Includephrases(_) => {
-                out.push(Construct::Unsupported {
-                    kind: "includephrases".to_owned(),
-                });
+            pattern::PhraseElementTypeContent::And(a) => {
+                let mut one = Vec::new();
+                push_and(a, &mut one, false);
+                append_seq(&mut seqs, &one);
+            }
+            pattern::PhraseElementTypeContent::Unify(u) => {
+                lower_unify(u, &mut seqs, &Phrases::new(), unifications, false);
+            }
+            pattern::PhraseElementTypeContent::Includephrases(inc) => {
+                let mut alts = Vec::new();
+                for pref in &inc.phraseref {
+                    alts.extend(resolve_phrase(
+                        &pref.idref,
+                        raw,
+                        unifications,
+                        visiting,
+                        resolved,
+                    ));
+                }
+                if alts.is_empty() {
+                    append_one(
+                        &mut seqs,
+                        Construct::Unsupported {
+                            kind: "includephrases".to_owned(),
+                        },
+                    );
+                } else {
+                    append_alts(&mut seqs, &alts);
+                }
             }
         }
     }
-    out
+    visiting.remove(id);
+    resolved.insert(id.to_owned(), seqs.clone());
+    seqs
+}
+
+/// Append a single construct to every active alternative sequence.
+fn append_one(seqs: &mut [Vec<Construct>], c: Construct) {
+    if let Some((last, rest)) = seqs.split_last_mut() {
+        for seq in rest {
+            seq.push(c.clone());
+        }
+        last.push(c);
+    }
+}
+
+/// Append a fixed construct slice to every active alternative sequence.
+fn append_seq(seqs: &mut Vec<Vec<Construct>>, items: &[Construct]) {
+    for seq in seqs {
+        seq.extend(items.iter().cloned());
+    }
+}
+
+/// Expand `seqs` by Cartesian product with `alts` (preserving LT's expansion order).
+fn append_alts(seqs: &mut Vec<Vec<Construct>>, alts: &[Vec<Construct>]) {
+    if alts.is_empty() {
+        return;
+    }
+    if alts.len() == 1 {
+        append_seq(seqs, &alts[0]);
+        return;
+    }
+    let mut expanded = Vec::with_capacity(seqs.len().saturating_mul(alts.len()));
+    for alt in alts {
+        for base in seqs.iter() {
+            let mut combined = base.clone();
+            combined.extend(alt.iter().cloned());
+            expanded.push(combined);
+        }
+    }
+    *seqs = expanded;
 }
 
 /// LT's "smart" `<regexp>` mode (the default): a space outside `[...]` matches any run of
@@ -636,19 +749,20 @@ fn group_enabled(default: Option<&rules::RulegroupDefaultType>) -> bool {
 }
 
 /// Lower one `<rule>`; anonymous rules inside a `<rulegroup>` inherit the group id and its
-/// `group_antipatterns`.
+/// `group_antipatterns`. Emits one `Rule` per expanded `<includephrases>` alternative.
 fn lower_rule(
     r: &rules::RuleElementType,
     group_id: Option<&str>,
     group_antipatterns: &[Vec<Construct>],
     phrases: &Phrases,
-) -> Rule {
+    unifications: &Unifications,
+) -> Vec<Rule> {
     let id =
         r.id.clone()
             .or_else(|| group_id.map(str::to_owned))
             .unwrap_or_else(|| "<anon>".to_owned());
 
-    let mut pattern = Vec::new();
+    let mut patterns: Vec<Vec<Construct>> = vec![Vec::new()];
     let mut message = String::new();
     let mut suggestions = Vec::new();
     let mut antipatterns: Vec<Vec<Construct>> = group_antipatterns.to_vec();
@@ -658,25 +772,29 @@ fn lower_rule(
         match c {
             rules::RuleElementTypeContent::Pattern(p) => {
                 let case_sensitive = p.case_sensitive.as_ref().is_some_and(is_yes);
-                lower_pattern(&p.content, &mut pattern, phrases, case_sensitive);
+                lower_pattern(&p.content, &mut patterns, phrases, unifications, case_sensitive);
             }
             rules::RuleElementTypeContent::Antipattern(a) => {
-                antipatterns.push(lower_antipattern(a, phrases));
+                antipatterns.extend(lower_antipattern(a, phrases, unifications));
             }
-            rules::RuleElementTypeContent::Filter(f) => pattern.push(Construct::Opaque {
-                class: f.class.clone(),
-                args: f.args.clone(),
-            }),
-            rules::RuleElementTypeContent::Regexp(re) => {
-                pattern.push(Construct::Regexp {
+            rules::RuleElementTypeContent::Filter(f) => append_one(
+                &mut patterns,
+                Construct::Opaque {
+                    class: f.class.clone(),
+                    args: f.args.clone(),
+                },
+            ),
+            rules::RuleElementTypeContent::Regexp(re) => append_one(
+                &mut patterns,
+                Construct::Regexp {
                     pattern: match re.type_ {
                         rules::RegexpType::Smart => smart_regexp_spaces(&re.content),
                         rules::RegexpType::Exact => re.content.clone(),
                     },
                     mark: re.mark.and_then(|m| usize::try_from(m).ok()),
                     case_sensitive: re.case_sensitive.as_ref().is_some_and(is_yes),
-                });
-            }
+                },
+            ),
             rules::RuleElementTypeContent::Message(m) => {
                 let (text, sugs) = lower_message(m, suggestions.len());
                 if message.is_empty() {
@@ -692,41 +810,52 @@ fn lower_rule(
             _ => {}
         }
     }
-    Rule {
-        id,
-        pattern,
-        antipatterns,
-        message,
-        suggestions,
-        priority: 0,
-    }
+    patterns
+        .into_iter()
+        .map(|pattern| Rule {
+            id: id.clone(),
+            pattern,
+            antipatterns: antipatterns.clone(),
+            message: message.clone(),
+            suggestions: suggestions.clone(),
+            priority: 0,
+        })
+        .collect()
 }
 
-/// Lower an `<antipattern>` into a construct list (the same token vocabulary as a `<pattern>`;
-/// `<example>` children and unsupported sub-constructs are dropped/kept as `Unsupported`).
-fn lower_antipattern(a: &rules::AntipatternElementType, phrases: &Phrases) -> Vec<Construct> {
+/// Lower an `<antipattern>` into construct lists (the same token vocabulary as a `<pattern>`;
+/// `<example>` children are ignored).
+fn lower_antipattern(
+    a: &rules::AntipatternElementType,
+    phrases: &Phrases,
+    unifications: &Unifications,
+) -> Vec<Vec<Construct>> {
     let cs = a.case_sensitive.as_ref().is_some_and(is_yes);
-    let mut out = Vec::new();
+    let mut seqs = vec![Vec::new()];
     for item in &a.content {
         match item {
             rules::AntipatternElementTypeContent::Token(t) => {
-                push_token(t, &mut out, cs);
+                let mut one = Vec::new();
+                push_token(t, &mut one, cs);
+                append_seq(&mut seqs, &one);
             }
             rules::AntipatternElementTypeContent::Marker(m) => {
-                out.push(Construct::MarkerStart);
-                lower_marker(&m.content, &mut out, phrases, cs);
-                out.push(Construct::MarkerEnd);
+                append_one(&mut seqs, Construct::MarkerStart);
+                lower_marker(&m.content, &mut seqs, phrases, unifications, cs);
+                append_one(&mut seqs, Construct::MarkerEnd);
             }
-            rules::AntipatternElementTypeContent::And(a) => push_and(a, &mut out, cs),
-            rules::AntipatternElementTypeContent::Unify(_) => {
-                out.push(Construct::Unsupported {
-                    kind: "unify".to_owned(),
-                });
+            rules::AntipatternElementTypeContent::And(a) => {
+                let mut one = Vec::new();
+                push_and(a, &mut one, cs);
+                append_seq(&mut seqs, &one);
+            }
+            rules::AntipatternElementTypeContent::Unify(u) => {
+                lower_unify(u, &mut seqs, phrases, unifications, cs);
             }
             rules::AntipatternElementTypeContent::Example(_) => {}
         }
     }
-    out
+    seqs
 }
 
 /// Lower a `<message>` into its display text plus the corrections (`<suggestion>`s) it embeds. Inline
@@ -895,76 +1024,220 @@ fn map_case(c: Option<&pattern::MatchCaseConversionType>) -> Case {
     }
 }
 
-/// Lower the contents of a `<pattern>` into IR constructs.
+/// Lower the contents of a `<pattern>` into alternative IR construct sequences.
 fn lower_pattern(
     content: &[rules::PatternElementTypeContent],
-    out: &mut Vec<Construct>,
+    seqs: &mut Vec<Vec<Construct>>,
     phrases: &Phrases,
+    unifications: &Unifications,
     case_sensitive: bool,
 ) {
     for item in content {
         match item {
             rules::PatternElementTypeContent::Token(t) => {
-                push_token(t, out, case_sensitive);
+                let mut one = Vec::new();
+                push_token(t, &mut one, case_sensitive);
+                append_seq(seqs, &one);
             }
             rules::PatternElementTypeContent::Marker(m) => {
-                out.push(Construct::MarkerStart);
-                lower_marker(&m.content, out, phrases, case_sensitive);
-                out.push(Construct::MarkerEnd);
+                append_one(seqs, Construct::MarkerStart);
+                lower_marker(&m.content, seqs, phrases, unifications, case_sensitive);
+                append_one(seqs, Construct::MarkerEnd);
             }
             rules::PatternElementTypeContent::Phraseref(p) => {
-                push_phraseref(&p.idref, out, phrases);
+                push_phraseref(&p.idref, seqs, phrases);
             }
-            rules::PatternElementTypeContent::And(a) => push_and(a, out, case_sensitive),
-            rules::PatternElementTypeContent::Or(o) => push_or(o, out, case_sensitive),
-            rules::PatternElementTypeContent::Unify(_) => {
-                out.push(Construct::Unsupported {
-                    kind: "unify".to_owned(),
-                });
+            rules::PatternElementTypeContent::And(a) => {
+                let mut one = Vec::new();
+                push_and(a, &mut one, case_sensitive);
+                append_seq(seqs, &one);
+            }
+            rules::PatternElementTypeContent::Or(o) => {
+                let mut one = Vec::new();
+                push_or(o, &mut one, case_sensitive);
+                append_seq(seqs, &one);
+            }
+            rules::PatternElementTypeContent::Unify(u) => {
+                lower_unify(u, seqs, phrases, unifications, case_sensitive);
             }
         }
     }
 }
 
-/// Lower the contents of a `<marker>` (the same construct vocabulary as `<pattern>`) into `out`.
+/// Lower the contents of a `<marker>` (the same construct vocabulary as `<pattern>`) into `seqs`.
 fn lower_marker(
     content: &[pattern::MarkerElementTypeContent],
-    out: &mut Vec<Construct>,
+    seqs: &mut Vec<Vec<Construct>>,
     phrases: &Phrases,
+    unifications: &Unifications,
     case_sensitive: bool,
 ) {
     for item in content {
         match item {
             pattern::MarkerElementTypeContent::Token(t) => {
-                push_token(t, out, case_sensitive);
+                let mut one = Vec::new();
+                push_token(t, &mut one, case_sensitive);
+                append_seq(seqs, &one);
             }
-            pattern::MarkerElementTypeContent::Or(o) => push_or(o, out, case_sensitive),
-            pattern::MarkerElementTypeContent::And(a) => push_and(a, out, case_sensitive),
+            pattern::MarkerElementTypeContent::Or(o) => {
+                let mut one = Vec::new();
+                push_or(o, &mut one, case_sensitive);
+                append_seq(seqs, &one);
+            }
+            pattern::MarkerElementTypeContent::And(a) => {
+                let mut one = Vec::new();
+                push_and(a, &mut one, case_sensitive);
+                append_seq(seqs, &one);
+            }
             pattern::MarkerElementTypeContent::Phraseref(p) => {
-                push_phraseref(&p.idref, out, phrases);
+                push_phraseref(&p.idref, seqs, phrases);
             }
-            pattern::MarkerElementTypeContent::Unify(_) => {
-                out.push(Construct::Unsupported {
-                    kind: "unify".to_owned(),
-                });
+            pattern::MarkerElementTypeContent::Unify(u) => {
+                lower_unify(u, seqs, phrases, unifications, case_sensitive);
             }
-            pattern::MarkerElementTypeContent::UnifyIgnore(_) => {
-                out.push(Construct::Unsupported {
-                    kind: "unify-ignore".to_owned(),
-                });
+            pattern::MarkerElementTypeContent::UnifyIgnore(ign) => {
+                lower_unify_ignore(ign, seqs, phrases, unifications, case_sensitive);
             }
         }
     }
 }
 
-/// Resolve a `<phraseref idref="…">` by inlining the named phrase's constructs (or `Unsupported`
+/// Lower a `<unify>` block into `UnifyStart` .. inner constructs .. `UnifyEnd`.
+fn lower_unify(
+    u: &pattern::UnifyElementType,
+    seqs: &mut Vec<Vec<Construct>>,
+    phrases: &Phrases,
+    unifications: &Unifications,
+    case_sensitive: bool,
+) {
+    let mut features = Vec::new();
+    for item in &u.content {
+        let pattern::UnifyElementTypeContent::Feature(f) = item else {
+            continue;
+        };
+        let Some(all_equivs) = unifications.get(&f.id) else {
+            append_one(
+                seqs,
+                Construct::Unsupported {
+                    kind: "unify".to_owned(),
+                },
+            );
+            return;
+        };
+        let requested: Vec<&str> = f
+            .content
+            .iter()
+            .filter_map(|tc| match tc {
+                pattern::FeatureElementTypeContent::Type(t) => t.id.as_deref(),
+            })
+            .collect();
+        let equivalences = if requested.is_empty() {
+            all_equivs.clone()
+        } else {
+            let mut filtered = Vec::with_capacity(requested.len());
+            for req in requested {
+                let Some(found) = all_equivs.iter().find(|(name, _)| name == req) else {
+                    append_one(
+                        seqs,
+                        Construct::Unsupported {
+                            kind: "unify".to_owned(),
+                        },
+                    );
+                    return;
+                };
+                filtered.push(found.clone());
+            }
+            filtered
+        };
+        features.push(UnifyFeatureDef {
+            feature: f.id.clone(),
+            equivalences,
+        });
+    }
+    if features.is_empty() {
+        append_one(
+            seqs,
+            Construct::Unsupported {
+                kind: "unify".to_owned(),
+            },
+        );
+        return;
+    }
+    append_one(
+        seqs,
+        Construct::UnifyStart {
+            negate: is_yes(&u.negate),
+            features,
+        },
+    );
+    for item in &u.content {
+        match item {
+            pattern::UnifyElementTypeContent::Feature(_) => {}
+            pattern::UnifyElementTypeContent::Token(t) => {
+                let mut one = Vec::new();
+                push_token(t, &mut one, case_sensitive);
+                append_seq(seqs, &one);
+            }
+            pattern::UnifyElementTypeContent::And(a) => {
+                let mut one = Vec::new();
+                push_and(a, &mut one, case_sensitive);
+                append_seq(seqs, &one);
+            }
+            pattern::UnifyElementTypeContent::Marker(m) => {
+                append_one(seqs, Construct::MarkerStart);
+                lower_marker(&m.content, seqs, phrases, unifications, case_sensitive);
+                append_one(seqs, Construct::MarkerEnd);
+            }
+            pattern::UnifyElementTypeContent::UnifyIgnore(ign) => {
+                lower_unify_ignore(ign, seqs, phrases, unifications, case_sensitive);
+            }
+        }
+    }
+    append_one(seqs, Construct::UnifyEnd);
+}
+
+/// Lower `<unify-ignore>` into `UnifyIgnoreStart` .. inner constructs .. `UnifyIgnoreEnd`.
+fn lower_unify_ignore(
+    ign: &pattern::UnifyIgnoreElementType,
+    seqs: &mut Vec<Vec<Construct>>,
+    phrases: &Phrases,
+    unifications: &Unifications,
+    case_sensitive: bool,
+) {
+    append_one(seqs, Construct::UnifyIgnoreStart);
+    for item in &ign.content {
+        match item {
+            pattern::UnifyIgnoreElementTypeContent::Token(t) => {
+                let mut one = Vec::new();
+                push_token(t, &mut one, case_sensitive);
+                append_seq(seqs, &one);
+            }
+            pattern::UnifyIgnoreElementTypeContent::And(a) => {
+                let mut one = Vec::new();
+                push_and(a, &mut one, case_sensitive);
+                append_seq(seqs, &one);
+            }
+            pattern::UnifyIgnoreElementTypeContent::Marker(m) => {
+                append_one(seqs, Construct::MarkerStart);
+                lower_marker(&m.content, seqs, phrases, unifications, case_sensitive);
+                append_one(seqs, Construct::MarkerEnd);
+            }
+        }
+    }
+    append_one(seqs, Construct::UnifyIgnoreEnd);
+}
+
+/// Resolve a `<phraseref idref="…">` by inlining the named phrase's alternatives (or `Unsupported`
 /// if the phrase is undefined).
-fn push_phraseref(idref: &str, out: &mut Vec<Construct>, phrases: &Phrases) {
+fn push_phraseref(idref: &str, seqs: &mut Vec<Vec<Construct>>, phrases: &Phrases) {
     match phrases.get(idref) {
-        Some(constructs) => out.extend(constructs.iter().cloned()),
-        None => out.push(Construct::Unsupported {
-            kind: "phraseref".to_owned(),
-        }),
+        Some(alts) if !alts.is_empty() => append_alts(seqs, alts),
+        _ => append_one(
+            seqs,
+            Construct::Unsupported {
+                kind: "phraseref".to_owned(),
+            },
+        ),
     }
 }
 
@@ -1818,7 +2091,7 @@ mod tests {
     #[ignore = "needs fetch-lt resources"]
     fn example_rule_index_matches_converted_rules() {
         let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../"));
-        for code in ["en", "de"] {
+        for code in ["en", "de", "es"] {
             let cfg = rlt_lang::config(code).expect("configured language");
             let path = root.join(cfg.grammar_xml_path());
             if !path.exists() {
@@ -1956,5 +2229,113 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lowers_unify_and_unify_ignore_and_type_selection() {
+        let dir = std::env::temp_dir().join(format!("rlt-unify-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grammar.xml");
+        std::fs::write(
+            &path,
+            r#"<?xml version="1.0"?>
+<rules lang="es">
+  <unification feature="numero">
+    <equivalence type="S"><token postag="..S"/></equivalence>
+    <equivalence type="P"><token postag="..P"/></equivalence>
+  </unification>
+  <unification feature="genero">
+    <equivalence type="M"><token postag=".M."/></equivalence>
+    <equivalence type="F"><token postag=".F."/></equivalence>
+  </unification>
+  <category id="C" name="C">
+    <rule id="U1" name="u1">
+      <pattern>
+        <unify negate="yes">
+          <feature id="numero"><type id="S"/></feature>
+          <feature id="genero"/>
+          <token postag="D.."/>
+          <unify-ignore><token>muy</token></unify-ignore>
+          <marker><token postag="A.."/></marker>
+        </unify>
+      </pattern>
+      <message>m</message>
+      <suggestion>s</suggestion>
+    </rule>
+  </category>
+</rules>"#,
+        )
+        .unwrap();
+        let rules = super::lower_document(&super::parse_grammar(&path).expect("parse"));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(rules.len(), 1);
+        assert!(!rules[0].is_opaque());
+        assert!(matches!(
+            &rules[0].pattern[0],
+            super::Construct::UnifyStart { negate: true, features }
+                if features.len() == 2
+                    && features[0].equivalences.len() == 1
+                    && features[0].equivalences[0].0 == "S"
+                    && features[1].equivalences.len() == 2
+        ));
+        assert!(rules[0].pattern.iter().any(|c| matches!(c, super::Construct::UnifyIgnoreStart)));
+        assert!(rules[0].pattern.iter().any(|c| matches!(c, super::Construct::UnifyIgnoreEnd)));
+        assert!(matches!(rules[0].pattern.last(), Some(super::Construct::UnifyEnd)));
+    }
+
+    #[test]
+    fn lowers_includephrases_by_expanding_alternatives() {
+        let dir = std::env::temp_dir().join(format!("rlt-inc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grammar.xml");
+        std::fs::write(
+            &path,
+            r#"<?xml version="1.0"?>
+<rules lang="es">
+  <phrases>
+    <phrase id="P1"><token>el</token><token>perro</token></phrase>
+    <phrase id="P2"><token>todos</token></phrase>
+    <phrase id="ALL"><includephrases><phraseref idref="P1"/><phraseref idref="P2"/></includephrases></phrase>
+  </phrases>
+  <category id="C" name="C">
+    <rule id="R_INC" name="r_inc">
+      <pattern>
+        <phraseref idref="ALL"/>
+        <marker><token>corre</token></marker>
+      </pattern>
+      <message>m</message>
+      <suggestion>corren</suggestion>
+      <example correction="corren">todos <marker>corre</marker></example>
+    </rule>
+  </category>
+</rules>"#,
+        )
+        .unwrap();
+        let doc = super::parse_grammar(&path).expect("parse");
+        let rules = super::lower_document(&doc);
+        let examples = super::extract_examples(&path).expect("examples");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].id, "R_INC");
+        assert_eq!(rules[1].id, "R_INC");
+        assert_eq!(examples[0].rule_index, 0);
+        // P1 branch has 2 phrase tokens + MarkerStart + token + MarkerEnd
+        assert_eq!(
+            rules[0]
+                .pattern
+                .iter()
+                .filter(|c| matches!(c, super::Construct::Token(_)))
+                .count(),
+            3
+        );
+        // P2 branch has 1 phrase token + MarkerStart + token + MarkerEnd
+        assert_eq!(
+            rules[1]
+                .pattern
+                .iter()
+                .filter(|c| matches!(c, super::Construct::Token(_)))
+                .count(),
+            2
+        );
     }
 }
