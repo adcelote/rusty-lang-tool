@@ -14,10 +14,11 @@
 //! matched surface. Rules left with an unsupported construct (`<unify>` — unused in English — or
 //! `<filter>`) are skipped rather than matched wrong.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use regex::Regex;
+use regex::{Regex, RegexSet, RegexSetBuilder};
 use rlt_ir::{
     BackRef, Case, Construct, DisambigRule, ExceptionPat, ExceptionScope, RefToken, Rule, SugPart,
     Suggestion as IrSuggestion, TagAction, TokenPat,
@@ -32,6 +33,79 @@ use crate::{
     Analysis, Diagnostic, GrammarChecker, Lexicon, Source, Span, Suggestion, Synthesizer, Token,
 };
 
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Clone, Copy, Default)]
+struct FxBuildHasher;
+
+struct FxHasher(u64);
+
+impl std::hash::BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            if let Ok(arr) = <[u8; 8]>::try_from(c) {
+                self.add(u64::from_le_bytes(arr));
+            }
+        }
+        let mut rem = chunks.remainder();
+        if rem.len() >= 4 {
+            if let Ok(arr) = <[u8; 4]>::try_from(&rem[..4]) {
+                self.add(u64::from(u32::from_le_bytes(arr)));
+            }
+            rem = &rem[4..];
+        }
+        if rem.len() >= 2 {
+            if let Ok(arr) = <[u8; 2]>::try_from(&rem[..2]) {
+                self.add(u64::from(u16::from_le_bytes(arr)));
+            }
+            rem = &rem[2..];
+        }
+        if let Some(&b) = rem.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(u64::try_from(i).unwrap_or(0));
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<T> = HashSet<T, FxBuildHasher>;
+
 /// Most failure marks one match attempt may keep (16 MB of `u32`).
 const MAX_MEMO_SLOTS: usize = 1 << 22;
 
@@ -43,15 +117,29 @@ pub mod compound_rule;
 /// The IR-rule grammar checker: compiles a rule set once, then matches it over each analysis.
 pub struct IrMatcher {
     rules: Vec<CompiledRule>,
-    /// Indices of rules whose first element is a plain literal word → only tried where it occurs.
-    by_first_literal: HashMap<String, Vec<usize>>,
-    /// Indices of rules whose first element is not a plain literal and that require no literal word
-    /// anywhere → tried at every position of every text.
+    /// Rules anchored on surface words at a fixed token offset (`(rule_idx, offset)`).
+    by_word_at_offset: FxHashMap<Box<str>, Vec<(usize, u8)>>,
+    /// Rules anchored on lemmas (or surface fallback) at a fixed token offset (`(rule_idx, offset)`).
+    by_lemma_at_offset: FxHashMap<Box<str>, Vec<(usize, u8)>>,
+    /// Maximum offset stored in `by_word_at_offset` or `by_lemma_at_offset`.
+    max_anchor_offset: usize,
+    /// Rules whose first element requires one of at most 32 exact POS tags.
+    by_first_tag: FxHashMap<Box<str>, Vec<usize>>,
+    /// Rules whose first element requires a POS tag starting with one of at most 8 ASCII bytes.
+    by_first_tag_byte: Box<[Vec<usize>; 128]>,
+    /// Rules whose first element requires one of at most 32 exact chunk tags.
+    by_first_chunk: FxHashMap<Box<str>, Vec<usize>>,
+    /// All rules in `by_first_chunk`, checked when a token has `chunks == None` (as LT treats
+    /// missing chunk info as matching).
+    by_first_chunk_all: Vec<usize>,
+    /// Residual rules (not offset-indexed) keyed by one clause of `required` surface words.
+    general_by_word: FxHashMap<Box<str>, Vec<usize>>,
+    /// Residual rules keyed by one clause of `required_lemmas`.
+    general_by_lemma: FxHashMap<Box<str>, Vec<usize>>,
+    /// Residual rules keyed by one clause of `required_tags`.
+    general_by_tag: FxHashMap<Box<str>, Vec<usize>>,
+    /// Residual rules without any required word, lemma, or exact tag clause.
     general: Vec<usize>,
-    /// Indices of the other rules whose first element is not a plain literal, keyed by one word
-    /// they require ([`CompiledRule::required`]) → tried at every position, but only in texts
-    /// that contain all their required words.
-    general_by_word: HashMap<String, Vec<usize>>,
     /// Per compiled rule, the group of its first-element test (see [`first_test_key`]): rules
     /// whose first token test is the same share one evaluation per start position.
     first_group: Vec<Option<usize>>,
@@ -59,6 +147,12 @@ pub struct IrMatcher {
     first_reps: Vec<usize>,
     /// Rule-level `<regexp>` rules, matched as a regex over the sentence text.
     regexp_rules: Vec<CompiledRegexpRule>,
+    /// Combined linear regex prefilter for `TextRegex::Linear` and look-around-stripped rules.
+    regexp_set: Option<RegexSet>,
+    /// Maps each index in `regexp_set` to its index in `regexp_rules`.
+    regexp_set_indices: Vec<usize>,
+    /// Indices in `regexp_rules` run directly (backreferences, or all rules if set fails).
+    regexp_fallback_indices: Vec<usize>,
     /// The language's word-form generator, if its artifact is present.
     synthesizer: Option<Arc<dyn Synthesizer>>,
     /// Today's date, for the rules whose filter compares with it (see [`crate::clock`]).
@@ -69,6 +163,269 @@ pub struct IrMatcher {
     /// The language's rule for compounds written apart (`DE_COMPOUNDS`, `EN_COMPOUNDS`), if
     /// attached.
     compound_rule: Option<Arc<compound_rule::CompoundRule>>,
+}
+
+#[derive(Default)]
+struct ScanBuffers {
+    scratch: MatchScratch,
+    anti_scratch: MatchScratch,
+    first_ok_stamp: Vec<u32>,
+    first_ok_val: Vec<bool>,
+    rule_seen_stamp: Vec<u32>,
+    pos_stamp: u32,
+    sent_allow_stamp: Vec<u32>,
+    sent_allow_val: Vec<bool>,
+    sent_stamp: u32,
+    offset_cands: Vec<(usize, usize)>,
+    tok_tag_bytes: Vec<u128>,
+    tok_is_sent_start: Vec<bool>,
+    cand_general: Vec<usize>,
+    cand_sent_start: Vec<usize>,
+}
+
+impl ScanBuffers {
+    fn new(first_groups: usize, rule_count: usize) -> Self {
+        Self {
+            scratch: MatchScratch {
+                skip_immunized: true,
+                ..MatchScratch::default()
+            },
+            anti_scratch: MatchScratch::default(),
+            first_ok_stamp: vec![0; first_groups],
+            first_ok_val: vec![false; first_groups],
+            rule_seen_stamp: vec![0; rule_count],
+            pos_stamp: 0,
+            sent_allow_stamp: vec![0; rule_count],
+            sent_allow_val: vec![false; rule_count],
+            sent_stamp: 0,
+            offset_cands: Vec::new(),
+            tok_tag_bytes: Vec::new(),
+            tok_is_sent_start: Vec::new(),
+            cand_general: Vec::new(),
+            cand_sent_start: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn next_pos(&mut self) {
+        self.pos_stamp = self.pos_stamp.wrapping_add(1);
+        if self.pos_stamp == 0 {
+            self.first_ok_stamp.fill(0);
+            self.rule_seen_stamp.fill(0);
+            self.pos_stamp = 1;
+        }
+    }
+
+    #[inline]
+    fn next_sentence(&mut self) {
+        self.sent_stamp = self.sent_stamp.wrapping_add(1);
+        if self.sent_stamp == 0 {
+            self.sent_allow_stamp.fill(0);
+            self.sent_stamp = 1;
+        }
+    }
+
+    #[inline]
+    fn sent_allows(
+        &mut self,
+        ri: usize,
+        sent_idx: &SentenceIndex<'_>,
+        rule: &CompiledRule,
+    ) -> bool {
+        if self.sent_allow_stamp[ri] != self.sent_stamp {
+            self.sent_allow_val[ri] = sent_idx.allows(rule);
+            self.sent_allow_stamp[ri] = self.sent_stamp;
+        }
+        self.sent_allow_val[ri]
+    }
+}
+
+struct SentenceCtx<'a, 't> {
+    text: &'a str,
+    tokens: &'t [Token],
+    sentence: std::ops::Range<usize>,
+    sent_idx: &'a SentenceIndex<'t>,
+}
+
+struct RuleBuckets {
+    by_word_at_offset: FxHashMap<Box<str>, Vec<(usize, u8)>>,
+    by_lemma_at_offset: FxHashMap<Box<str>, Vec<(usize, u8)>>,
+    max_anchor_offset: usize,
+    by_first_tag: FxHashMap<Box<str>, Vec<usize>>,
+    by_first_tag_byte: Box<[Vec<usize>; 128]>,
+    by_first_chunk: FxHashMap<Box<str>, Vec<usize>>,
+    by_first_chunk_all: Vec<usize>,
+    general_by_word: FxHashMap<Box<str>, Vec<usize>>,
+    general_by_lemma: FxHashMap<Box<str>, Vec<usize>>,
+    general_by_tag: FxHashMap<Box<str>, Vec<usize>>,
+    general: Vec<usize>,
+}
+
+impl RuleBuckets {
+    fn new() -> Self {
+        Self {
+            by_word_at_offset: FxHashMap::default(),
+            by_lemma_at_offset: FxHashMap::default(),
+            max_anchor_offset: 0,
+            by_first_tag: FxHashMap::default(),
+            by_first_tag_byte: vec![Vec::new(); 128]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+            by_first_chunk: FxHashMap::default(),
+            by_first_chunk_all: Vec::new(),
+            general_by_word: FxHashMap::default(),
+            general_by_lemma: FxHashMap::default(),
+            general_by_tag: FxHashMap::default(),
+            general: Vec::new(),
+        }
+    }
+
+    fn from_rules(compiled: &[CompiledRule]) -> Self {
+        let mut buckets = Self::new();
+        let mut word_freq: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut lemma_freq: FxHashMap<&str, u32> = FxHashMap::default();
+        for rule in compiled {
+            for clause in &rule.required {
+                for w in clause {
+                    *word_freq.entry(w.as_str()).or_insert(0) += 1;
+                }
+            }
+            for clause in &rule.required_lemmas {
+                for l in clause {
+                    *lemma_freq.entry(l.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        for (idx, rule) in compiled.iter().enumerate() {
+            buckets.insert(rule, idx, &word_freq, &lemma_freq);
+        }
+        buckets
+    }
+
+    fn push_key(map: &mut FxHashMap<Box<str>, Vec<usize>>, key: &str, idx: usize) {
+        if let Some(list) = map.get_mut(key) {
+            list.push(idx);
+        } else {
+            map.insert(key.into(), vec![idx]);
+        }
+    }
+
+    fn push_offset_key(
+        map: &mut FxHashMap<Box<str>, Vec<(usize, u8)>>,
+        key: &str,
+        entry: (usize, u8),
+    ) {
+        if let Some(list) = map.get_mut(key) {
+            list.push(entry);
+        } else {
+            map.insert(key.into(), vec![entry]);
+        }
+    }
+
+    fn best_offset_anchor(
+        rule: &CompiledRule,
+        word_freq: &FxHashMap<&str, u32>,
+        lemma_freq: &FxHashMap<&str, u32>,
+    ) -> Option<(bool, usize, Vec<Box<str>>)> {
+        struct OffsetAnchorCandidate {
+            score: (bool, u64, usize),
+            is_lemma: bool,
+            off: usize,
+            keys: Vec<Box<str>>,
+        }
+        let prefix_len = fixed_offset_prefix_len(&rule.elements);
+        let mut best: Option<OffsetAnchorCandidate> = None;
+        for (k, elem) in rule.elements.iter().enumerate().take(prefix_len) {
+            if let Some(words) =
+                first_surface_words(elem).filter(|ws| !ws.is_empty() && ws.len() <= 64)
+            {
+                let score = clause_score(&words, word_freq);
+                if best.as_ref().is_none_or(|b| score < b.score) {
+                    best = Some(OffsetAnchorCandidate {
+                        score,
+                        is_lemma: false,
+                        off: k,
+                        keys: words,
+                    });
+                }
+            }
+            if let Some(lemmas) =
+                first_lemma_words(elem).filter(|ls| !ls.is_empty() && ls.len() <= 64)
+            {
+                let score = clause_score(&lemmas, lemma_freq);
+                if best.as_ref().is_none_or(|b| score < b.score) {
+                    best = Some(OffsetAnchorCandidate {
+                        score,
+                        is_lemma: true,
+                        off: k,
+                        keys: lemmas,
+                    });
+                }
+            }
+        }
+        best.map(|b| (b.is_lemma, b.off, b.keys))
+    }
+
+    fn insert(
+        &mut self,
+        rule: &CompiledRule,
+        idx: usize,
+        word_freq: &FxHashMap<&str, u32>,
+        lemma_freq: &FxHashMap<&str, u32>,
+    ) {
+        if let Some((is_lemma, off, keys)) = Self::best_offset_anchor(rule, word_freq, lemma_freq) {
+            let off_u8 = u8::try_from(off).unwrap_or(0);
+            self.max_anchor_offset = self.max_anchor_offset.max(off);
+            let target = if is_lemma {
+                &mut self.by_lemma_at_offset
+            } else {
+                &mut self.by_word_at_offset
+            };
+            for key in &keys {
+                Self::push_offset_key(target, key, (idx, off_u8));
+            }
+            return;
+        }
+        if let Some(words) =
+            smallest_clause_by_freq(&rule.required, word_freq).filter(|ws| ws.len() <= 64)
+        {
+            for w in words {
+                Self::push_key(&mut self.general_by_word, w, idx);
+            }
+        } else if let Some(lemmas) =
+            smallest_clause_by_freq(&rule.required_lemmas, lemma_freq).filter(|ls| ls.len() <= 64)
+        {
+            for l in lemmas {
+                Self::push_key(&mut self.general_by_lemma, l, idx);
+            }
+        } else {
+            let first = &rule.elements[0];
+            if let Some(tags) = first_exact_tags(first).filter(|ts| ts.len() <= 32) {
+                for t in &tags {
+                    Self::push_key(&mut self.by_first_tag, t, idx);
+                }
+            } else if let Some(mask) = first_tag_bytes(first).filter(|m| m.count_ones() <= 8) {
+                let mut m = mask;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    self.by_first_tag_byte[b].push(idx);
+                }
+            } else if let Some(chunks) = first_exact_chunks(first).filter(|cs| cs.len() <= 32) {
+                self.by_first_chunk_all.push(idx);
+                for c in &chunks {
+                    Self::push_key(&mut self.by_first_chunk, c, idx);
+                }
+            } else if let Some(tags) = smallest_clause(&rule.required_tags) {
+                for t in tags {
+                    Self::push_key(&mut self.general_by_tag, t, idx);
+                }
+            } else {
+                self.general.push(idx);
+            }
+        }
+    }
 }
 
 impl IrMatcher {
@@ -88,23 +445,33 @@ impl IrMatcher {
     /// [`with_synthesizer`](Self::with_synthesizer), inside its regex cache scope.
     fn build(rules: &[Rule], synthesizer: Option<Arc<dyn Synthesizer>>) -> Self {
         let synthesis = synthesizer.is_some();
-        let mut compiled = Vec::new();
-        let mut by_first_literal: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut general = Vec::new();
-        let mut general_by_word: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut compiled = Vec::with_capacity(rules.len());
         let mut first_group = Vec::new();
         let mut first_reps = Vec::new();
-        let mut first_keys: HashMap<String, usize> = HashMap::new();
+        let mut first_keys: FxHashMap<String, usize> = FxHashMap::default();
         let mut regexp_rules = Vec::new();
+        let mut linear_srcs = Vec::new();
+        let mut linear_indices = Vec::new();
+        let mut fallback_indices = Vec::new();
+
         for (order, r) in rules.iter().enumerate() {
             if r.pattern
                 .iter()
                 .any(|c| matches!(c, Construct::Regexp { .. }))
             {
-                regexp_rules.extend(compile_regexp_rule(r).map(|rr| CompiledRegexpRule {
-                    order: order + 1,
-                    ..rr
-                }));
+                if let Some((compiled_rr, linear_src)) = compile_regexp_rule(r) {
+                    let r_idx = regexp_rules.len();
+                    regexp_rules.push(CompiledRegexpRule {
+                        order: order + 1,
+                        ..compiled_rr
+                    });
+                    if let Some(src) = linear_src {
+                        linear_indices.push(r_idx);
+                        linear_srcs.push(src);
+                    } else {
+                        fallback_indices.push(r_idx);
+                    }
+                }
                 continue;
             }
             let Some(rule) = compile_rule(r, synthesis).map(|cr| CompiledRule {
@@ -122,27 +489,42 @@ impl IrMatcher {
                 }
                 g
             }));
-            match rule.first_literal() {
-                Some(word) => by_first_literal.entry(word).or_default().push(idx),
-                None => match rule.index_clause() {
-                    Some(words) => {
-                        for w in words {
-                            general_by_word.entry(w.clone()).or_default().push(idx);
-                        }
-                    }
-                    None => general.push(idx),
-                },
-            }
             compiled.push(rule);
         }
+
+        let buckets = RuleBuckets::from_rules(&compiled);
+
+        let (regexp_set, regexp_set_indices, regexp_fallback_indices) = if linear_srcs.is_empty() {
+            (None, Vec::new(), fallback_indices)
+        } else if let Ok(set) = RegexSetBuilder::new(&linear_srcs)
+            .size_limit(32 * (1 << 20))
+            .build()
+        {
+            (Some(set), linear_indices, fallback_indices)
+        } else {
+            let all = (0..regexp_rules.len()).collect();
+            (None, Vec::new(), all)
+        };
+
         Self {
             rules: compiled,
-            by_first_literal,
-            general,
-            general_by_word,
+            by_word_at_offset: buckets.by_word_at_offset,
+            by_lemma_at_offset: buckets.by_lemma_at_offset,
+            max_anchor_offset: buckets.max_anchor_offset,
+            by_first_tag: buckets.by_first_tag,
+            by_first_tag_byte: buckets.by_first_tag_byte,
+            by_first_chunk: buckets.by_first_chunk,
+            by_first_chunk_all: buckets.by_first_chunk_all,
+            general_by_word: buckets.general_by_word,
+            general_by_lemma: buckets.general_by_lemma,
+            general_by_tag: buckets.general_by_tag,
+            general: buckets.general,
             first_group,
             first_reps,
             regexp_rules,
+            regexp_set,
+            regexp_set_indices,
+            regexp_fallback_indices,
             synthesizer,
             // The operating system's clock where it can be read; wasm has none until the caller
             // supplies one (`SystemTime::now()` panics there).
@@ -221,35 +603,27 @@ impl IrMatcher {
             .iter()
             .map(|t| crate::fold_case(&t.text).collect())
             .collect();
-        // Reused across every (start, rule) pair so the capture slots and failure marks are not
-        // reallocated for each of the thousands of rule attempts per token. Grammar rules do not
-        // match immunized tokens.
-        let mut scratch = MatchScratch {
-            skip_immunized: true,
-            ..MatchScratch::default()
-        };
-        // Per start position, each first-element test's outcome: 0 not run yet, 1 holds, 2 fails.
-        let mut first_ok = vec![0u8; self.first_reps.len()];
+        // Reused across every sentence and (start, rule) pair so scratch, failure marks, and
+        // candidate buffers are not reallocated for each attempt.
+        let mut bufs = ScanBuffers::new(self.first_reps.len(), self.rules.len());
+        let mut sent_idx = SentenceIndex::default();
         // A rule can only match a sentence that contains every word it requires, so it is tried
         // only at positions in such sentences: LT skips rules per sentence the same way
         // (`PatternRule.canBeIgnoredFor`), as it matches one sentence at a time. A match starting
-        // in one sentence and needing a word of the next is one LT never makes. The rules tried
-        // at each position stay in index order.
+        // in one sentence and needing a word of the next is one LT never makes.
         for sentence in sentence_ranges(tokens) {
-            let words = TextWords::from_lower(&lower[sentence.clone()]);
+            sent_idx.fill(tokens, &lower, sentence.clone());
             self.sentence_diagnostics(
-                text,
-                tokens,
-                &lower,
-                sentence,
-                &words,
-                &mut scratch,
-                &mut first_ok,
-                &mut out,
+                text, tokens, &lower, sentence, &sent_idx, &mut bufs, &mut out,
             );
         }
-        for rr in &self.regexp_rules {
-            rr.diagnostics(text, &mut out);
+        if let Some(set) = &self.regexp_set {
+            for set_idx in set.matches(text) {
+                self.regexp_rules[self.regexp_set_indices[set_idx]].diagnostics(text, &mut out);
+            }
+        }
+        for &rr_idx in &self.regexp_fallback_indices {
+            self.regexp_rules[rr_idx].diagnostics(text, &mut out);
         }
         // LT runs its Java rules before the XML ones (order 0; XML rules count from 1).
         if let Some(cr) = &self.compound_rule {
@@ -264,15 +638,263 @@ impl IrMatcher {
         // comes first; that decides which one `SameRuleGroupFilter` keeps. Identical (span, rule)
         // hits, produced at overlapping start positions, are reported once.
         out.sort_by_key(|(order, d)| (d.span.start, *order));
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         out.into_iter()
             .map(|(_, d)| d)
             .filter(|d| seen.insert((d.span, d.code.clone())))
             .collect()
     }
 
+    fn try_candidate(
+        &self,
+        ctx: &SentenceCtx<'_, '_>,
+        start: usize,
+        ri: usize,
+        check_sent_idx: bool,
+        bufs: &mut ScanBuffers,
+        out: &mut Vec<(usize, Diagnostic)>,
+    ) {
+        if bufs.rule_seen_stamp[ri] == bufs.pos_stamp {
+            return;
+        }
+        bufs.rule_seen_stamp[ri] = bufs.pos_stamp;
+        let rule = &self.rules[ri];
+        if check_sent_idx && !bufs.sent_allows(ri, ctx.sent_idx, rule) {
+            return;
+        }
+        let synth = self.synthesizer.as_deref();
+        // A rule whose first element must match here cannot start where its test fails;
+        // the test is run once per start for all rules that share it.
+        if let Some(g) = self.first_group[ri] {
+            if bufs.first_ok_stamp[g] != bufs.pos_stamp {
+                let rep = &self.rules[self.first_reps[g]].elements[0];
+                let ref_ctx = RefCtx { first: None, synth };
+                bufs.first_ok_val[g] = !ctx.tokens[start].immunized
+                    && rep.matcher.matches(ctx.tokens, start, &ref_ctx);
+                bufs.first_ok_stamp[g] = bufs.pos_stamp;
+            }
+            if !bufs.first_ok_val[g] {
+                return;
+            }
+        }
+        let skip_first = self.first_group[ri].is_some();
+        let matched = if rule.is_fixed_linear {
+            match_fixed_linear(
+                &rule.elements,
+                ctx.tokens,
+                start,
+                skip_first,
+                true,
+                synth,
+                &mut bufs.scratch.captures,
+            )
+        } else {
+            bufs.scratch.reset(&rule.elements, ctx.tokens, start);
+            bufs.scratch.skip_immunized = true;
+            match_elements_inner(
+                &rule.elements,
+                0,
+                ctx.tokens,
+                start,
+                &mut bufs.scratch,
+                synth,
+                skip_first,
+            )
+        };
+        if let Some(end) = matched {
+            if suppressed(rule, ctx.tokens, start, end, synth, &mut bufs.anti_scratch) {
+                return;
+            }
+            let verdict = match &rule.filter {
+                None => Verdict::Keep(Vec::new()),
+                Some(f) => {
+                    let marker =
+                        marker_token_range(rule.marker, &bufs.scratch.captures, start, end);
+                    f.evaluate(&Matched {
+                        tokens: ctx.tokens,
+                        lasts: last_tokens(&bufs.scratch.captures),
+                        today: self.clock.as_ref().and_then(|c| c.today()),
+                        lexicon: self.lexicon.as_ref(),
+                        range: start..end,
+                        marker_start: marker.map_or(start, |(s, _)| s),
+                        underlined: marker
+                            .and_then(|(s, e)| {
+                                ctx.text
+                                    .get(ctx.tokens[s].span.start..ctx.tokens[e - 1].span.end)
+                            })
+                            .unwrap_or_default(),
+                    })
+                }
+            };
+            if matches!(verdict, Verdict::Reject) {
+                return;
+            }
+            if let Some(d) = render(
+                rule,
+                ctx.text,
+                ctx.tokens,
+                start,
+                end,
+                &bufs.scratch.captures,
+                synth,
+                verdict,
+            ) {
+                out.push((rule.order, d));
+            }
+        }
+    }
+
+    fn push_general_list(
+        &self,
+        list: &[usize],
+        sent_idx: &SentenceIndex<'_>,
+        bufs: &mut ScanBuffers,
+    ) {
+        for &ri in list {
+            let rule = &self.rules[ri];
+            if bufs.sent_allows(ri, sent_idx, rule) {
+                if rule.first_sent_start {
+                    bufs.cand_sent_start.push(ri);
+                } else {
+                    bufs.cand_general.push(ri);
+                }
+            }
+        }
+    }
+
+    fn fill_general_candidates(&self, sent_idx: &SentenceIndex<'_>, bufs: &mut ScanBuffers) {
+        bufs.cand_general.clear();
+        bufs.cand_sent_start.clear();
+        self.push_general_list(&self.general, sent_idx, bufs);
+        for w in &sent_idx.words {
+            if let Some(list) = self.general_by_word.get(w.as_ref()) {
+                self.push_general_list(list, sent_idx, bufs);
+            }
+        }
+        for l in &sent_idx.lemmas {
+            if let Some(list) = self.general_by_lemma.get(l.as_ref()) {
+                self.push_general_list(list, sent_idx, bufs);
+            }
+        }
+        for &t in &sent_idx.tags {
+            if let Some(list) = self.general_by_tag.get(t) {
+                self.push_general_list(list, sent_idx, bufs);
+            }
+        }
+        bufs.cand_general.sort_unstable();
+        bufs.cand_general.dedup();
+        bufs.cand_sent_start.sort_unstable();
+        bufs.cand_sent_start.dedup();
+    }
+
+    fn maybe_push_offset_cands(
+        &self,
+        ctx: &SentenceCtx<'_, '_>,
+        list: &[(usize, u8)],
+        pos: usize,
+        bufs: &mut ScanBuffers,
+    ) {
+        for &(ri, off) in list {
+            let Some(start) = pos.checked_sub(usize::from(off)) else {
+                continue;
+            };
+            if start < ctx.sentence.start || start >= ctx.sentence.end {
+                continue;
+            }
+            let rel = start - ctx.sentence.start;
+            let rule = &self.rules[ri];
+            if rule.first_sent_start && !bufs.tok_is_sent_start[rel] {
+                continue;
+            }
+            if rule.first_tag_mask != 0 && (bufs.tok_tag_bytes[rel] & rule.first_tag_mask) == 0 {
+                continue;
+            }
+            if bufs.sent_allows(ri, ctx.sent_idx, rule) {
+                bufs.offset_cands.push((start, ri));
+            }
+        }
+    }
+
+    fn collect_lemma_offset_cands(
+        &self,
+        ctx: &SentenceCtx<'_, '_>,
+        pos: usize,
+        low: &str,
+        bufs: &mut ScanBuffers,
+    ) {
+        let lemmas = &ctx.tokens[pos].lemmas;
+        if lemmas.is_empty() {
+            if let Some(list) = self.by_lemma_at_offset.get(low) {
+                self.maybe_push_offset_cands(ctx, list, pos, bufs);
+            }
+            if low.contains('ſ') {
+                let replaced = low.replace('ſ', "s");
+                if let Some(list) = self.by_lemma_at_offset.get(replaced.as_str()) {
+                    self.maybe_push_offset_cands(ctx, list, pos, bufs);
+                }
+            }
+            return;
+        }
+        for lemma in lemmas {
+            if lemma.is_ascii() {
+                if lemma.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    if let Some(list) = self.by_lemma_at_offset.get(lemma.as_str()) {
+                        self.maybe_push_offset_cands(ctx, list, pos, bufs);
+                    }
+                } else {
+                    // nosemgrep: ascii-case-fold-on-text
+                    let folded = lemma.to_ascii_lowercase();
+                    if let Some(list) = self.by_lemma_at_offset.get(folded.as_str()) {
+                        self.maybe_push_offset_cands(ctx, list, pos, bufs);
+                    }
+                }
+            } else {
+                let folded: String = crate::fold_case(lemma).collect();
+                if let Some(list) = self.by_lemma_at_offset.get(folded.as_str()) {
+                    self.maybe_push_offset_cands(ctx, list, pos, bufs);
+                }
+                if folded.contains('ſ') {
+                    let replaced = folded.replace('ſ', "s");
+                    if let Some(list) = self.by_lemma_at_offset.get(replaced.as_str()) {
+                        self.maybe_push_offset_cands(ctx, list, pos, bufs);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_offset_candidates(
+        &self,
+        ctx: &SentenceCtx<'_, '_>,
+        lower: &[String],
+        bufs: &mut ScanBuffers,
+    ) {
+        bufs.offset_cands.clear();
+        if self.by_word_at_offset.is_empty() && self.by_lemma_at_offset.is_empty() {
+            return;
+        }
+        let scan_end = (ctx.sentence.end + self.max_anchor_offset).min(ctx.tokens.len());
+        for (rel, low) in lower[ctx.sentence.start..scan_end].iter().enumerate() {
+            let pos = ctx.sentence.start + rel;
+            if let Some(list) = self.by_word_at_offset.get(low.as_str()) {
+                self.maybe_push_offset_cands(ctx, list, pos, bufs);
+            }
+            if low.contains('ſ') {
+                let replaced = low.replace('ſ', "s");
+                if let Some(list) = self.by_word_at_offset.get(replaced.as_str()) {
+                    self.maybe_push_offset_cands(ctx, list, pos, bufs);
+                }
+            }
+            if !self.by_lemma_at_offset.is_empty() {
+                self.collect_lemma_offset_cands(ctx, pos, low, bufs);
+            }
+        }
+        bufs.offset_cands.sort_unstable();
+        bufs.offset_cands.dedup();
+    }
+
     /// The pattern rules' matches starting in the tokens `sentence` of `tokens`, appended to
-    /// `out`; `words` are that sentence's words.
+    /// `out`; `sent_idx` summarizes that sentence's words/lemmas/tags.
     ///
     /// A match may still run on past the sentence's end. Bounding it there (as LT, matching one
     /// sentence at a time, does) made 3 correct German examples fire on 2026-11-24: our segmenter
@@ -285,92 +907,93 @@ impl IrMatcher {
         tokens: &[Token],
         lower: &[String],
         sentence: std::ops::Range<usize>,
-        words: &TextWords,
-        scratch: &mut MatchScratch,
-        first_ok: &mut [u8],
+        sent_idx: &SentenceIndex<'_>,
+        bufs: &mut ScanBuffers,
         out: &mut Vec<(usize, Diagnostic)>,
     ) {
-        let synth = self.synthesizer.as_deref();
-        let possible = |ri: &usize| words.allows(&self.rules[*ri].required);
-        let mut general: Vec<usize> = words
-            .present
-            .iter()
-            .filter_map(|w| self.general_by_word.get(w.as_str()))
-            .flatten()
-            .copied()
-            .filter(possible)
-            .chain(self.general.iter().copied())
-            .collect();
-        general.sort_unstable();
-        general.dedup();
-        for start in sentence {
-            let key = &lower[start];
-            first_ok.fill(0);
-            let literal = self
-                .by_first_literal
-                .get(key)
-                .map_or(&[][..], Vec::as_slice);
-            for &ri in general
-                .iter()
-                .chain(literal.iter().filter(|ri| possible(ri)))
-            {
-                let rule = &self.rules[ri];
-                // A rule whose first element must match here cannot start where its test fails;
-                // the test is run once per start for all rules that share it.
-                if let Some(g) = self.first_group[ri] {
-                    if first_ok[g] == 0 {
-                        let rep = &self.rules[self.first_reps[g]].elements[0];
-                        let ctx = RefCtx { first: None, synth };
-                        first_ok[g] = if rep.matcher.matches(tokens, start, &ctx) {
-                            1
-                        } else {
-                            2
-                        };
-                    }
-                    if first_ok[g] == 2 {
-                        continue;
+        bufs.next_sentence();
+        bufs.tok_tag_bytes.clear();
+        bufs.tok_is_sent_start.clear();
+        for tok in &tokens[sentence.clone()] {
+            let mut mask = 0u128;
+            let mut is_ss = false;
+            for tag in &tok.tags {
+                if tag == "SENT_START" {
+                    is_ss = true;
+                }
+                if let Some(&b) = tag.as_bytes().first() {
+                    if b < 128 {
+                        mask |= 1u128 << b;
                     }
                 }
-                scratch.reset(&rule.elements, tokens, start);
-                if let Some(end) = match_elements(&rule.elements, 0, tokens, start, scratch, synth)
-                {
-                    if suppressed(rule, tokens, start, end, synth) {
-                        continue;
+            }
+            bufs.tok_tag_bytes.push(mask);
+            bufs.tok_is_sent_start.push(is_ss);
+        }
+        self.fill_general_candidates(sent_idx, bufs);
+        let ctx = SentenceCtx {
+            text,
+            tokens,
+            sentence: sentence.clone(),
+            sent_idx,
+        };
+        self.collect_offset_candidates(&ctx, lower, bufs);
+        let mut off_i = 0usize;
+        for start in sentence.clone() {
+            bufs.next_pos();
+            let rel = start - sentence.start;
+            let is_ss = bufs.tok_is_sent_start[rel];
+            let tok_mask = bufs.tok_tag_bytes[rel];
+            while off_i < bufs.offset_cands.len() && bufs.offset_cands[off_i].0 == start {
+                let ri = bufs.offset_cands[off_i].1;
+                off_i += 1;
+                self.try_candidate(&ctx, start, ri, false, bufs, out);
+            }
+            if is_ss {
+                for si in 0..bufs.cand_sent_start.len() {
+                    let ri = bufs.cand_sent_start[si];
+                    let mask = self.rules[ri].first_tag_mask;
+                    if mask == 0 || (tok_mask & mask) != 0 {
+                        self.try_candidate(&ctx, start, ri, false, bufs, out);
                     }
-                    let verdict = match &rule.filter {
-                        None => Verdict::Keep(Vec::new()),
-                        Some(f) => {
-                            let marker =
-                                marker_token_range(rule.marker, &scratch.captures, start, end);
-                            f.evaluate(&Matched {
-                                tokens,
-                                lasts: last_tokens(&scratch.captures),
-                                today: self.clock.as_ref().and_then(|c| c.today()),
-                                lexicon: self.lexicon.as_ref(),
-                                range: start..end,
-                                marker_start: marker.map_or(start, |(s, _)| s),
-                                underlined: marker
-                                    .and_then(|(s, e)| {
-                                        text.get(tokens[s].span.start..tokens[e - 1].span.end)
-                                    })
-                                    .unwrap_or_default(),
-                            })
+                }
+            }
+            for gi in 0..bufs.cand_general.len() {
+                let ri = bufs.cand_general[gi];
+                let mask = self.rules[ri].first_tag_mask;
+                if mask == 0 || (tok_mask & mask) != 0 {
+                    self.try_candidate(&ctx, start, ri, false, bufs, out);
+                }
+            }
+            let tok = &tokens[start];
+            for tag in &tok.tags {
+                if let Some(list) = self.by_first_tag.get(tag.as_str()) {
+                    for &ri in list {
+                        self.try_candidate(&ctx, start, ri, true, bufs, out);
+                    }
+                }
+            }
+            let mut m = tok_mask;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                m &= m - 1;
+                for &ri in &self.by_first_tag_byte[b] {
+                    self.try_candidate(&ctx, start, ri, true, bufs, out);
+                }
+            }
+            match &tok.chunks {
+                Some(chunks) => {
+                    for chunk in chunks {
+                        if let Some(list) = self.by_first_chunk.get(chunk.as_str()) {
+                            for &ri in list {
+                                self.try_candidate(&ctx, start, ri, true, bufs, out);
+                            }
                         }
-                    };
-                    if matches!(verdict, Verdict::Reject) {
-                        continue;
                     }
-                    if let Some(d) = render(
-                        rule,
-                        text,
-                        tokens,
-                        start,
-                        end,
-                        &scratch.captures,
-                        self.synthesizer.as_deref(),
-                        verdict,
-                    ) {
-                        out.push((rule.order, d));
+                }
+                None => {
+                    for &ri in &self.by_first_chunk_all {
+                        self.try_candidate(&ctx, start, ri, true, bufs, out);
                     }
                 }
             }
@@ -396,48 +1019,49 @@ struct CompiledRule {
     /// Case-folded words a text needs for the rule to match: each clause needs one of its words
     /// among the text's tokens. See [`CompiledRule::required_words`].
     required: Vec<Vec<String>>,
+    /// Case-folded lemmas (or surface fallback) required when `inflected="yes"` tokens appear.
+    required_lemmas: Vec<Vec<String>>,
+    /// Exact POS tag clauses required in the sentence.
+    required_tags: Vec<Vec<Box<str>>>,
+    /// Leading POS tag byte masks required in the sentence.
+    required_tag_bytes: Vec<u128>,
+    /// Fixed-width (`min == 1`, `max == 1`, `skip == 0`, no back-ref) fast path eligible.
+    is_fixed_linear: bool,
+    /// First element requires `SENT_START`.
+    first_sent_start: bool,
+    /// Leading POS tag byte mask required on element 0 (0 if unconstrained).
+    first_tag_mask: u128,
     message: String,
     elements: Vec<Elem>,
     marker: Option<(usize, usize)>,
     /// Indexed like the IR rule's suggestions; `None` where a template cannot render.
     suggestions: Vec<Option<CompiledSuggestion>>,
     /// Antipattern element sequences; if any matches overlapping the rule's match, suppress it.
-    antipatterns: Vec<Vec<Elem>>,
+    antipatterns: Vec<CompiledAntiPattern>,
     /// Whether suggestions follow the matched text's case (see [`CaseAdjust`]).
     adjust_case: bool,
     /// The rule's `<filter>`, run on each match after the antipatterns.
     filter: Option<CompiledFilter>,
 }
 
-/// The case-folded surfaces of a text's (or a sentence's) tokens, as the required-word prefilter
-/// reads them.
+/// The case-folded surfaces of a text's tokens, used by the disambiguator's required-word
+/// prefilter.
 struct TextWords {
     /// Every folded surface, plus a spelling with `s` for each that has `ſ` (long s): a
     /// case-insensitive regex matches `ſ` where its word has `s`, which lower-casing does not give.
-    present: HashSet<String>,
+    present: FxHashSet<String>,
 }
 
 impl TextWords {
-    fn new(tokens: &[Token]) -> Self {
-        let lower: Vec<String> = tokens
-            .iter()
-            .map(|t| crate::fold_case(&t.text).collect())
-            .collect();
-        Self::from_lower(&lower)
-    }
-
     /// From token surfaces already case-folded ([`crate::fold_case`]).
     fn from_lower(lower: &[String]) -> Self {
-        let present = lower
-            .iter()
-            .cloned()
-            .chain(
-                lower
-                    .iter()
-                    .filter(|w| w.contains('ſ'))
-                    .map(|w| w.replace('ſ', "s")),
-            )
-            .collect();
+        let mut present = FxHashSet::with_capacity_and_hasher(lower.len(), FxBuildHasher);
+        for w in lower {
+            if w.contains('ſ') {
+                present.insert(w.replace('ſ', "s"));
+            }
+            present.insert(w.clone());
+        }
         Self { present }
     }
 
@@ -447,6 +1071,91 @@ impl TextWords {
         required
             .iter()
             .all(|clause| clause.iter().any(|w| self.present.contains(w)))
+    }
+}
+
+#[derive(Default)]
+struct SentenceIndex<'t> {
+    words: FxHashSet<Cow<'t, str>>,
+    lemmas: FxHashSet<Cow<'t, str>>,
+    tags: FxHashSet<&'t str>,
+    tag_first_bytes: u128,
+}
+
+impl<'t> SentenceIndex<'t> {
+    fn clear(&mut self) {
+        self.words.clear();
+        self.lemmas.clear();
+        self.tags.clear();
+        self.tag_first_bytes = 0;
+    }
+
+    fn fill(&mut self, tokens: &'t [Token], lower: &'t [String], range: std::ops::Range<usize>) {
+        self.clear();
+        for (tok, low) in tokens[range.clone()].iter().zip(&lower[range]) {
+            self.words.insert(Cow::Borrowed(low.as_str()));
+            if low.contains('ſ') {
+                self.words.insert(Cow::Owned(low.replace('ſ', "s")));
+            }
+            if tok.lemmas.is_empty() {
+                self.lemmas.insert(Cow::Borrowed(low.as_str()));
+                if low.contains('ſ') {
+                    self.lemmas.insert(Cow::Owned(low.replace('ſ', "s")));
+                }
+            } else {
+                for lemma in &tok.lemmas {
+                    if lemma.is_ascii() {
+                        if lemma.bytes().all(|b| !b.is_ascii_uppercase()) {
+                            self.lemmas.insert(Cow::Borrowed(lemma.as_str()));
+                        } else {
+                            // nosemgrep: ascii-case-fold-on-text
+                            self.lemmas.insert(Cow::Owned(lemma.to_ascii_lowercase()));
+                        }
+                    } else {
+                        let folded: String = crate::fold_case(lemma).collect();
+                        if folded.contains('ſ') {
+                            self.lemmas.insert(Cow::Owned(folded.replace('ſ', "s")));
+                        }
+                        self.lemmas.insert(Cow::Owned(folded));
+                    }
+                }
+            }
+            for tag in &tok.tags {
+                self.tags.insert(tag.as_str());
+                if let Some(&b) = tag.as_bytes().first() {
+                    if b < 128 {
+                        self.tag_first_bytes |= 1u128 << b;
+                    }
+                }
+            }
+        }
+    }
+
+    fn allows(&self, rule: &CompiledRule) -> bool {
+        if !rule
+            .required_tag_bytes
+            .iter()
+            .all(|&mask| (self.tag_first_bytes & mask) != 0)
+        {
+            return false;
+        }
+        if !rule
+            .required
+            .iter()
+            .all(|clause| clause.iter().any(|w| self.words.contains(w.as_str())))
+        {
+            return false;
+        }
+        if !rule
+            .required_tags
+            .iter()
+            .all(|clause| clause.iter().any(|t| self.tags.contains(t.as_ref())))
+        {
+            return false;
+        }
+        rule.required_lemmas
+            .iter()
+            .all(|clause| clause.iter().any(|l| self.lemmas.contains(l.as_str())))
     }
 }
 
@@ -523,6 +1232,220 @@ enum CompiledPart {
     },
 }
 
+fn smallest_clause<S: AsRef<str>>(clauses: &[Vec<S>]) -> Option<&[S]> {
+    clauses
+        .iter()
+        .min_by_key(|c| {
+            (
+                c.len(),
+                std::cmp::Reverse(c.iter().map(|s| s.as_ref().len()).min()),
+            )
+        })
+        .map(Vec::as_slice)
+}
+
+fn clause_score<S: AsRef<str>>(clause: &[S], freq: &FxHashMap<&str, u32>) -> (bool, u64, usize) {
+    let sum: u64 = clause
+        .iter()
+        .map(|w| u64::from(freq.get(w.as_ref()).copied().unwrap_or(0)))
+        .sum();
+    (clause.len() > 1, sum, clause.len())
+}
+
+fn smallest_clause_by_freq<'a, S: AsRef<str>>(
+    clauses: &'a [Vec<S>],
+    freq: &FxHashMap<&str, u32>,
+) -> Option<&'a [S]> {
+    clauses
+        .iter()
+        .filter(|c| !c.is_empty())
+        .min_by_key(|c| clause_score(c, freq))
+        .map(Vec::as_slice)
+}
+
+fn fixed_offset_prefix_len(elements: &[Elem]) -> usize {
+    let mut len = 0usize;
+    for k in 0..elements.len().min(16) {
+        if k > 0 {
+            let prev = &elements[k - 1];
+            if prev.min != 1 || prev.max != 1 || prev.skip != 0 {
+                break;
+            }
+        }
+        len = k + 1;
+    }
+    len
+}
+
+fn elements_fixed_linear(elements: &[Elem]) -> bool {
+    !elements.is_empty()
+        && elements
+            .iter()
+            .all(|e| e.min == 1 && e.max == 1 && e.skip == 0 && !e.has_ref)
+}
+
+fn matcher_has_next_exc(matcher: &Matcher) -> bool {
+    let has_next = |tm: &TokenMatcher| {
+        tm.exceptions
+            .iter()
+            .any(|e| e.scope == ExceptionScope::Next)
+    };
+    match matcher {
+        Matcher::One(m) => has_next(m),
+        Matcher::Or(ms) | Matcher::And(ms) => ms.iter().any(has_next),
+    }
+}
+
+fn elem_requires_sent_start(elem: &Elem) -> bool {
+    if elem.min == 0 || elem.has_ref {
+        return false;
+    }
+    first_exact_tags(elem).is_some_and(|tags| tags.len() == 1 && &*tags[0] == "SENT_START")
+}
+
+fn first_surface_words(elem: &Elem) -> Option<Vec<Box<str>>> {
+    fn tok_words(m: &TokenMatcher) -> Option<&[String]> {
+        (!m.negate && !m.inflected)
+            .then_some(m.words.as_deref())
+            .flatten()
+    }
+    if elem.min == 0 || elem.has_ref {
+        return None;
+    }
+    match &elem.matcher {
+        Matcher::One(m) => tok_words(m).map(|ws| ws.iter().map(|s| s.as_str().into()).collect()),
+        Matcher::And(ms) => ms
+            .iter()
+            .filter_map(tok_words)
+            .min_by_key(|ws| ws.len())
+            .map(|ws| ws.iter().map(|s| s.as_str().into()).collect()),
+        Matcher::Or(ms) => {
+            if ms.is_empty() {
+                return None;
+            }
+            let mut all: Vec<Box<str>> = Vec::new();
+            for m in ms {
+                for w in tok_words(m)? {
+                    all.push(w.as_str().into());
+                }
+            }
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
+    }
+}
+
+fn first_lemma_words(elem: &Elem) -> Option<Vec<Box<str>>> {
+    fn tok_lemmas(m: &TokenMatcher) -> Option<&[String]> {
+        (!m.negate && m.inflected)
+            .then_some(m.words.as_deref())
+            .flatten()
+    }
+    if elem.min == 0 || elem.has_ref {
+        return None;
+    }
+    match &elem.matcher {
+        Matcher::One(m) => tok_lemmas(m).map(|ws| ws.iter().map(|s| s.as_str().into()).collect()),
+        Matcher::And(ms) => ms
+            .iter()
+            .filter_map(tok_lemmas)
+            .min_by_key(|ws| ws.len())
+            .map(|ws| ws.iter().map(|s| s.as_str().into()).collect()),
+        Matcher::Or(ms) => {
+            if ms.is_empty() {
+                return None;
+            }
+            let mut all: Vec<Box<str>> = Vec::new();
+            for m in ms {
+                for w in tok_lemmas(m)? {
+                    all.push(w.as_str().into());
+                }
+            }
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
+    }
+}
+
+fn first_exact_tags(elem: &Elem) -> Option<Vec<Box<str>>> {
+    fn tok_tags(m: &TokenMatcher) -> Option<Vec<&str>> {
+        (!m.negate_pos)
+            .then(|| m.postag.as_ref().and_then(TagMatch::exact_tags))
+            .flatten()
+    }
+    if elem.min == 0 || elem.has_ref {
+        return None;
+    }
+    match &elem.matcher {
+        Matcher::One(m) => tok_tags(m).map(|ts| ts.into_iter().map(Into::into).collect()),
+        Matcher::And(ms) => ms
+            .iter()
+            .filter_map(tok_tags)
+            .min_by_key(Vec::len)
+            .map(|ts| ts.into_iter().map(Into::into).collect()),
+        Matcher::Or(ms) => {
+            if ms.is_empty() {
+                return None;
+            }
+            let mut all: Vec<Box<str>> = Vec::new();
+            for m in ms {
+                for t in tok_tags(m)? {
+                    all.push(t.into());
+                }
+            }
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
+    }
+}
+
+fn first_tag_bytes(elem: &Elem) -> Option<u128> {
+    if elem.min == 0 || elem.has_ref {
+        return None;
+    }
+    let tok_bytes = |m: &TokenMatcher| -> Option<u128> {
+        (!m.negate_pos)
+            .then(|| m.postag.as_ref().and_then(TagMatch::first_bytes))
+            .flatten()
+    };
+    match &elem.matcher {
+        Matcher::One(m) => tok_bytes(m),
+        Matcher::And(ms) => ms
+            .iter()
+            .filter_map(tok_bytes)
+            .min_by_key(|mask| mask.count_ones()),
+        Matcher::Or(ms) => {
+            if ms.is_empty() {
+                return None;
+            }
+            let mut mask = 0u128;
+            for m in ms {
+                mask |= tok_bytes(m)?;
+            }
+            (mask != 0).then_some(mask)
+        }
+    }
+}
+
+fn first_exact_chunks(elem: &Elem) -> Option<Vec<Box<str>>> {
+    fn tok_chunks(m: &TokenMatcher) -> Option<Vec<&str>> {
+        (!m.negate)
+            .then(|| m.chunk.as_ref().and_then(|c| c.test.exact_tags()))
+            .flatten()
+    }
+    if elem.min == 0 || elem.has_ref {
+        return None;
+    }
+    let first_tok = match &elem.matcher {
+        Matcher::One(m) => Some(m),
+        Matcher::Or(ms) | Matcher::And(ms) => ms.first(),
+    };
+    tok_chunks(first_tok?).map(|cs| cs.into_iter().map(Into::into).collect())
+}
+
 impl CompiledRule {
     /// What a text must contain for this rule to match anywhere in it, as clauses that each
     /// need one of their words: for every element that must match at least once, the words its
@@ -540,10 +1463,9 @@ impl CompiledRule {
             .flat_map(|e| match &e.matcher {
                 Matcher::One(m) => words(m).into_iter().collect::<Vec<_>>(),
                 Matcher::And(ms) => ms.iter().filter_map(words).collect(),
-                Matcher::Or(ms) => ms
-                    .iter()
-                    .map(words)
-                    .collect::<Option<Vec<_>>>()
+                Matcher::Or(ms) => (!ms.is_empty())
+                    .then(|| ms.iter().map(words).collect::<Option<Vec<_>>>())
+                    .flatten()
                     .map(|alts| {
                         let mut all: Vec<String> = alts.into_iter().flatten().collect();
                         all.sort_unstable();
@@ -559,27 +1481,96 @@ impl CompiledRule {
         clauses
     }
 
-    /// The clause to index the rule by: the fewest words, then the longest shortest word (long
-    /// words tend to be rare, so the rule is tried in fewest texts).
-    fn index_clause(&self) -> Option<&[String]> {
-        self.required
+    fn required_lemmas(elements: &[Elem]) -> Vec<Vec<String>> {
+        let lemmas = |m: &TokenMatcher| {
+            (!m.negate && m.inflected)
+                .then(|| m.words.clone())
+                .flatten()
+        };
+        let mut clauses: Vec<Vec<String>> = elements
             .iter()
-            .min_by_key(|c| (c.len(), std::cmp::Reverse(c.iter().map(String::len).min())))
-            .map(Vec::as_slice)
+            .filter(|e| e.min >= 1)
+            .flat_map(|e| match &e.matcher {
+                Matcher::One(m) => lemmas(m).into_iter().collect::<Vec<_>>(),
+                Matcher::And(ms) => ms.iter().filter_map(lemmas).collect(),
+                Matcher::Or(ms) => (!ms.is_empty())
+                    .then(|| ms.iter().map(lemmas).collect::<Option<Vec<_>>>())
+                    .flatten()
+                    .map(|alts| {
+                        let mut all: Vec<String> = alts.into_iter().flatten().collect();
+                        all.sort_unstable();
+                        all.dedup();
+                        all
+                    })
+                    .into_iter()
+                    .collect(),
+            })
+            .collect();
+        clauses.sort_unstable();
+        clauses.dedup();
+        clauses
     }
 
-    /// The first element's literal case-folded word, if it is an un-negated literal-text token —
-    /// used to index the rule so it is only attempted where that word occurs.
-    fn first_literal(&self) -> Option<String> {
-        let Matcher::One(m) = &self.elements.first()?.matcher else {
-            return None; // or/and groups are tried at every position
+    fn required_tags(elements: &[Elem]) -> Vec<Vec<Box<str>>> {
+        let tags = |m: &TokenMatcher| -> Option<Vec<Box<str>>> {
+            (!m.negate_pos)
+                .then(|| m.postag.as_ref().and_then(TagMatch::exact_tags))
+                .flatten()
+                .map(|ts| ts.into_iter().map(Into::into).collect())
         };
-        match (&m.text, m.negate, &m.postag) {
-            (Some(TextMatch::Literal { value, .. }), false, None) if !m.inflected => {
-                Some(crate::fold_case(value).collect())
-            }
-            _ => None,
-        }
+        let mut clauses: Vec<Vec<Box<str>>> = elements
+            .iter()
+            .filter(|e| e.min >= 1)
+            .flat_map(|e| match &e.matcher {
+                Matcher::One(m) => tags(m).into_iter().collect::<Vec<_>>(),
+                Matcher::And(ms) => ms.iter().filter_map(tags).collect(),
+                Matcher::Or(ms) => (!ms.is_empty())
+                    .then(|| ms.iter().map(tags).collect::<Option<Vec<_>>>())
+                    .flatten()
+                    .map(|alts| {
+                        let mut all: Vec<Box<str>> = alts.into_iter().flatten().collect();
+                        all.sort_unstable();
+                        all.dedup();
+                        all
+                    })
+                    .into_iter()
+                    .collect(),
+            })
+            .filter(|cl| !(cl.len() == 1 && &*cl[0] == "SENT_START"))
+            .collect();
+        clauses.sort_unstable();
+        clauses.dedup();
+        clauses
+    }
+
+    fn required_tag_bytes(elements: &[Elem]) -> Vec<u128> {
+        let bytes = |m: &TokenMatcher| -> Option<u128> {
+            (!m.negate_pos)
+                .then(|| m.postag.as_ref().and_then(TagMatch::first_bytes))
+                .flatten()
+        };
+        let mut masks: Vec<u128> = elements
+            .iter()
+            .filter(|e| e.min >= 1)
+            .flat_map(|e| match &e.matcher {
+                Matcher::One(m) => bytes(m).into_iter().collect::<Vec<_>>(),
+                Matcher::And(ms) => ms.iter().filter_map(bytes).collect(),
+                Matcher::Or(ms) => (!ms.is_empty())
+                    .then(|| {
+                        let mut msum = 0u128;
+                        for m in ms {
+                            msum |= bytes(m)?;
+                        }
+                        (msum != 0).then_some(msum)
+                    })
+                    .flatten()
+                    .into_iter()
+                    .collect(),
+            })
+            .collect();
+        masks.sort_unstable();
+        masks.dedup();
+        masks
     }
 }
 
@@ -591,6 +1582,8 @@ struct Elem {
     skip: usize,
     /// The matcher holds a back-reference, so its outcome depends on the first matched token.
     has_ref: bool,
+    /// Whether any constraint in this element has a `scope="next"` exception.
+    has_next_exc: bool,
 }
 
 /// How a single token position is matched.
@@ -632,11 +1625,34 @@ struct ChunkTest {
     tag: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextPred {
+    AllAsciiDigits,
+    AsciiDigits1To2,
+    HasAsciiAlnumCi,
+    HasAsciiAlphaCi,
+    StartsWithAsciiUpper { min_chars: usize },
+    StartsWithDeUpper { min_chars: usize },
+    StartsWithDeLower,
+    AsciiTitleCase { min_lower: usize },
+    AllAsciiLower,
+    AllAsciiUpper,
+}
+
 enum TextMatch {
     Literal {
-        value: String,
+        value: Box<str>,
+        folded: Box<str>,
         case_sensitive: bool,
+        ascii_only: bool,
     },
+    WordSet {
+        words: Box<[Box<str>]>,
+        set: Option<FxHashSet<Box<str>>>,
+        case_sensitive: bool,
+        ascii_only: bool,
+    },
+    Pred(TextPred),
     Regex(TextRegex),
     /// The text of another matched token (`<match no>` in a token), known only while matching.
     BackRef(Box<CompiledBackRef>),
@@ -729,16 +1745,88 @@ impl CompiledBackRef {
 }
 
 enum TagMatch {
-    Literal(String),
-    Regex(Arc<Regex>),
+    Literal(Box<str>),
+    Prefix(Box<str>),
+    PrefixNonEmpty(Box<str>),
+    Contains(Box<str>),
+    OneOf(Box<[Box<str>]>),
+    PrefixOneOf(Box<[Box<str>]>),
+    Mixed {
+        exact: Box<[Box<str>]>,
+        prefixes: Box<[Box<str>]>,
+    },
+    Regex {
+        re: Arc<Regex>,
+        leading_byte: Option<u8>,
+    },
+}
+
+fn tag_first_byte_mask(tags: &[Box<str>]) -> Option<u128> {
+    let mut mask = 0u128;
+    for t in tags {
+        let &b = t.as_bytes().first()?;
+        if b >= 128 {
+            return None;
+        }
+        mask |= 1u128 << b;
+    }
+    (mask != 0).then_some(mask)
 }
 
 impl TagMatch {
     /// Whether this matcher accepts the POS `tag`.
+    #[inline]
     fn matches(&self, tag: &str) -> bool {
         match self {
-            TagMatch::Literal(p) => p == tag,
-            TagMatch::Regex(re) => re.is_match(tag),
+            Self::Literal(p) => tag == &**p,
+            Self::Prefix(p) => tag.starts_with(&**p),
+            Self::PrefixNonEmpty(p) => tag.len() > p.len() && tag.starts_with(&**p),
+            Self::Contains(p) => tag.contains(&**p),
+            Self::OneOf(ps) => ps.iter().any(|p| tag == &**p),
+            Self::PrefixOneOf(ps) => ps.iter().any(|p| tag.starts_with(&**p)),
+            Self::Mixed { exact, prefixes } => {
+                exact.iter().any(|p| tag == &**p) || prefixes.iter().any(|p| tag.starts_with(&**p))
+            }
+            Self::Regex { re, leading_byte } => {
+                if let Some(b) = leading_byte {
+                    if tag.as_bytes().first() != Some(b) {
+                        return false;
+                    }
+                }
+                re.is_match(tag)
+            }
+        }
+    }
+
+    #[inline]
+    fn is_cheap(&self) -> bool {
+        !matches!(self, Self::Regex { .. })
+    }
+
+    fn exact_tags(&self) -> Option<Vec<&str>> {
+        match self {
+            Self::Literal(p) => Some(vec![p.as_ref()]),
+            Self::OneOf(ps) => Some(ps.iter().map(AsRef::as_ref).collect()),
+            _ => None,
+        }
+    }
+
+    fn first_bytes(&self) -> Option<u128> {
+        match self {
+            Self::Literal(p) | Self::Prefix(p) | Self::PrefixNonEmpty(p) => p
+                .as_bytes()
+                .first()
+                .copied()
+                .filter(|&b| b < 128)
+                .map(|b| 1u128 << b),
+            Self::OneOf(ps) | Self::PrefixOneOf(ps) => tag_first_byte_mask(ps),
+            Self::Mixed { exact, prefixes } => {
+                Some(tag_first_byte_mask(exact)? | tag_first_byte_mask(prefixes)?)
+            }
+            Self::Contains(_) => None,
+            Self::Regex { leading_byte, .. } => {
+                leading_byte.filter(|&b| b < 128).map(|b| 1u128 << b)
+            }
         }
     }
 }
@@ -787,13 +1875,19 @@ fn compile_rule(r: &Rule, synthesis: bool) -> Option<CompiledRule> {
     let antipatterns = r
         .antipatterns
         .iter()
-        .filter_map(|ap| compile_elements(ap))
+        .filter_map(|ap| compile_antipattern(ap))
         .collect();
     Some(CompiledRule {
         id: r.id.clone(),
         priority: r.priority,
         order: 0,
         required: CompiledRule::required_words(&elements),
+        required_lemmas: CompiledRule::required_lemmas(&elements),
+        required_tags: CompiledRule::required_tags(&elements),
+        required_tag_bytes: CompiledRule::required_tag_bytes(&elements),
+        is_fixed_linear: elements_fixed_linear(&elements),
+        first_sent_start: elem_requires_sent_start(&elements[0]),
+        first_tag_mask: first_tag_bytes(&elements[0]).unwrap_or(0),
         message: r.message.clone(),
         elements,
         marker,
@@ -913,14 +2007,21 @@ impl CompiledRegexpRule {
     /// Append a diagnostic for each regex match over `text`.
     /// Each is paired with the rule's [`CompiledRegexpRule::order`].
     fn diagnostics(&self, text: &str, out: &mut Vec<(usize, Diagnostic)>) {
+        let caps_list = self.regex.all_captures(text);
+        if caps_list.is_empty() {
+            return;
+        }
         // LT's filter drops a match that touches (even at one end) a match of an antipattern.
-        let anti: Vec<(usize, usize)> = self
-            .anti
-            .iter()
-            .flat_map(|re| re.all_captures(text))
-            .filter_map(|g| g.span(0))
-            .collect();
-        for caps in self.regex.all_captures(text) {
+        let anti: Vec<(usize, usize)> = if self.anti.is_empty() {
+            Vec::new()
+        } else {
+            self.anti
+                .iter()
+                .flat_map(|re| re.all_captures(text))
+                .filter_map(|g| g.span(0))
+                .collect()
+        };
+        for caps in caps_list {
             let Some((m_start, m_end)) = self
                 .mark
                 .and_then(|g| caps.span(g))
@@ -972,9 +2073,64 @@ impl CompiledRegexpRule {
     }
 }
 
+/// Strip `(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)` assertions from a translated regex so a
+/// backtracking pattern can participate in a fast `RegexSet` prefilter. Returns `None` on
+/// backreferences, unbalanced brackets, or quantified look-arounds.
+fn strip_lookarounds(src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut copy_from = 0usize;
+    let mut in_class = false;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let next = *b.get(i + 1)?;
+            if !in_class && next.is_ascii_digit() && next != b'0' {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b[i] == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b[i] {
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b'(' if b[i..].starts_with(b"(?=")
+                || b[i..].starts_with(b"(?!")
+                || b[i..].starts_with(b"(?<=")
+                || b[i..].starts_with(b"(?<!") =>
+            {
+                out.push_str(&src[copy_from..i]);
+                let skip = if b[i..].starts_with(b"(?<") { 4 } else { 3 };
+                let close = find_closing_paren(b, i + skip)?;
+                if matches!(b.get(close + 1), Some(b'?' | b'*' | b'+' | b'{')) {
+                    return None;
+                }
+                i = close + 1;
+                copy_from = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if in_class {
+        return None;
+    }
+    out.push_str(&src[copy_from..]);
+    (!out.is_empty()).then_some(out)
+}
+
 /// Compile a rule whose pattern is a rule-level `<regexp>`; `None` if the regex does not compile or
-/// no suggestion renders.
-fn compile_regexp_rule(r: &Rule) -> Option<CompiledRegexpRule> {
+/// no suggestion renders. Also returns a linear regex source for `RegexSet` prefiltering (exact
+/// for `TextRegex::Linear`, or look-around-stripped when valid for `TextRegex::Backtracking`).
+fn compile_regexp_rule(r: &Rule) -> Option<(CompiledRegexpRule, Option<String>)> {
     let (pattern, mark, case_sensitive) = r.pattern.iter().find_map(|c| match c {
         Construct::Regexp {
             pattern,
@@ -988,20 +2144,30 @@ fn compile_regexp_rule(r: &Rule) -> Option<CompiledRegexpRule> {
     } else {
         format!("(?i){pattern}")
     };
-    let regex = crate::lookaround::compile(&crate::java_regex::translate(&src))?;
+    let translated = crate::java_regex::translate(&src);
+    let regex = crate::lookaround::compile(&translated)?;
+    let prefilter_src = match regex {
+        TextRegex::Linear(_) => Some(translated.into_owned()),
+        TextRegex::Backtracking(_) => {
+            strip_lookarounds(&translated).filter(|s| crate::regex_cache::compile(s).is_some())
+        }
+    };
     let anti = regexp_anti_patterns(&r.pattern)?;
     // Capture groups carry no tags, so there is nothing to synthesize from.
     let suggestions = compile_suggestions(&r.suggestions, false)?;
-    Some(CompiledRegexpRule {
-        id: r.id.clone(),
-        priority: r.priority,
-        order: 0,
-        message: r.message.clone(),
-        regex,
-        anti,
-        mark,
-        suggestions,
-    })
+    Some((
+        CompiledRegexpRule {
+            id: r.id.clone(),
+            priority: r.priority,
+            order: 0,
+            message: r.message.clone(),
+            regex,
+            anti,
+            mark,
+            suggestions,
+        },
+        prefilter_src,
+    ))
 }
 
 /// The antipatterns of a regexp rule's `RegexAntiPatternFilter` (LT v6.8,
@@ -1077,6 +2243,20 @@ fn dedup_suggestions<'a>(rendered: impl Iterator<Item = (&'a [String], bool)>) -
     out
 }
 
+struct CompiledAntiPattern {
+    elements: Vec<Elem>,
+    is_fixed_linear: bool,
+}
+
+fn compile_antipattern(constructs: &[Construct]) -> Option<CompiledAntiPattern> {
+    let elements = compile_elements(constructs)?;
+    let is_fixed_linear = elements_fixed_linear(&elements);
+    Some(CompiledAntiPattern {
+        elements,
+        is_fixed_linear,
+    })
+}
+
 /// Compile a construct list (antipattern body) into matchable elements; `None` if it contains an
 /// unsupported construct or an uncompilable regex (so it cannot suppress). Markers are ignored.
 fn compile_elements(constructs: &[Construct]) -> Option<Vec<Elem>> {
@@ -1115,12 +2295,14 @@ fn compile_construct(c: &Construct) -> Option<Elem> {
     let (min, max, skip) = quant.map_or((1, 1, 0), quantifiers);
     let has_ref =
         matches!(&matcher, Matcher::One(m) if matches!(m.text, Some(TextMatch::BackRef(_))));
+    let has_next_exc = matcher_has_next_exc(&matcher);
     Some(Elem {
         matcher,
         min,
         max,
         skip,
         has_ref,
+        has_next_exc,
     })
 }
 
@@ -1161,11 +2343,7 @@ fn token_matcher(
 ) -> Option<TokenMatcher> {
     let chunk = match t.chunk.as_deref() {
         Some(c) => Some(ChunkTest {
-            test: if c.regexp {
-                TagMatch::Regex(anchored(&c.tag, false)?)
-            } else {
-                TagMatch::Literal(c.tag.clone())
-            },
+            test: compile_tag_match(&c.tag, c.regexp)?,
             tag: c.tag.clone(),
         }),
         None => None,
@@ -1174,7 +2352,27 @@ fn token_matcher(
     let exceptions = t.exceptions.iter().filter_map(compile_exception).collect();
     // Only a text test compiled from `t.text` itself: a back-reference's template is no word.
     let words = match &text {
-        Some(TextMatch::Literal { .. } | TextMatch::Regex(_)) => t
+        Some(TextMatch::Literal { folded, .. }) => {
+            (!folded.is_empty()).then(|| vec![(**folded).to_owned()])
+        }
+        Some(TextMatch::WordSet {
+            words,
+            case_sensitive,
+            ..
+        }) => {
+            if *case_sensitive {
+                let mut folded: Vec<String> = words
+                    .iter()
+                    .map(|w| crate::fold_case(w).collect())
+                    .collect();
+                folded.sort_unstable();
+                folded.dedup();
+                Some(folded)
+            } else {
+                Some(words.iter().map(|w| (**w).to_owned()).collect())
+            }
+        }
+        Some(TextMatch::Regex(_)) => t
             .text
             .as_deref()
             .and_then(|s| word_list(s, t.regexp, t.case_sensitive)),
@@ -1209,11 +2407,7 @@ fn word_list(text: &str, regexp: bool, case_sensitive: bool) -> Option<Vec<Strin
     if !regexp {
         return Some(vec![crate::fold_case(text).collect()]);
     }
-    let inner = text
-        .strip_prefix("(?:")
-        .or_else(|| text.strip_prefix('('))
-        .and_then(|t| t.strip_suffix(')'))
-        .unwrap_or(text);
+    let inner = strip_balanced_outer_group(text);
     let plain = |c: char| {
         matches!(c, '\'' | '’' | '-')
             || c.is_ascii_alphanumeric()
@@ -1298,6 +2492,790 @@ fn compile_exception(e: &ExceptionPat) -> Option<TokenMatcher> {
     })
 }
 
+fn compile_literal_text(s: &str, case_sensitive: bool) -> TextMatch {
+    let folded: Box<str> = crate::fold_case(s).collect::<String>().into_boxed_str();
+    TextMatch::Literal {
+        value: s.into(),
+        folded,
+        case_sensitive,
+        ascii_only: s.is_ascii(),
+    }
+}
+
+fn ends_with_unescaped_char(s: &str, target: u8) -> bool {
+    let b = s.as_bytes();
+    if b.last() != Some(&target) {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    let mut i = b.len() - 1;
+    while i > 0 {
+        i -= 1;
+        if b[i] == b'\\' {
+            backslashes += 1;
+        } else {
+            break;
+        }
+    }
+    backslashes % 2 == 0
+}
+
+fn has_unescaped_top_level_pipe(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut paren = 0usize;
+    let mut in_class = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b[i] == b']' {
+                in_class = false;
+            }
+        } else {
+            match b[i] {
+                b'[' => in_class = true,
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'|' if paren == 0 => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strip redundant outer `^`/`$` anchors (when `strip_anchors`) and balanced outer `(...)` / `(?:...)`
+/// groups only when the group spans the entire slice (never closes before the last byte).
+fn strip_outer_groups(mut s: &str, strip_anchors: bool) -> &str {
+    loop {
+        let before = s;
+        if strip_anchors {
+            if let Some(rest) = s.strip_prefix('^') {
+                s = rest;
+            }
+            if ends_with_unescaped_char(s, b'$') {
+                s = &s[..s.len() - 1];
+            }
+        }
+        let bytes = s.as_bytes();
+        let start_skip = if bytes.starts_with(b"(?:") {
+            3
+        } else {
+            usize::from(bytes.starts_with(b"(") && bytes.get(1) != Some(&b'?'))
+        };
+        if start_skip > 0 && ends_with_unescaped_char(s, b')') {
+            let mut paren = 0usize;
+            let mut in_class = false;
+            let mut closes_at_end = true;
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if in_class {
+                    if bytes[i] == b']' {
+                        in_class = false;
+                    }
+                } else {
+                    match bytes[i] {
+                        b'[' => in_class = true,
+                        b'(' => paren += 1,
+                        b')' => {
+                            paren = paren.saturating_sub(1);
+                            if paren == 0 && i + 1 < bytes.len() {
+                                closes_at_end = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            if closes_at_end && paren == 0 {
+                s = &s[start_skip..bytes.len() - 1];
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_balanced_outer_group(s: &str) -> &str {
+    strip_outer_groups(s, true)
+}
+
+const MAX_TAG_EXPANSIONS: usize = 32;
+
+fn is_plain_tag_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b':'
+                | b'-'
+                | b','
+                | b'='
+                | b'/'
+                | b'\''
+                | b'`'
+                | b'!'
+                | b'@'
+                | b'#'
+                | b'%'
+                | b'&'
+                | b';'
+                | b'<'
+                | b'>'
+                | b'~'
+                | b' '
+        )
+}
+
+fn is_escapable_tag_meta(b: u8) -> bool {
+    matches!(
+        b,
+        b'.' | b'$'
+            | b'+'
+            | b'*'
+            | b'?'
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'|'
+            | b'^'
+            | b'\\'
+            | b':'
+            | b'-'
+    )
+}
+
+fn unescape_tag_literal(s: &str) -> Option<String> {
+    if !s.is_ascii() {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let next = *b.get(i + 1)?;
+            if !is_escapable_tag_meta(next) {
+                return None;
+            }
+            out.push(next as char);
+            i += 2;
+        } else if is_plain_tag_byte(b[i]) {
+            out.push(b[i] as char);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn split_top_level_pipes(s: &str) -> Option<Vec<&str>> {
+    let b = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut paren = 0usize;
+    let mut in_class = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            if i + 1 >= b.len() {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b[i] == b']' {
+                in_class = false;
+            }
+        } else {
+            match b[i] {
+                b'[' => in_class = true,
+                b'(' => paren += 1,
+                b')' => paren = paren.checked_sub(1)?,
+                b'|' if paren == 0 => {
+                    parts.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if paren != 0 || in_class {
+        return None;
+    }
+    parts.push(&s[start..]);
+    Some(parts)
+}
+
+fn find_closing_paren(b: &[u8], mut j: usize) -> Option<usize> {
+    let mut paren = 1usize;
+    let mut in_class = false;
+    while j < b.len() {
+        if b[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if in_class {
+            if b[j] == b']' {
+                in_class = false;
+            }
+        } else {
+            match b[j] {
+                b'[' => in_class = true,
+                b'(' => paren += 1,
+                b')' => {
+                    paren -= 1;
+                    if paren == 0 {
+                        return Some(j);
+                    }
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn expand_tag_expr(raw: &str, depth: u8, allow_anchors: bool) -> Option<Vec<String>> {
+    if depth > 3 || !raw.is_ascii() {
+        return None;
+    }
+    let s = strip_outer_groups(raw, allow_anchors);
+    let arms = split_top_level_pipes(s)?;
+    if arms.len() > 1 {
+        let mut all = Vec::new();
+        for arm in arms {
+            let mut sub = expand_tag_expr(arm, depth + 1, allow_anchors)?;
+            if all.len() + sub.len() > MAX_TAG_EXPANSIONS {
+                return None;
+            }
+            all.append(&mut sub);
+        }
+        return Some(all);
+    }
+
+    let b = s.as_bytes();
+    let mut out = vec![String::new()];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'(' {
+            let skip = if b[i..].starts_with(b"(?:") {
+                3
+            } else if b.get(i + 1) == Some(&b'?') {
+                return None;
+            } else {
+                1
+            };
+            let j = find_closing_paren(b, i + skip)?;
+            let inner = &s[i + skip..j];
+            let mut opts = expand_tag_expr(inner, depth + 1, false)?;
+            i = j + 1;
+            if b.get(i) == Some(&b'?') {
+                i += 1;
+                if matches!(b.get(i), Some(b'?' | b'*' | b'+')) {
+                    return None;
+                }
+                opts.push(String::new());
+            }
+            if matches!(b.get(i), Some(b'*' | b'+' | b'{')) {
+                return None;
+            }
+            if out.len().saturating_mul(opts.len()) > MAX_TAG_EXPANSIONS {
+                return None;
+            }
+            let mut next = Vec::with_capacity(out.len() * opts.len());
+            for prefix in &out {
+                for opt in &opts {
+                    next.push(format!("{prefix}{opt}"));
+                }
+            }
+            out = next;
+            continue;
+        }
+
+        let ch = if b[i] == b'\\' {
+            let escaped = *b.get(i + 1)?;
+            if !is_escapable_tag_meta(escaped) {
+                return None;
+            }
+            i += 2;
+            escaped as char
+        } else if is_plain_tag_byte(b[i]) {
+            let ch = b[i] as char;
+            i += 1;
+            ch
+        } else {
+            return None;
+        };
+
+        if b.get(i) == Some(&b'?') {
+            i += 1;
+            if matches!(b.get(i), Some(b'?' | b'*' | b'+')) {
+                return None;
+            }
+            if out.len() * 2 > MAX_TAG_EXPANSIONS {
+                return None;
+            }
+            let orig_len = out.len();
+            for idx in 0..orig_len {
+                let mut with_ch = out[idx].clone();
+                with_ch.push(ch);
+                out.push(with_ch);
+            }
+        } else if matches!(b.get(i), Some(b'*' | b'+' | b'{')) {
+            return None;
+        } else {
+            for item in &mut out {
+                item.push(ch);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn dedup_boxed(items: Vec<String>) -> Box<[Box<str>]> {
+    let mut unique: Vec<Box<str>> = Vec::with_capacity(items.len());
+    for s in items {
+        let bx: Box<str> = s.into_boxed_str();
+        if !unique.contains(&bx) {
+            unique.push(bx);
+        }
+    }
+    unique.into_boxed_slice()
+}
+
+fn parse_simple_tag_match(raw: &str) -> Option<TagMatch> {
+    if !raw.is_ascii() {
+        return None;
+    }
+    let s = strip_balanced_outer_group(raw);
+    if let Some(lit) = unescape_tag_literal(s) {
+        return Some(TagMatch::Literal(lit.into_boxed_str()));
+    }
+    if let Some(lits) = expand_tag_expr(s, 0, true) {
+        let deduped = dedup_boxed(lits);
+        if deduped.len() == 1 {
+            return Some(TagMatch::Literal(deduped[0].clone()));
+        }
+        return Some(TagMatch::OneOf(deduped));
+    }
+    if let Some(mid) = s.strip_prefix(".*").and_then(|t| t.strip_suffix(".*")) {
+        if let Some(lit) = unescape_tag_literal(mid) {
+            return Some(TagMatch::Contains(lit.into_boxed_str()));
+        }
+    }
+    if !has_unescaped_top_level_pipe(s) {
+        if let Some(prefix) = s.strip_suffix(".*") {
+            if let Some(prefixes) = expand_tag_expr(prefix, 0, false) {
+                let deduped = dedup_boxed(prefixes);
+                if deduped.len() == 1 {
+                    return Some(TagMatch::Prefix(deduped[0].clone()));
+                }
+                return Some(TagMatch::PrefixOneOf(deduped));
+            }
+        }
+    }
+    if let Some(prefix) = s.strip_suffix(".+") {
+        if let Some(lit) = unescape_tag_literal(prefix) {
+            return Some(TagMatch::PrefixNonEmpty(lit.into_boxed_str()));
+        }
+    }
+    let arms = split_top_level_pipes(s)?;
+    if arms.len() > 1 {
+        let mut exact = Vec::new();
+        let mut prefixes = Vec::new();
+        for arm in arms {
+            let arm = strip_balanced_outer_group(arm);
+            if has_unescaped_top_level_pipe(arm) {
+                return None;
+            }
+            let (is_prefix, mut expanded) = if let Some(prefix) = arm.strip_suffix(".*") {
+                (true, expand_tag_expr(prefix, 0, false)?)
+            } else {
+                (false, expand_tag_expr(arm, 0, true)?)
+            };
+            if exact.len() + prefixes.len() + expanded.len() > MAX_TAG_EXPANSIONS {
+                return None;
+            }
+            if is_prefix {
+                prefixes.append(&mut expanded);
+            } else {
+                exact.append(&mut expanded);
+            }
+        }
+        let exact = dedup_boxed(exact);
+        let prefixes = dedup_boxed(prefixes);
+        if prefixes.is_empty() {
+            if exact.len() == 1 {
+                return Some(TagMatch::Literal(exact[0].clone()));
+            }
+            return Some(TagMatch::OneOf(exact));
+        }
+        if exact.is_empty() {
+            if prefixes.len() == 1 {
+                return Some(TagMatch::Prefix(prefixes[0].clone()));
+            }
+            return Some(TagMatch::PrefixOneOf(prefixes));
+        }
+        return Some(TagMatch::Mixed { exact, prefixes });
+    }
+    None
+}
+
+fn infer_leading_ascii_byte(raw: &str) -> Option<u8> {
+    if has_unescaped_top_level_pipe(raw) {
+        return None;
+    }
+    let s = strip_balanced_outer_group(raw);
+    if has_unescaped_top_level_pipe(s) {
+        return None;
+    }
+    let b = s.as_bytes();
+    let &first = b.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    if matches!(b.get(1), Some(b'?' | b'*' | b'{')) {
+        return None;
+    }
+    Some(first)
+}
+
+fn compile_tag_match(p: &str, is_regexp: bool) -> Option<TagMatch> {
+    if !is_regexp {
+        return Some(TagMatch::Literal(p.into()));
+    }
+    if let Some(fast) = parse_simple_tag_match(p) {
+        return Some(fast);
+    }
+    Some(TagMatch::Regex {
+        re: anchored(p, false)?,
+        leading_byte: infer_leading_ascii_byte(p),
+    })
+}
+
+fn is_safe_folded_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '\'' | '-'
+                | 'ä'
+                | 'ö'
+                | 'ü'
+                | 'é'
+                | 'á'
+                | 'í'
+                | 'ó'
+                | 'ú'
+                | 'ñ'
+                | 'ç'
+                | 'à'
+                | 'è'
+                | 'ì'
+                | 'ò'
+                | 'ù'
+                | 'â'
+                | 'ê'
+                | 'î'
+                | 'ô'
+                | 'û'
+                | 'ë'
+                | 'ï'
+                | 'ÿ'
+                | 'Ä'
+                | 'Ö'
+                | 'Ü'
+                | 'É'
+                | 'Á'
+                | 'Í'
+                | 'Ó'
+                | 'Ú'
+                | 'Ñ'
+                | 'Ç'
+                | 'À'
+                | 'È'
+                | 'Ì'
+                | 'Ò'
+                | 'Ù'
+                | 'Â'
+                | 'Ê'
+                | 'Î'
+                | 'Ô'
+                | 'Û'
+                | 'Ë'
+                | 'Ï'
+                | 'Ÿ'
+        )
+}
+
+const MAX_WORD_EXPANSIONS: usize = 64;
+
+fn word_char_ok(c: char, case_sensitive: bool) -> bool {
+    if matches!(
+        c,
+        '\n' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' | '\\'
+    ) {
+        return false;
+    }
+    if case_sensitive {
+        return true;
+    }
+    is_safe_folded_word_char(c)
+        || matches!(
+            c,
+            '&' | '/'
+                | ','
+                | ':'
+                | ';'
+                | '!'
+                | '„'
+                | '"'
+                | '»'
+                | '›'
+                | '‚'
+                | '‘'
+                | '`'
+                | '´'
+                | 'ʻ'
+                | '–'
+                | '—'
+                | '='
+                | '%'
+                | '€'
+                | '£'
+        )
+}
+
+fn is_escapable_word_lit(b: u8) -> bool {
+    matches!(
+        b,
+        b'.' | b'/'
+            | b'-'
+            | b'$'
+            | b'&'
+            | b'+'
+            | b'?'
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'|'
+            | b'^'
+            | b'\\'
+            | b':'
+    )
+}
+
+fn consume_opt_question(b: &[u8], i: &mut usize) -> Option<bool> {
+    if b.get(*i) == Some(&b'?') {
+        *i += 1;
+        if matches!(b.get(*i), Some(b'?' | b'*' | b'+' | b'{')) {
+            return None;
+        }
+        Some(true)
+    } else if matches!(b.get(*i), Some(b'*' | b'+' | b'{')) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+fn cross_append(out: &mut Vec<String>, opts: &[String], max: usize) -> Option<()> {
+    if out.len().saturating_mul(opts.len()) > max {
+        return None;
+    }
+    let mut next = Vec::with_capacity(out.len() * opts.len());
+    for prefix in out.iter() {
+        for opt in opts {
+            next.push(format!("{prefix}{opt}"));
+        }
+    }
+    *out = next;
+    Some(())
+}
+
+fn expand_word_expr(
+    raw: &str,
+    case_sensitive: bool,
+    depth: u8,
+    allow_anchors: bool,
+) -> Option<Vec<String>> {
+    if depth > 3 || raw.is_empty() {
+        return None;
+    }
+    let s = strip_outer_groups(raw, allow_anchors);
+    if s.is_empty() {
+        return None;
+    }
+    let arms = split_top_level_pipes(s)?;
+    if arms.len() > 1 {
+        let mut all = Vec::new();
+        for arm in arms {
+            let mut sub = expand_word_expr(arm, case_sensitive, depth + 1, allow_anchors)?;
+            if all.len() + sub.len() > MAX_WORD_EXPANSIONS {
+                return None;
+            }
+            all.append(&mut sub);
+        }
+        return Some(all);
+    }
+
+    let b = s.as_bytes();
+    let mut out = vec![String::new()];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'(' {
+            let skip = if b[i..].starts_with(b"(?:") {
+                3
+            } else if b.get(i + 1) == Some(&b'?') {
+                return None;
+            } else {
+                1
+            };
+            let j = find_closing_paren(b, i + skip)?;
+            let mut opts = expand_word_expr(&s[i + skip..j], case_sensitive, depth + 1, false)?;
+            i = j + 1;
+            if consume_opt_question(b, &mut i)? {
+                opts.push(String::new());
+            }
+            cross_append(&mut out, &opts, MAX_WORD_EXPANSIONS)?;
+            continue;
+        }
+        if b[i] == b'[' {
+            let class_start = i + 1;
+            let rest = &s[class_start..];
+            if rest.starts_with('^') {
+                return None;
+            }
+            let rel_end = rest.find(']')?;
+            let class_str = &rest[..rel_end];
+            if class_str.is_empty() || class_str.contains(['\\', '-', '[']) {
+                return None;
+            }
+            let mut opts: Vec<String> = Vec::with_capacity(class_str.chars().count() + 1);
+            for ch in class_str.chars() {
+                if !word_char_ok(ch, case_sensitive) {
+                    return None;
+                }
+                opts.push(ch.to_string());
+            }
+            i = class_start + rel_end + 1;
+            if consume_opt_question(b, &mut i)? {
+                opts.push(String::new());
+            }
+            cross_append(&mut out, &opts, MAX_WORD_EXPANSIONS)?;
+            continue;
+        }
+        let ch = if b[i] == b'\\' {
+            let escaped = *b.get(i + 1)?;
+            if !is_escapable_word_lit(escaped) {
+                return None;
+            }
+            i += 2;
+            escaped as char
+        } else {
+            let ch = s[i..].chars().next()?;
+            if !word_char_ok(ch, case_sensitive) {
+                return None;
+            }
+            i += ch.len_utf8();
+            ch
+        };
+        if consume_opt_question(b, &mut i)? {
+            if out.len() * 2 > MAX_WORD_EXPANSIONS {
+                return None;
+            }
+            let orig_len = out.len();
+            for idx in 0..orig_len {
+                let mut with_ch = out[idx].clone();
+                with_ch.push(ch);
+                out.push(with_ch);
+            }
+        } else {
+            for item in &mut out {
+                item.push(ch);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn parse_simple_word_set(raw: &str, case_sensitive: bool) -> Option<TextMatch> {
+    let expanded = expand_word_expr(raw, case_sensitive, 0, true)?;
+    if expanded.is_empty() || expanded.iter().any(String::is_empty) {
+        return None;
+    }
+    let mut words: Vec<Box<str>> = if case_sensitive {
+        expanded.into_iter().map(String::into_boxed_str).collect()
+    } else {
+        expanded
+            .into_iter()
+            .map(|w| crate::fold_case(&w).collect::<String>().into_boxed_str())
+            .collect()
+    };
+    words.sort_unstable();
+    words.dedup();
+    if case_sensitive && words.len() == 1 {
+        return Some(compile_literal_text(&words[0], true));
+    }
+    let ascii_only = words.iter().all(|w| w.is_ascii());
+    let set = (words.len() > 16).then(|| words.iter().cloned().collect());
+    Some(TextMatch::WordSet {
+        words: words.into_boxed_slice(),
+        set,
+        case_sensitive,
+        ascii_only,
+    })
+}
+
+fn parse_simple_text_pred(raw: &str, case_sensitive: bool) -> Option<TextPred> {
+    let s = strip_balanced_outer_group(raw);
+    match s {
+        r"\d+" | "[0-9]+" => return Some(TextPred::AllAsciiDigits),
+        r"\d\d?" | "[0-9][0-9]?" => return Some(TextPred::AsciiDigits1To2),
+        _ => {}
+    }
+    if !case_sensitive {
+        return match s {
+            ".*[a-z0-9].*" => Some(TextPred::HasAsciiAlnumCi),
+            ".*[a-z].*" => Some(TextPred::HasAsciiAlphaCi),
+            _ => None,
+        };
+    }
+    match s {
+        "[A-Z].*" => Some(TextPred::StartsWithAsciiUpper { min_chars: 1 }),
+        "[A-Z].+" => Some(TextPred::StartsWithAsciiUpper { min_chars: 2 }),
+        "[A-ZÄÖÜ].*" => Some(TextPred::StartsWithDeUpper { min_chars: 1 }),
+        "[A-ZÄÖÜ].+" => Some(TextPred::StartsWithDeUpper { min_chars: 2 }),
+        "[a-zäöü].*" | "[a-zöäü].*" => Some(TextPred::StartsWithDeLower),
+        "[A-Z][a-z]+" => Some(TextPred::AsciiTitleCase { min_lower: 1 }),
+        "[A-Z][a-z]*" => Some(TextPred::AsciiTitleCase { min_lower: 0 }),
+        "[a-z]+" => Some(TextPred::AllAsciiLower),
+        "[A-Z]+" => Some(TextPred::AllAsciiUpper),
+        _ => None,
+    }
+}
+
 /// Compile the text + POS-tag constraints shared by tokens and exceptions. `text`/`postag` are
 /// regexes when their respective `regexp` flag is set (the converter carries `postag_regexp`
 /// explicitly, so the runtime never guesses). `None` if a regex fails to compile.
@@ -1309,16 +3287,20 @@ fn compile_constraint(
     case_sensitive: bool,
 ) -> Option<(Option<TextMatch>, Option<TagMatch>)> {
     let text = match text {
-        Some(s) if regexp => Some(TextMatch::Regex(anchored_text(s, !case_sensitive)?)),
-        Some(s) => Some(TextMatch::Literal {
-            value: s.to_owned(),
-            case_sensitive,
-        }),
+        Some(s) if regexp => {
+            if let Some(ws) = parse_simple_word_set(s, case_sensitive) {
+                Some(ws)
+            } else if let Some(pred) = parse_simple_text_pred(s, case_sensitive) {
+                Some(TextMatch::Pred(pred))
+            } else {
+                Some(TextMatch::Regex(anchored_text(s, !case_sensitive)?))
+            }
+        }
+        Some(s) => Some(compile_literal_text(s, case_sensitive)),
         None => None,
     };
     let postag = match postag {
-        Some(p) if postag_regexp => Some(TagMatch::Regex(anchored(p, false)?)),
-        Some(p) => Some(TagMatch::Literal(p.to_owned())),
+        Some(p) => Some(compile_tag_match(p, postag_regexp)?),
         None => None,
     };
     Some((text, postag))
@@ -1482,42 +3464,204 @@ impl TokenMatcher {
         ctx: &RefCtx<'_>,
     ) -> bool {
         let (lemmas, tags) = readings.of(token);
-        // LT's `PatternToken.getTestToken`: `inflected` tests the lemma, falling back to the surface
-        // form for a reading without one; literal and regex text alike.
-        let surface = std::slice::from_ref(&token.text);
-        let subjects = if self.inflected && !lemmas.is_empty() {
-            lemmas
-        } else {
-            surface
-        };
-        // LT evaluates each reading on its own, so a negated lemma test holds if any lemma differs.
-        let text_ok = match &self.text {
-            None => !self.negate,
-            Some(TextMatch::BackRef(b)) => {
-                let text = b.resolve(tokens, ctx);
-                if text.is_empty() {
-                    !self.negate // LT sets no text test for an empty string
-                } else {
-                    subjects.iter().any(|s| b.accepts(&text, s, self.negate))
-                }
-            }
-            Some(TextMatch::Regex(re)) => subjects.iter().any(|s| re.is_match(s) != self.negate),
-            Some(TextMatch::Literal {
-                value,
-                case_sensitive,
-            }) => subjects
-                .iter()
-                .any(|s| eq(s, value, *case_sensitive) != self.negate),
-        };
         // `negate_pos` flips the POS test per reading; an untagged token is one reading without a
         // tag, which a POS test fails (so a negated one passes). Without `postag` LT's POS test
         // holds, so `negate_pos` alone matches nothing.
-        let tag_ok = match &self.postag {
+        let check_tag = || match &self.postag {
             None => !self.negate_pos,
             Some(_) if tags.is_empty() => self.negate_pos,
             Some(p) => tags.iter().any(|t| p.matches(t) != self.negate_pos),
         };
-        text_ok && tag_ok
+        // LT's `PatternToken.getTestToken`: `inflected` tests the lemma, falling back to the surface
+        // form for a reading without one; literal and regex text alike.
+        // LT evaluates each reading on its own, so a negated lemma test holds if any lemma differs.
+        let check_text = || {
+            let surface = std::slice::from_ref(&token.text);
+            let subjects = if self.inflected && !lemmas.is_empty() {
+                lemmas
+            } else {
+                surface
+            };
+            match &self.text {
+                None => !self.negate,
+                Some(TextMatch::BackRef(b)) => {
+                    let text = b.resolve(tokens, ctx);
+                    if text.is_empty() {
+                        !self.negate // LT sets no text test for an empty string
+                    } else {
+                        subjects.iter().any(|s| b.accepts(&text, s, self.negate))
+                    }
+                }
+                Some(tm) => subjects
+                    .iter()
+                    .any(|s| tm.matches_subject(s) != self.negate),
+            }
+        };
+        let cheap_tag_first = self.postag.as_ref().is_some_and(TagMatch::is_cheap)
+            && self.text.as_ref().is_some_and(TextMatch::is_expensive);
+        #[allow(clippy::if_same_then_else)]
+        // short-circuits cheap tag check before regex text check
+        if cheap_tag_first {
+            check_tag() && check_text()
+        } else {
+            check_text() && check_tag()
+        }
+    }
+}
+
+fn match_word_set(
+    words: &[Box<str>],
+    set: Option<&FxHashSet<Box<str>>>,
+    case_sensitive: bool,
+    ascii_only: bool,
+    subject: &str,
+) -> bool {
+    if case_sensitive {
+        return match set {
+            Some(s) => s.contains(subject),
+            None => words.iter().any(|w| &**w == subject),
+        };
+    }
+    if ascii_only && subject.is_ascii() {
+        let Some(set) = set else {
+            return words.iter().any(|w| {
+                // nosemgrep: ascii-case-fold-on-text
+                subject.eq_ignore_ascii_case(w)
+            });
+        };
+        if subject.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &b) in buf.iter_mut().zip(subject.as_bytes()) {
+                // nosemgrep: ascii-case-fold-on-text
+                *dst = b.to_ascii_lowercase();
+            }
+            if let Ok(key) = std::str::from_utf8(&buf[..subject.len()]) {
+                return set.contains(key);
+            }
+        }
+        // nosemgrep: ascii-case-fold-on-text
+        return set.contains(subject.to_ascii_lowercase().as_str());
+    }
+    let folded: String = subject
+        .chars()
+        .flat_map(|c| {
+            let mapped = match c {
+                '\u{017F}' => 's',
+                '\u{212A}' => 'k',
+                other => other,
+            };
+            mapped.to_lowercase()
+        })
+        .collect();
+    match set {
+        Some(s) => s.contains(folded.as_str()),
+        None => words
+            .binary_search_by(|w| (**w).cmp(folded.as_str()))
+            .is_ok(),
+    }
+}
+
+#[inline]
+fn matches_pred(pred: TextPred, subject: &str) -> bool {
+    match pred {
+        TextPred::AllAsciiDigits => {
+            !subject.is_empty() && subject.bytes().all(|b| b.is_ascii_digit())
+        }
+        TextPred::AsciiDigits1To2 => {
+            (1..=2).contains(&subject.len()) && subject.bytes().all(|b| b.is_ascii_digit())
+        }
+        TextPred::HasAsciiAlnumCi => {
+            !subject.contains('\n')
+                && (subject.bytes().any(|b| b.is_ascii_alphanumeric())
+                    || (!subject.is_ascii()
+                        && subject
+                            .chars()
+                            .any(|c| matches!(c, '\u{017F}' | '\u{212A}'))))
+        }
+        TextPred::HasAsciiAlphaCi => {
+            !subject.contains('\n')
+                && (subject.bytes().any(|b| b.is_ascii_alphabetic())
+                    || (!subject.is_ascii()
+                        && subject
+                            .chars()
+                            .any(|c| matches!(c, '\u{017F}' | '\u{212A}'))))
+        }
+        TextPred::StartsWithAsciiUpper { min_chars } => {
+            if subject.contains('\n') {
+                return false;
+            }
+            let mut cs = subject.chars();
+            cs.next().is_some_and(|c| c.is_ascii_uppercase())
+                && (min_chars <= 1 || cs.next().is_some())
+        }
+        TextPred::StartsWithDeUpper { min_chars } => {
+            if subject.contains('\n') {
+                return false;
+            }
+            let mut cs = subject.chars();
+            cs.next()
+                .is_some_and(|c| c.is_ascii_uppercase() || matches!(c, 'Ä' | 'Ö' | 'Ü'))
+                && (min_chars <= 1 || cs.next().is_some())
+        }
+        TextPred::StartsWithDeLower => {
+            !subject.contains('\n')
+                && subject
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || matches!(c, 'ä' | 'ö' | 'ü'))
+        }
+        TextPred::AsciiTitleCase { min_lower } => {
+            let b = subject.as_bytes();
+            b.len() > min_lower
+                && b[0].is_ascii_uppercase()
+                && b[1..].iter().all(u8::is_ascii_lowercase)
+        }
+        TextPred::AllAsciiLower => {
+            !subject.is_empty() && subject.bytes().all(|b| b.is_ascii_lowercase())
+        }
+        TextPred::AllAsciiUpper => {
+            !subject.is_empty() && subject.bytes().all(|b| b.is_ascii_uppercase())
+        }
+    }
+}
+
+impl TextMatch {
+    fn is_expensive(&self) -> bool {
+        matches!(self, Self::Regex(_) | Self::BackRef(_))
+    }
+
+    #[inline]
+    fn matches_subject(&self, subject: &str) -> bool {
+        match self {
+            Self::Literal {
+                value,
+                case_sensitive: true,
+                ..
+            } => subject == &**value,
+            Self::Literal {
+                folded,
+                case_sensitive: false,
+                ascii_only: true,
+                ..
+            } if subject.is_ascii() => {
+                // nosemgrep: ascii-case-fold-on-text
+                subject.eq_ignore_ascii_case(folded)
+            }
+            Self::Literal {
+                folded,
+                case_sensitive: false,
+                ..
+            } => crate::fold_case(subject).eq(folded.chars()),
+            Self::WordSet {
+                words,
+                set,
+                case_sensitive,
+                ascii_only,
+            } => match_word_set(words, set.as_ref(), *case_sensitive, *ascii_only, subject),
+            Self::Pred(p) => matches_pred(*p, subject),
+            Self::Regex(re) => re.is_match(subject),
+            Self::BackRef(_) => false,
+        }
     }
 }
 
@@ -1527,6 +3671,9 @@ impl TokenMatcher {
 fn eq(a: &str, b: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
         a == b
+    } else if a.is_ascii() && b.is_ascii() {
+        // nosemgrep: ascii-case-fold-on-text
+        a.eq_ignore_ascii_case(b)
     } else {
         crate::fold_case(a).eq(crate::fold_case(b))
     }
@@ -1626,10 +3773,49 @@ impl MatchScratch {
     }
 }
 
+/// Linear-scan fast path for fixed-width patterns (`min == 1`, `max == 1`, `skip == 0`, no
+/// back-reference): avoids `MatchScratch::reset`, failure memoization tables, and recursion.
+fn match_fixed_linear(
+    elements: &[Elem],
+    tokens: &[Token],
+    start: usize,
+    skip_first_match: bool,
+    skip_immunized: bool,
+    synth: Option<&dyn Synthesizer>,
+    captures: &mut Vec<Option<(usize, usize)>>,
+) -> Option<usize> {
+    let end = start + elements.len();
+    if end > tokens.len() {
+        return None;
+    }
+    let ctx = RefCtx { first: None, synth };
+    for (ei, elem) in elements.iter().enumerate() {
+        let k = start + ei;
+        if (ei != 0 || !skip_first_match)
+            && ((skip_immunized && tokens[k].immunized) || !elem.matcher.matches(tokens, k, &ctx))
+        {
+            return None;
+        }
+        if elem.has_next_exc
+            && k + 1 < tokens.len()
+            && elem.matcher.blocks_next(tokens, k + 1, Readings::First)
+        {
+            return None;
+        }
+    }
+    captures.clear();
+    for ei in 0..elements.len() {
+        let k = start + ei;
+        captures.push(Some((k, k + 1)));
+    }
+    Some(end)
+}
+
 /// Backtracking match of `elements[ei..]` against `tokens[ti..]`; returns the end token index on
 /// success and records each element's captured token range in `scratch.captures`. Pairs that
 /// failed before in this attempt are skipped (see [`MatchScratch`]); the first match found is the
 /// same as without that, since only failures are remembered.
+#[cfg_attr(not(test), allow(dead_code))]
 fn match_elements(
     elements: &[Elem],
     ei: usize,
@@ -1637,6 +3823,18 @@ fn match_elements(
     ti: usize,
     scratch: &mut MatchScratch,
     synth: Option<&dyn Synthesizer>,
+) -> Option<usize> {
+    match_elements_inner(elements, ei, tokens, ti, scratch, synth, false)
+}
+
+fn match_elements_inner(
+    elements: &[Elem],
+    ei: usize,
+    tokens: &[Token],
+    ti: usize,
+    scratch: &mut MatchScratch,
+    synth: Option<&dyn Synthesizer>,
+    skip_first_match: bool,
 ) -> Option<usize> {
     #[cfg(test)]
     {
@@ -1676,16 +3874,19 @@ fn match_elements(
     } else {
         elem.min
     };
+    let skip_here = skip_first_match && ei == 0;
     for count in min..=max {
         if count > 0
             && !(ti..ti + count).all(|k| {
-                !(scratch.skip_immunized && tokens[k].immunized)
-                    && elem.matcher.matches(tokens, k, &ctx)
+                (skip_here && k == ti)
+                    || (!(scratch.skip_immunized && tokens[k].immunized)
+                        && elem.matcher.matches(tokens, k, &ctx))
             })
         {
             break; // contiguous run broken — larger counts cannot match either
         }
         if count > 0
+            && elem.has_next_exc
             && ti + 1 < tokens.len()
             && prev_skip == 0
             && elem.matcher.blocks_next(tokens, ti + 1, Readings::First)
@@ -1697,12 +3898,15 @@ fn match_elements(
         let skip_end = (base + elem.skip).min(tokens.len());
         for next in base..=skip_end {
             if elem.skip > 0
+                && elem.has_next_exc
                 && next < tokens.len()
                 && elem.matcher.blocks_next(tokens, next, Readings::All)
             {
                 break;
             }
-            if let Some(end) = match_elements(elements, ei + 1, tokens, next, scratch, synth) {
+            if let Some(end) =
+                match_elements_inner(elements, ei + 1, tokens, next, scratch, synth, false)
+            {
                 return Some(end);
             }
         }
@@ -1715,26 +3919,37 @@ fn match_elements(
 /// Whether any of `antipatterns` matches a token range overlapping `[start, end)` — the LT suppression
 /// rule, shared by the grammar matcher and the disambiguator.
 fn antipatterns_suppress(
-    antipatterns: &[Vec<Elem>],
+    antipatterns: &[CompiledAntiPattern],
     tokens: &[Token],
     start: usize,
     end: usize,
     synth: Option<&dyn Synthesizer>,
+    scratch: &mut MatchScratch,
 ) -> bool {
-    let mut scratch = MatchScratch::default();
+    scratch.skip_immunized = false;
     antipatterns.iter().any(|ap| {
         // Overlap requires the antipattern to start before the rule match ends, and to end after
         // it starts. A match from `from` ends by `from + reach` (every element at its longest run
         // and skip, the bound `MatchScratch::reset` uses), so it must start after
         // `start - reach`. Trying every position from the text's start instead made long texts
         // quadratic (64 000 characters took 4.5 s, 2026-11-24).
-        let reach: usize = ap.iter().map(|e| e.max + e.skip).sum();
+        let reach: usize = ap.elements.iter().map(|e| e.max + e.skip).sum();
         (start.saturating_sub(reach)..end).any(|from| {
-            scratch.reset(ap, tokens, from);
-            matches!(
-                match_elements(ap, 0, tokens, from, &mut scratch, synth),
-                Some(stop) if stop > from && start < stop
-            )
+            let stop = if ap.is_fixed_linear {
+                match_fixed_linear(
+                    &ap.elements,
+                    tokens,
+                    from,
+                    false,
+                    false,
+                    synth,
+                    &mut scratch.captures,
+                )
+            } else {
+                scratch.reset(&ap.elements, tokens, from);
+                match_elements_inner(&ap.elements, 0, tokens, from, scratch, synth, false)
+            };
+            matches!(stop, Some(stop) if stop > from && start < stop)
         })
     })
 }
@@ -1746,8 +3961,9 @@ fn suppressed(
     start: usize,
     end: usize,
     synth: Option<&dyn Synthesizer>,
+    scratch: &mut MatchScratch,
 ) -> bool {
-    antipatterns_suppress(&rule.antipatterns, tokens, start, end, synth)
+    antipatterns_suppress(&rule.antipatterns, tokens, start, end, synth, scratch)
 }
 
 /// Build a diagnostic from a successful match, or `None` if the marker is empty or no suggestion
@@ -2282,6 +4498,10 @@ fn apply_case(s: &str, case: Case, sample: &str) -> String {
 /// exact pattern-matching engine the grammar matcher uses.
 pub struct Disambiguator {
     rules: Vec<CompiledDisambig>,
+    by_word: FxHashMap<Box<str>, Vec<usize>>,
+    always: Vec<usize>,
+    writes_sent_start: bool,
+    first_text_regexes: Vec<TextRegex>,
     /// The taggers the rules' filters tag single words with.
     lexicons: FilterLexicons,
 }
@@ -2295,9 +4515,16 @@ struct CompiledDisambig {
     /// Words a text needs for the rule to match ([`CompiledRule::required_words`]). Actions change
     /// only tags and lemmas, never a token's text, so this holds throughout disambiguation.
     required: Vec<Vec<String>>,
+    /// Whether element 0 is `min >= 1`, no back-ref, and requires `SENT_START`.
+    first_sent_start: bool,
+    /// Optional small surface-word filter on element 0 (when `1..=16` words).
+    first_words: Option<Box<[Box<str>]>>,
+    is_fixed_linear: bool,
+    /// Cached element-0 immutable text regex: `(re_id, negate, is_sole_first_test)`.
+    first_text_re: Option<(usize, bool, bool)>,
     marker: Option<(usize, usize)>,
     /// The antipatterns, those without `chunk`/`chunk_re` constraints first.
-    antipatterns: Vec<Vec<Elem>>,
+    antipatterns: Vec<CompiledAntiPattern>,
     /// How many of `antipatterns` have no chunk constraint: the ones that apply to a sentence
     /// without chunk tags.
     chunk_free_antipatterns: usize,
@@ -2332,14 +4559,84 @@ enum CompiledAction {
     Immunize,
 }
 
+struct DisambigIndex {
+    by_word: FxHashMap<Box<str>, Vec<usize>>,
+    always: Vec<usize>,
+    writes_sent_start: bool,
+    first_text_regexes: Vec<TextRegex>,
+}
+
+fn build_disambig_index(rules: &mut [CompiledDisambig]) -> DisambigIndex {
+    let mut by_word: FxHashMap<Box<str>, Vec<usize>> = FxHashMap::default();
+    let mut always = Vec::new();
+    let mut writes_sent_start = false;
+    let mut first_text_regexes: Vec<TextRegex> = Vec::new();
+    let mut re_ids: FxHashMap<(u8, usize), usize> = FxHashMap::default();
+    for (idx, rule) in rules.iter_mut().enumerate() {
+        writes_sent_start |= match &rule.action {
+            CompiledAction::Replace { postags, .. } | CompiledAction::Add { postags, .. } => {
+                postags.iter().any(|t| t == "SENT_START")
+            }
+            _ => false,
+        };
+        if let Some(first) = rule.elements.first() {
+            if first.min >= 1 && !first.has_ref {
+                if let Matcher::One(m) = &first.matcher {
+                    if !m.inflected {
+                        if let Some(TextMatch::Regex(re)) = &m.text {
+                            let key = match re {
+                                TextRegex::Linear(arc) => (0u8, Arc::as_ptr(arc) as usize),
+                                TextRegex::Backtracking(arc) => (1u8, Arc::as_ptr(arc) as usize),
+                            };
+                            let re_id = *re_ids.entry(key).or_insert_with(|| {
+                                let id = first_text_regexes.len();
+                                first_text_regexes.push(re.clone());
+                                id
+                            });
+                            let is_sole = m.postag.is_none()
+                                && !m.negate_pos
+                                && m.chunk.is_none()
+                                && m.space_before.is_none()
+                                && m.exceptions.is_empty();
+                            rule.first_text_re = Some((re_id, m.negate, is_sole));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(clause) = smallest_clause(&rule.required) {
+            for w in clause {
+                if let Some(list) = by_word.get_mut(w.as_str()) {
+                    list.push(idx);
+                } else {
+                    by_word.insert(w.as_str().into(), vec![idx]);
+                }
+            }
+        } else {
+            always.push(idx);
+        }
+    }
+    DisambigIndex {
+        by_word,
+        always,
+        writes_sent_start,
+        first_text_regexes,
+    }
+}
+
 impl Disambiguator {
     /// Compile a set of disambiguation rules (skipping unsupported/unmatchable ones).
     #[must_use]
     pub fn new(rules: &[DisambigRule]) -> Self {
+        let mut compiled: Vec<CompiledDisambig> =
+            crate::regex_cache::scoped(|| rules.iter().filter_map(compile_disambig).collect());
+        let idx = build_disambig_index(&mut compiled);
         Self {
-            rules: crate::regex_cache::scoped(|| {
-                rules.iter().filter_map(compile_disambig).collect()
-            }),
+            rules: compiled,
+            by_word: idx.by_word,
+            always: idx.always,
+            writes_sent_start: idx.writes_sent_start,
+            first_text_regexes: idx.first_text_regexes,
             lexicons: FilterLexicons::default(),
         }
     }
@@ -2381,58 +4678,227 @@ impl Disambiguator {
     /// Apply every rule in order, mutating `tokens`' tags/lemmas. Rules run sequentially, so a later
     /// rule sees earlier rules' edits — matching LanguageTool's pipeline.
     pub fn disambiguate(&self, tokens: &mut [Token]) {
-        let words = TextWords::new(tokens);
-        let chunked = tokens.first().is_some_and(|t| t.chunks.is_some());
-        for rule in self
-            .rules
+        if self.rules.is_empty() || tokens.is_empty() {
+            return;
+        }
+        let lower: Vec<String> = tokens
             .iter()
-            .filter(|r| (chunked || !r.needs_chunks) && words.allows(&r.required))
-        {
-            let antipatterns = if chunked {
-                &rule.antipatterns[..]
-            } else {
-                &rule.antipatterns[..rule.chunk_free_antipatterns]
-            };
-            apply_disambig_rule(rule, antipatterns, &self.lexicons, tokens);
+            .map(|t| crate::fold_case(&t.text).collect())
+            .collect();
+        let sent_starts: Vec<usize> = tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(k, tok)| tok.tags.iter().any(|t| t == "SENT_START").then_some(k))
+            .collect();
+        let words = TextWords::from_lower(&lower);
+        let chunked = tokens.first().is_some_and(|t| t.chunks.is_some());
+        let mut cands = Vec::with_capacity(self.always.len() + lower.len() * 2);
+        cands.extend_from_slice(&self.always);
+        for w in &words.present {
+            if let Some(list) = self.by_word.get(w.as_str()) {
+                cands.extend_from_slice(list);
+            }
+        }
+        cands.sort_unstable();
+        cands.dedup();
+
+        let cache_len = self
+            .first_text_regexes
+            .len()
+            .checked_mul(tokens.len())
+            .filter(|&n| n <= 1_000_000)
+            .unwrap_or(0);
+        let mut re_cache = vec![0u8; cache_len];
+        let mut scratch = MatchScratch::default();
+        let mut anti_scratch = MatchScratch::default();
+        let mut hits = Vec::new();
+        for ri in cands {
+            let rule = &self.rules[ri];
+            if (chunked || !rule.needs_chunks) && words.allows(&rule.required) {
+                let antipatterns = if chunked {
+                    &rule.antipatterns[..]
+                } else {
+                    &rule.antipatterns[..rule.chunk_free_antipatterns]
+                };
+                apply_disambig_rule(
+                    rule,
+                    antipatterns,
+                    &self.lexicons,
+                    tokens,
+                    &lower,
+                    &sent_starts,
+                    self.writes_sent_start,
+                    &self.first_text_regexes,
+                    &mut re_cache,
+                    &mut scratch,
+                    &mut anti_scratch,
+                    &mut hits,
+                );
+            }
         }
     }
 }
 
-/// Scan `tokens` for every (non-overlapping) match of `rule`, then apply its action to each match's
-/// marked tokens. Matches are collected before mutating so the scan can borrow `tokens` immutably.
-fn apply_disambig_rule(
+fn matches_folded_word(lower_tok: &str, fws: &[Box<str>]) -> bool {
+    if fws.iter().any(|w| &**w == lower_tok) {
+        return true;
+    }
+    if lower_tok.contains('ſ') {
+        let replaced = lower_tok.replace('ſ', "s");
+        return fws.iter().any(|w| &**w == replaced.as_str());
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_disambig_at(
     rule: &CompiledDisambig,
-    antipatterns: &[Vec<Elem>],
+    antipatterns: &[CompiledAntiPattern],
     lexicons: &FilterLexicons,
-    tokens: &mut [Token],
-) {
-    let mut hits: Vec<(usize, usize)> = Vec::new();
-    let mut scratch = MatchScratch::default();
-    let mut ti = 0;
-    while ti < tokens.len() {
-        scratch.reset(&rule.elements, tokens, ti);
-        match match_elements(&rule.elements, 0, tokens, ti, &mut scratch, None) {
-            Some(end) if end > ti => {
-                let rejected = || {
-                    rule.filter.as_ref().is_some_and(|f| {
-                        let texts = |i: usize| tokens.get(i).map(|t| t.text.clone());
-                        !f.accepts(&texts, ti, &last_tokens(&scratch.captures), lexicons)
-                    })
-                };
-                if antipatterns_suppress(antipatterns, tokens, ti, end, None) || rejected() {
-                    ti += 1; // suppressed here — let a later, non-excluded position match
-                } else {
-                    if let Some(range) = marker_token_range(rule.marker, &scratch.captures, ti, end)
-                    {
-                        hits.push(range);
-                    }
-                    ti = end; // non-overlapping: resume past this match
-                }
+    tokens: &[Token],
+    lower: &[String],
+    first_text_regexes: &[TextRegex],
+    re_cache: &mut [u8],
+    ti: usize,
+    check_first: bool,
+    scratch: &mut MatchScratch,
+    anti_scratch: &mut MatchScratch,
+    hits: &mut Vec<(usize, usize)>,
+) -> Option<usize> {
+    if !rule.first_sent_start {
+        if let Some(fws) = &rule.first_words {
+            if !matches_folded_word(&lower[ti], fws) {
+                return None;
             }
-            _ => ti += 1,
         }
     }
-    for (start, end) in hits {
+    let mut skip_first = false;
+    if let Some((re_id, negate, is_sole)) = rule.first_text_re {
+        let hit = if re_cache.is_empty() {
+            first_text_regexes[re_id].is_match(&tokens[ti].text)
+        } else {
+            let slot = re_id * tokens.len() + ti;
+            if re_cache[slot] == 0 {
+                re_cache[slot] = if first_text_regexes[re_id].is_match(&tokens[ti].text) {
+                    1
+                } else {
+                    2
+                };
+            }
+            re_cache[slot] == 1
+        };
+        if hit == negate {
+            return None;
+        }
+        skip_first = is_sole;
+    }
+    let matched = if rule.is_fixed_linear {
+        match_fixed_linear(
+            &rule.elements,
+            tokens,
+            ti,
+            skip_first,
+            false,
+            None,
+            &mut scratch.captures,
+        )
+    } else {
+        let mut did_first = skip_first;
+        if check_first && !skip_first {
+            if !rule.elements[0].matcher.matches(tokens, ti, &RefCtx::NONE) {
+                return None;
+            }
+            did_first = true;
+        }
+        scratch.reset(&rule.elements, tokens, ti);
+        match_elements_inner(&rule.elements, 0, tokens, ti, scratch, None, did_first)
+    };
+    let end = matched?;
+    let rejected = || {
+        rule.filter.as_ref().is_some_and(|f| {
+            let texts = |i: usize| tokens.get(i).map(|t| t.text.clone());
+            !f.accepts(&texts, ti, &last_tokens(&scratch.captures), lexicons)
+        })
+    };
+    if end <= ti
+        || antipatterns_suppress(antipatterns, tokens, ti, end, None, anti_scratch)
+        || rejected()
+    {
+        return None;
+    }
+    if let Some(range) = marker_token_range(rule.marker, &scratch.captures, ti, end) {
+        hits.push(range);
+    }
+    Some(end)
+}
+
+/// Scan `tokens` for every (non-overlapping) match of `rule`, then apply its action to each match's
+/// marked tokens. Matches are collected before mutating so the scan can borrow `tokens` immutably.
+#[allow(clippy::too_many_arguments)]
+fn apply_disambig_rule(
+    rule: &CompiledDisambig,
+    antipatterns: &[CompiledAntiPattern],
+    lexicons: &FilterLexicons,
+    tokens: &mut [Token],
+    lower: &[String],
+    sent_starts: &[usize],
+    writes_sent_start: bool,
+    first_text_regexes: &[TextRegex],
+    re_cache: &mut [u8],
+    scratch: &mut MatchScratch,
+    anti_scratch: &mut MatchScratch,
+    hits: &mut Vec<(usize, usize)>,
+) {
+    hits.clear();
+    let check_first =
+        !rule.is_fixed_linear && rule.elements[0].min >= 1 && !rule.elements[0].has_ref;
+    if rule.first_sent_start && !writes_sent_start {
+        let mut min_ti = 0;
+        for &ti in sent_starts {
+            if ti < min_ti {
+                continue;
+            }
+            if let Some(end) = match_disambig_at(
+                rule,
+                antipatterns,
+                lexicons,
+                tokens,
+                lower,
+                first_text_regexes,
+                re_cache,
+                ti,
+                check_first,
+                scratch,
+                anti_scratch,
+                hits,
+            ) {
+                min_ti = end;
+            }
+        }
+    } else {
+        let mut ti = 0;
+        while ti < tokens.len() {
+            if let Some(end) = match_disambig_at(
+                rule,
+                antipatterns,
+                lexicons,
+                tokens,
+                lower,
+                first_text_regexes,
+                re_cache,
+                ti,
+                check_first,
+                scratch,
+                anti_scratch,
+                hits,
+            ) {
+                ti = end; // non-overlapping: resume past this match
+            } else {
+                ti += 1;
+            }
+        }
+    }
+    for &(start, end) in hits.iter() {
         tracing::trace!(rule = %rule.id, start, end, "disambiguation rule applies");
         // LT's FILTER acts on the first marked token only (`fromPos`); the other actions on all.
         let end = if matches!(rule.action, CompiledAction::Filter { .. }) {
@@ -2519,12 +4985,15 @@ fn compile_disambig(r: &DisambigRule) -> Option<CompiledDisambig> {
             _ => return None,
         }
     }
+    if elements.is_empty() {
+        return None;
+    }
     // Drop (don't skip the rule for) any antipattern with an unmatchable construct — a missing
     // antipattern only costs precision, same policy as the grammar matcher.
     let (chunk_free, chunked): (Vec<_>, Vec<_>) = r
         .antipatterns
         .iter()
-        .filter_map(|ap| Some((uses_chunks(ap), compile_elements(ap)?)))
+        .filter_map(|ap| Some((uses_chunks(ap), compile_antipattern(ap)?)))
         .partition(|(chunks, _)| !chunks);
     let chunk_free_antipatterns = chunk_free.len();
     let antipatterns = chunk_free
@@ -2532,9 +5001,18 @@ fn compile_disambig(r: &DisambigRule) -> Option<CompiledDisambig> {
         .chain(chunked)
         .map(|(_, ap)| ap)
         .collect();
-    (!elements.is_empty()).then_some(CompiledDisambig {
+    let first_sent_start = elem_requires_sent_start(&elements[0]);
+    let is_fixed_linear = elements_fixed_linear(&elements);
+    let first_words = first_surface_words(&elements[0])
+        .filter(|ws| !ws.is_empty() && ws.len() <= 16)
+        .map(Vec::into_boxed_slice);
+    Some(CompiledDisambig {
         id: r.id.clone(),
         required: CompiledRule::required_words(&elements),
+        first_sent_start,
+        first_words,
+        is_fixed_linear,
+        first_text_re: None,
         elements,
         marker,
         antipatterns,
@@ -2560,13 +5038,7 @@ fn compile_action(a: &TagAction) -> Option<CompiledAction> {
     let tag_matches = |postags: &[String], regexp: bool| -> Option<Vec<TagMatch>> {
         postags
             .iter()
-            .map(|p| {
-                if regexp {
-                    Some(TagMatch::Regex(anchored(p, false)?))
-                } else {
-                    Some(TagMatch::Literal(p.clone()))
-                }
-            })
+            .map(|p| compile_tag_match(p, regexp))
             .collect()
     };
     Some(match a {
@@ -3681,7 +6153,13 @@ mod tests {
         };
         let matcher = IrMatcher::new(&[rule]);
         assert_eq!(matcher.general, [] as [usize; 0]);
-        assert_eq!(matcher.general_by_word.len(), 1);
+        assert_eq!(matcher.general_by_word.len(), 0);
+        assert!(
+            matcher
+                .by_word_at_offset
+                .get("of")
+                .is_some_and(|v| v.contains(&(0, 1)))
+        );
         let fired = |text: &str, tokens: &[(&str, &[&str], &[&str])]| {
             matcher
                 .grammar_diagnostics(text, &analyze(text, tokens))
@@ -5171,5 +7649,512 @@ mod tests {
         let matcher = IrMatcher::new(&[rule]);
         assert_eq!(hits(&matcher, "I have 5$ for you"), 1);
         assert_eq!(hits(&matcher, "I have 5-10$ for you"), 0);
+    }
+
+    #[test]
+    fn tag_match_parser_and_leading_byte_guards() {
+        let nn = parse_simple_tag_match("NN.*").expect("NN.*");
+        assert!(matches!(nn, TagMatch::Prefix(_)));
+        assert!(nn.matches("NN") && nn.matches("NNS") && !nn.matches("N"));
+
+        let vb_ne = parse_simple_tag_match("VB.+").expect("VB.+");
+        assert!(matches!(vb_ne, TagMatch::PrefixNonEmpty(_)));
+        assert!(vb_ne.matches("VBZ") && !vb_ne.matches("VB"));
+
+        let plu = parse_simple_tag_match(".*:PLU:.*").expect(".*:PLU:.*");
+        assert!(matches!(plu, TagMatch::Contains(_)));
+        assert!(plu.matches("SUB:NOM:PLU:FEM") && !plu.matches("SUB:NOM:SIN"));
+
+        let vbp = parse_simple_tag_match("VBP?").expect("VBP?");
+        assert!(vbp.matches("VB") && vbp.matches("VBP") && !vbp.matches("VBZ"));
+
+        let dt_prp = parse_simple_tag_match(r"DT|PRP\$").expect("DT|PRP$");
+        assert!(dt_prp.matches("DT") && dt_prp.matches("PRP$") && !dt_prp.matches("PRP"));
+
+        let nnps = parse_simple_tag_match("NNP?S").expect("NNP?S");
+        assert!(nnps.matches("NNS") && nnps.matches("NNPS") && !nnps.matches("NN"));
+
+        let pref_alt = parse_simple_tag_match("NN.*|VB.*").expect("NN.*|VB.*");
+        assert!(pref_alt.matches("NNP") && pref_alt.matches("VBZ") && !pref_alt.matches("JJ"));
+
+        let grp_pref = parse_simple_tag_match("(?:NN|JJ).*").expect("(?:NN|JJ).*");
+        assert!(grp_pref.matches("NNS") && grp_pref.matches("JJR") && !grp_pref.matches("VB"));
+
+        let nn_vb_pref = parse_simple_tag_match("NN|VB.*").expect("NN|VB.*");
+        assert!(matches!(nn_vb_pref, TagMatch::Mixed { .. }));
+        assert!(
+            nn_vb_pref.matches("NN")
+                && nn_vb_pref.matches("VBZ")
+                && !nn_vb_pref.matches("NNS")
+                && !nn_vb_pref.matches("JJ")
+        );
+        assert!(parse_simple_tag_match("(NN|VB.*)|JJ.*").is_none());
+        assert_eq!(infer_leading_ascii_byte("A?B"), None);
+        assert_eq!(infer_leading_ascii_byte("A*B"), None);
+        assert_eq!(infer_leading_ascii_byte("A{0,1}B"), None);
+        assert_eq!(infer_leading_ascii_byte("A|B"), None);
+        assert_eq!(infer_leading_ascii_byte("(a|b)|(c|d)"), None);
+        assert_eq!(infer_leading_ascii_byte("^SUB:[A-Z]+$"), Some(b'S'));
+        assert_eq!(infer_leading_ascii_byte("(?:VER:[0-9]+)"), Some(b'V'));
+    }
+
+    #[test]
+    fn tag_match_mixed_and_expanded_word_sets_and_preds() {
+        let mixed = parse_simple_tag_match("CC|DT|W.*").expect("mixed");
+        assert!(matches!(mixed, TagMatch::Mixed { .. }));
+        assert!(mixed.matches("CC") && mixed.matches("WRB") && !mixed.matches("NN"));
+
+        let paren_mixed = parse_simple_tag_match("(JJ|NNS?|NN:.*)").expect("paren mixed");
+        assert!(matches!(paren_mixed, TagMatch::Mixed { .. }));
+        assert!(
+            paren_mixed.matches("JJ")
+                && paren_mixed.matches("NN")
+                && paren_mixed.matches("NNS")
+                && paren_mixed.matches("NN:UN")
+                && !paren_mixed.matches("VB")
+        );
+
+        let check_ws = |raw: &str, cs: bool, yes: &[&str], no: &[&str]| {
+            let tm = parse_simple_word_set(raw, cs).expect(raw);
+            assert!(matches!(tm, TextMatch::WordSet { .. }), "{raw}");
+            for &s in yes {
+                assert!(tm.matches_subject(s), "{raw} should match {s}");
+            }
+            for &s in no {
+                assert!(!tm.matches_subject(s), "{raw} should not match {s}");
+            }
+        };
+        check_ws("[iI]n", false, &["in", "IN", "In"], &["on"]);
+        check_ws("[aA]uf", true, &["auf", "Auf"], &["AUF"]);
+        check_ws("an?", false, &["a", "an"], &["and"]);
+        check_ws("s?he|it", false, &["he", "she", "it", "SHE"], &["her"]);
+        check_ws(
+            "the|an?|my|y?our",
+            false,
+            &["the", "a", "an", "my", "our", "your"],
+            &["his"],
+        );
+        check_ws(r"und|\/|&", false, &["und", "/", "&"], &["oder"]);
+
+        assert_eq!(
+            parse_simple_text_pred(r"\d+", false),
+            Some(TextPred::AllAsciiDigits)
+        );
+        assert!(matches_pred(TextPred::AllAsciiDigits, "123"));
+        assert!(!matches_pred(TextPred::AllAsciiDigits, "12a"));
+        assert_eq!(
+            parse_simple_text_pred("[A-Z].+", true),
+            Some(TextPred::StartsWithAsciiUpper { min_chars: 2 })
+        );
+        assert!(matches_pred(
+            TextPred::StartsWithAsciiUpper { min_chars: 2 },
+            "Ab"
+        ));
+        assert!(!matches_pred(
+            TextPred::StartsWithAsciiUpper { min_chars: 2 },
+            "A"
+        ));
+        assert_eq!(parse_simple_text_pred("[A-Z].+", false), None);
+
+        let de_up = parse_simple_text_pred("[A-ZÄÖÜ].+", true).expect("de_up");
+        assert!(matches_pred(de_up, "Über") && !matches_pred(de_up, "Ü"));
+        let de_lo = parse_simple_text_pred("[a-zäöü].*", true).expect("de_lo");
+        assert!(matches_pred(de_lo, "über") && !matches_pred(de_lo, "Über"));
+        let title = parse_simple_text_pred("[A-Z][a-z]+", true).expect("title");
+        assert!(
+            matches_pred(title, "Word")
+                && !matches_pred(title, "W")
+                && !matches_pred(title, "WORD")
+        );
+    }
+
+    #[test]
+    fn word_set_matching_equivalence() {
+        let ascii = compile_constraint(Some("cat|dog"), None, true, false, false)
+            .expect("compiles")
+            .0
+            .expect("text");
+        assert!(ascii.matches_subject("Cat") && ascii.matches_subject("dog"));
+        assert!(!ascii.matches_subject("dogs"));
+
+        let accented = compile_constraint(Some("(?:über|für)"), None, true, false, false)
+            .expect("compiles")
+            .0
+            .expect("text");
+        assert!(accented.matches_subject("Über") && accented.matches_subject("FÜR"));
+        assert!(!accented.matches_subject("fuer"));
+
+        let long_s_pair = compile_constraint(Some("see|so"), None, true, false, false)
+            .expect("compiles")
+            .0
+            .expect("text");
+        assert!(long_s_pair.matches_subject("ſee") && long_s_pair.matches_subject("SEE"));
+        let long_s_one = compile_constraint(Some("see"), None, true, false, false)
+            .expect("compiles")
+            .0
+            .expect("text");
+        assert!(matches!(long_s_one, TextMatch::WordSet { .. }));
+        assert!(long_s_one.matches_subject("ſee"));
+
+        let cased = compile_constraint(Some("Foo|bar"), None, true, false, true)
+            .expect("compiles")
+            .0
+            .expect("text");
+        assert!(cased.matches_subject("Foo") && cased.matches_subject("bar"));
+        assert!(!cased.matches_subject("foo") && !cased.matches_subject("Bar"));
+
+        let big_list: Vec<String> = (1..=20).map(|i| format!("w{i:02}")).collect();
+        let big_pat = big_list.join("|");
+        let hashed = compile_constraint(Some(&big_pat), None, true, false, false)
+            .expect("compiles")
+            .0
+            .expect("text");
+        assert!(matches!(hashed, TextMatch::WordSet { set: Some(_), .. }));
+        assert!(hashed.matches_subject("W01") && hashed.matches_subject("w20"));
+        assert!(!hashed.matches_subject("w21"));
+
+        let hashed_cs = compile_constraint(Some(&big_pat), None, true, false, true)
+            .expect("compiles")
+            .0
+            .expect("text");
+        assert!(hashed_cs.matches_subject("w01") && !hashed_cs.matches_subject("W01"));
+    }
+
+    #[test]
+    fn strip_lookarounds_soundness_and_backref_bailout() {
+        let stripped = strip_lookarounds(r"(?i)(?<!\d)\b(?:eur|usd)\s*\d+(?!\w)")
+            .expect("lookaround strips cleanly");
+        let re = Regex::new(&stripped).expect("compiles as linear regex");
+        assert!(re.is_match("USD 50"));
+
+        let in_class = strip_lookarounds(r"[(]\s*(?=foo)bar[)]").expect("class parens ignored");
+        assert!(Regex::new(&in_class).expect("linear").is_match("(bar)"));
+
+        assert_eq!(strip_lookarounds(r"(?i)(\w+)\s+\1"), None);
+        assert_eq!(strip_lookarounds(r"(?=foo)?bar"), None);
+
+        let r_look = Rule {
+            id: "LOOK_RE".to_owned(),
+            pattern: vec![Construct::Regexp {
+                pattern: r"(?<!foo )\b(\d+)\s*°(?!C)".to_owned(),
+                mark: None,
+                case_sensitive: false,
+            }],
+            antipatterns: vec![],
+            message: "space".to_owned(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Text("$1 °".to_owned())],
+            }],
+            priority: 0,
+        };
+        let matcher = IrMatcher::new(&[r_look]);
+        assert!(matcher.regexp_set.is_some());
+        assert_eq!(matcher.regexp_fallback_indices, [] as [usize; 0]);
+        assert_eq!(matcher.grammar_diagnostics("20°", &plain("20°")).len(), 1);
+        assert_eq!(
+            matcher.grammar_diagnostics("foo 20°", &plain("foo 20°")),
+            [] as [Diagnostic; 0]
+        );
+    }
+
+    #[test]
+    fn multi_bucket_indexing() {
+        let mk = |id: &str,
+                  text: Option<&str>,
+                  postag: Option<&str>,
+                  regexp: bool,
+                  inflected: bool,
+                  tag1: &str| {
+            let mut r = rule_of(
+                id,
+                vec![
+                    Construct::Token(TokenPat {
+                        text: text.map(str::to_owned),
+                        postag: postag.map(str::to_owned),
+                        postag_regexp: regexp,
+                        inflected,
+                        ..Default::default()
+                    }),
+                    Construct::Token(TokenPat {
+                        postag: Some(tag1.to_owned()),
+                        ..Default::default()
+                    }),
+                ],
+            );
+            r.suggestions = vec![IrSuggestion {
+                parts: vec![SugPart::Text("fix".to_owned())],
+            }];
+            r
+        };
+        let matcher = IrMatcher::new(&[
+            mk("W_BKT", Some("go"), Some("VB"), false, false, "RB"),
+            mk("L_BKT", Some("be"), None, false, true, "RB"),
+            mk("T_BKT", None, Some("VBP?"), true, false, "RB:SOON"),
+            mk(
+                "TB_BKT",
+                None,
+                Some("ADV:.*|ADJ:.*"),
+                true,
+                false,
+                "RB:VERY",
+            ),
+        ]);
+        assert!(
+            matcher
+                .by_word_at_offset
+                .get("go")
+                .is_some_and(|v| v.contains(&(0, 0)))
+        );
+        assert!(
+            matcher
+                .by_lemma_at_offset
+                .get("be")
+                .is_some_and(|v| v.contains(&(1, 0)))
+        );
+        assert!(
+            matcher.by_first_tag.contains_key("VB") && matcher.by_first_tag.contains_key("VBP")
+        );
+        assert_ne!(
+            matcher.by_first_tag_byte[usize::from(b'A')],
+            [] as [usize; 0]
+        );
+
+        let text = "go now be here are here run soon fast very";
+        let analysis = analyze(
+            text,
+            &[
+                ("go", &["VB"], &["go"]),
+                ("now", &["RB"], &["now"]),
+                ("be", &["VB"], &[]),
+                ("here", &["RB"], &["here"]),
+                ("are", &["VBP"], &["be"]),
+                ("here", &["RB"], &["here"]),
+                ("run", &["VBP"], &["run"]),
+                ("soon", &["RB:SOON"], &["soon"]),
+                ("fast", &["ADV:TMP"], &["fast"]),
+                ("very", &["RB:VERY"], &["very"]),
+            ],
+        );
+        let codes: Vec<_> = matcher
+            .grammar_diagnostics(text, &analysis)
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(codes, ["W_BKT", "L_BKT", "L_BKT", "T_BKT", "TB_BKT"]);
+    }
+
+    #[test]
+    fn chunk_bucket_fallback_and_regexp_set() {
+        use rlt_ir::ChunkPat;
+        let mut r_chunk = rule_of(
+            "C_BKT",
+            vec![
+                Construct::Token(TokenPat {
+                    chunk: Some(Box::new(ChunkPat {
+                        tag: "B-NP".to_owned(),
+                        regexp: false,
+                    })),
+                    ..Default::default()
+                }),
+                Construct::Token(TokenPat {
+                    postag: Some("NN".to_owned()),
+                    ..Default::default()
+                }),
+            ],
+        );
+        r_chunk.suggestions = vec![IrSuggestion {
+            parts: vec![SugPart::Text("fix".to_owned())],
+        }];
+        let r_re = Rule {
+            id: "RE_RULE".to_owned(),
+            pattern: vec![
+                Construct::Regexp {
+                    pattern: r"\bbad word\b".to_owned(),
+                    mark: None,
+                    case_sensitive: false,
+                },
+                Construct::Opaque {
+                    class: "org.languagetool.rules.patterns.RegexAntiPatternFilter".to_owned(),
+                    args: "antipatterns:foo bad".to_owned(),
+                },
+            ],
+            antipatterns: vec![],
+            message: "re".to_owned(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Text("good word".to_owned())],
+            }],
+            priority: 0,
+        };
+        let matcher = IrMatcher::new(&[r_chunk, r_re]);
+        assert!(
+            matcher.by_first_chunk.contains_key("B-NP") && matcher.by_first_chunk_all.contains(&0)
+        );
+        assert!(matcher.regexp_set.is_some());
+
+        let mut chunked = analyze(
+            "the box bad word",
+            &[
+                ("the", &["DT"], &["the"]),
+                ("box", &["NN"], &["box"]),
+                ("bad", &["JJ"], &["bad"]),
+                ("word", &["NN"], &["word"]),
+            ],
+        );
+        for tok in &mut chunked.tokens {
+            tok.chunks = Some(Vec::new());
+        }
+        chunked.tokens[0].chunks = Some(vec!["B-NP".to_owned()]);
+        let codes: Vec<_> = matcher
+            .grammar_diagnostics("the box bad word", &chunked)
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(codes, ["C_BKT", "RE_RULE"]);
+        let unchunked = matcher.grammar_diagnostics(
+            "x box",
+            &analyze(
+                "x box",
+                &[("x", &["DT"], &["x"]), ("box", &["NN"], &["box"])],
+            ),
+        );
+        assert!(unchunked.iter().any(|d| d.code == "C_BKT"));
+    }
+
+    #[test]
+    fn offset_anchoring_and_order_tie_break() {
+        let off1 = rule_of("OFF1", vec![lit("the"), lit("irregardless")]);
+        let tie_a = Rule {
+            id: "SAME_ID".to_owned(),
+            pattern: vec![
+                Construct::Token(TokenPat {
+                    postag: Some("DT".into()),
+                    ..Default::default()
+                }),
+                lit("widget"),
+            ],
+            antipatterns: vec![],
+            message: "first msg".to_owned(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Text("first".to_owned())],
+            }],
+            priority: 0,
+        };
+        let tie_b = Rule {
+            id: "SAME_ID".to_owned(),
+            pattern: vec![lit("the"), lit("widget")],
+            antipatterns: vec![],
+            message: "second msg".to_owned(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Text("second".to_owned())],
+            }],
+            priority: 0,
+        };
+        let matcher = IrMatcher::new(&[off1, tie_a, tie_b]);
+        assert!(
+            matcher
+                .by_word_at_offset
+                .get("irregardless")
+                .is_some_and(|v| v.contains(&(0, 1)))
+        );
+        let tied: Vec<_> = matcher
+            .grammar_diagnostics(
+                "the widget",
+                &analyze(
+                    "the widget",
+                    &[("the", &["DT"], &["the"]), ("widget", &["NN"], &["widget"])],
+                ),
+            )
+            .into_iter()
+            .filter(|d| d.code == "SAME_ID")
+            .collect();
+        assert_eq!(tied.len(), 1);
+        assert_eq!(tied[0].message, "first msg");
+    }
+
+    #[test]
+    fn disambiguator_first_text_regex_caching() {
+        let mk_num = |id: &str, unit: &str, add_tag: &str| DisambigRule {
+            id: id.to_owned(),
+            pattern: vec![
+                Construct::Token(TokenPat {
+                    text: Some(r"\d+-[a-z]+".to_owned()),
+                    regexp: true,
+                    ..Default::default()
+                }),
+                lit(unit),
+            ],
+            antipatterns: vec![],
+            action: TagAction::Add {
+                postags: vec![add_tag.to_owned()],
+                lemmas: vec![],
+            },
+        };
+        let dis = Disambiguator::new(&[
+            mk_num("R_NUM_A", "meter", "TAG_A"),
+            mk_num("R_NUM_B", "liter", "TAG_B"),
+        ]);
+        assert_eq!(dis.first_text_regexes.len(), 1);
+        assert_eq!(dis.rules[0].first_text_re, Some((0, false, true)));
+        assert_eq!(dis.rules[1].first_text_re, Some((0, false, true)));
+        let mut tokens = analyze(
+            "5-x meter 5-x liter",
+            &[
+                ("5-x", &[], &[]),
+                ("meter", &["NN"], &["meter"]),
+                ("5-x", &[], &[]),
+                ("liter", &["NN"], &["liter"]),
+            ],
+        )
+        .tokens;
+        dis.disambiguate(&mut tokens);
+        assert!(tokens[0].tags.contains(&"TAG_A".to_owned()));
+        assert!(tokens[1].tags.contains(&"TAG_A".to_owned()));
+        assert!(tokens[2].tags.contains(&"TAG_B".to_owned()));
+        assert!(tokens[3].tags.contains(&"TAG_B".to_owned()));
+    }
+
+    #[test]
+    fn optional_first_literal_token_still_matches_when_absent() {
+        let opt_q = Construct::Token(TokenPat {
+            text: Some("¿".to_owned()),
+            min: Some(0),
+            ..Default::default()
+        });
+        let matcher = IrMatcher::new(&[rule_of(
+            "OPT_FIRST_LIT",
+            vec![
+                opt_q,
+                Construct::MarkerStart,
+                lit("como"),
+                lit("estais"),
+                Construct::MarkerEnd,
+            ],
+        )]);
+        let with_q = matcher.grammar_diagnostics(
+            "¿ Como estais",
+            &analyze(
+                "¿ Como estais",
+                &[("¿", &[], &[]), ("Como", &[], &[]), ("estais", &[], &[])],
+            ),
+        );
+        let without_q = matcher.grammar_diagnostics("Como estais", &plain("Como estais"));
+        assert_eq!(with_q.len(), 1);
+        assert_eq!(without_q.len(), 1);
+    }
+
+    #[test]
+    fn nested_anchors_and_prefix_anchors_fall_back_to_regex() {
+        assert!(parse_simple_word_set("a(^b)", false).is_none());
+        assert!(parse_simple_word_set("(a$)b", false).is_none());
+        assert!(parse_simple_tag_match("foo$.*").is_none());
+        assert!(parse_simple_tag_match("a(^b)").is_none());
+        assert!(matches!(
+            parse_simple_word_set("^(?:foo|bar)$", false),
+            Some(TextMatch::WordSet { .. })
+        ));
+        assert!(matches!(
+            parse_simple_tag_match("^V.*$"),
+            Some(TagMatch::Prefix(ref p)) if &**p == "V"
+        ));
     }
 }
