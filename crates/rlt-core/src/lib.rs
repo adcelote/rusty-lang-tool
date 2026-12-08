@@ -44,6 +44,12 @@ pub use matcher::compound_rule::{AntiToken, CompoundRule, CompoundRuleSpec};
 pub use matcher::{Disambiguator, IrMatcher};
 pub use synth::Synthesizer;
 
+/// Run `f` inside a shared compiled-regex cache so `Disambiguator`, `IrMatcher`, and
+/// `DictSynthesizer` share identical `Arc<Regex>` programs during loading.
+pub fn with_shared_regex_cache<T>(f: impl FnOnce() -> T) -> T {
+    regex_cache::scoped(f)
+}
+
 use serde::{Deserialize, Serialize};
 
 /// Upper-case the first character of `s`, leaving the rest unchanged (`receive` → `Receive`).
