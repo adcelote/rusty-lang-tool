@@ -394,13 +394,16 @@ fn run_check(
         }
         Matcher::Ir => match engine {
             AnalysisEngine::Native => {
-                let native = load_native_engine(cfg)?;
-                let lexicon = rlt_cli::oracle_score::load_lexicon(cfg, &native)?;
-                let mut ir =
-                    load_ir_matcher(cfg, native.compound_splitter())?.with_lexicon(lexicon);
-                if let Some(rule) = rlt_cli::oracle_score::load_compound_rule(cfg)? {
-                    ir = ir.with_compound_rule(rule);
-                }
+                let (native, ir) = rlt_core::with_shared_regex_cache(|| -> Result<_> {
+                    let native = load_native_engine(cfg)?;
+                    let lexicon = rlt_cli::oracle_score::load_lexicon(cfg, &native)?;
+                    let mut ir =
+                        load_ir_matcher(cfg, native.compound_splitter())?.with_lexicon(lexicon);
+                    if let Some(rule) = rlt_cli::oracle_score::load_compound_rule(cfg)? {
+                        ir = ir.with_compound_rule(rule);
+                    }
+                    Ok((native, ir))
+                })?;
                 check_with_layers(
                     Composite::new(native, ir),
                     confusion,

@@ -57,12 +57,14 @@ pub enum TaggerError {
     Invalid(String),
 }
 
-/// A loaded POS tagger.
+/// A loaded POS tagger, packed in flat CSR arrays to avoid per-word heap allocations.
 pub struct Tagger {
     fst: Map<Vec<u8>>,
-    lemmas: Vec<String>,
-    tags: Vec<String>,
-    entries: Vec<Vec<(u32, u32)>>,
+    lemma_data: String,
+    lemma_offsets: Vec<u32>,
+    tags: Vec<Box<str>>,
+    entry_offsets: Vec<u32>,
+    entry_pairs: Vec<(u32, u32)>,
 }
 
 impl Tagger {
@@ -71,12 +73,19 @@ impl Tagger {
     /// # Errors
     /// Returns [`TaggerError`] if the artifact or its embedded fst is malformed.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TaggerError> {
-        // `align_bytes` re-aligns the input: rkyv's validated access requires the archive's alignment,
-        // but a `&[u8]` from a file / JS buffer / sub-slice only guarantees byte alignment (production
-        // allocators over-align and hide this; a mis-aligned slice or Miri surfaces it).
-        let data = rkyv::from_bytes::<TaggerData, rkyv::rancor::Error>(&rlt_ir::align_bytes(bytes))
+        let aligned_buf;
+        let aligned = if bytes.as_ptr().align_offset(16) == 0 {
+            bytes
+        } else {
+            aligned_buf = rlt_ir::align_bytes(bytes);
+            &aligned_buf
+        };
+        // `aligned` is 16-byte aligned (verified above or copied via `rlt_ir::align_bytes`).
+        // nosemgrep: use-rlt-ir-align-bytes
+        let data = rkyv::access::<ArchivedTaggerData, rkyv::rancor::Error>(aligned)
             .map_err(|e| TaggerError::Rkyv(e.to_string()))?;
-        let fst = Map::new(data.fst_bytes).map_err(|e| TaggerError::Fst(e.to_string()))?;
+        let fst = Map::new(data.fst_bytes.as_slice().to_vec())
+            .map_err(|e| TaggerError::Fst(e.to_string()))?;
         // `Map::new` checks only the header and footer; fst decodes nodes on lookup and panics on a
         // malformed one (an integer underflow in `Node::new` found by the `tagger_load` fuzz target).
         // Its CRC32 rejects any corrupted fst; about 0.1 ms on the 1 MB English fst (2026-11-23).
@@ -85,28 +94,79 @@ impl Tagger {
         fst.as_fst()
             .verify()
             .map_err(|e| TaggerError::Fst(format!("checksum: {e}")))?;
-        // rkyv checks the layout, not that the indices point into the tables: an out-of-range one
-        // would panic on every lookup of its word. Check them once here, so a bad artifact fails
-        // to load instead.
-        let (lemmas, tags) = (data.lemmas.len(), data.tags.len());
-        if let Some((word, &(li, ti))) =
-            data.entries.iter().enumerate().find_map(|(i, analyses)| {
-                analyses
-                    .iter()
-                    .find(|&&(li, ti)| li as usize >= lemmas || ti as usize >= tags)
-                    .map(|a| (i, a))
-            })
-        {
-            return Err(TaggerError::Invalid(format!(
-                "entry {word} names lemma {li} and tag {ti}, but there are {lemmas} lemmas and {tags} tags"
-            )));
+
+        let lemmas_bytes: usize = data.lemmas.iter().map(|s| s.len()).sum();
+        let mut lemma_data = String::with_capacity(lemmas_bytes);
+        let mut lemma_offsets = Vec::with_capacity(data.lemmas.len() + 1);
+        lemma_offsets.push(0);
+        for s in data.lemmas.iter() {
+            lemma_data.push_str(s.as_str());
+            let end = u32::try_from(lemma_data.len()).map_err(|_| {
+                TaggerError::Invalid(format!(
+                    "lemma byte table exceeds u32 ({})",
+                    lemma_data.len()
+                ))
+            })?;
+            lemma_offsets.push(end);
         }
+
+        let tags: Vec<Box<str>> = data
+            .tags
+            .iter()
+            .map(|s| Box::<str>::from(s.as_str()))
+            .collect();
+        let (lemmas_len, tags_len) = (data.lemmas.len(), tags.len());
+
+        let total_pairs: usize = data.entries.iter().map(rkyv::vec::ArchivedVec::len).sum();
+        let mut entry_offsets = Vec::with_capacity(data.entries.len() + 1);
+        let mut entry_pairs = Vec::with_capacity(total_pairs);
+        entry_offsets.push(0);
+        for (i, analyses) in data.entries.iter().enumerate() {
+            for pair in analyses.iter() {
+                let li = pair.0.to_native();
+                let ti = pair.1.to_native();
+                // rkyv checks the layout, not that the indices point into the tables: an out-of-range
+                // one would panic on every lookup of its word. Check them once here, so a bad artifact
+                // fails to load instead.
+                if li as usize >= lemmas_len || ti as usize >= tags_len {
+                    return Err(TaggerError::Invalid(format!(
+                        "entry {i} names lemma {li} and tag {ti}, but there are {lemmas_len} lemmas and {tags_len} tags"
+                    )));
+                }
+                entry_pairs.push((li, ti));
+            }
+            let end = u32::try_from(entry_pairs.len()).map_err(|_| {
+                TaggerError::Invalid(format!(
+                    "entry pair table exceeds u32 ({})",
+                    entry_pairs.len()
+                ))
+            })?;
+            entry_offsets.push(end);
+        }
+
         Ok(Self {
             fst,
-            lemmas: data.lemmas,
-            tags: data.tags,
-            entries: data.entries,
+            lemma_data,
+            lemma_offsets,
+            tags,
+            entry_offsets,
+            entry_pairs,
         })
+    }
+
+    #[inline]
+    fn lemma(&self, li: u32) -> &str {
+        let i = li as usize;
+        let start = self.lemma_offsets[i] as usize;
+        let end = self.lemma_offsets[i + 1] as usize;
+        &self.lemma_data[start..end]
+    }
+
+    #[inline]
+    fn entry_slice(&self, idx: usize) -> Option<&[(u32, u32)]> {
+        let start = *self.entry_offsets.get(idx)? as usize;
+        let end = *self.entry_offsets.get(idx + 1)? as usize;
+        self.entry_pairs.get(start..end)
     }
 
     /// The `entries` index for `word` — exact match first, then a lower-cased fallback (so sentence-
@@ -123,13 +183,13 @@ impl Tagger {
     /// if unknown. Not the hot path — [`tag_token`](Self::tag_token) writes directly without allocating.
     #[must_use]
     pub fn analyses(&self, word: &str) -> Option<Vec<WordData>> {
-        let entry = self.entries.get(self.index(word)?)?;
+        let entry = self.entry_slice(self.index(word)?)?;
         Some(
             entry
                 .iter()
                 .map(|&(li, ti)| WordData {
-                    lemma: self.lemmas[li as usize].clone(),
-                    tag: self.tags[ti as usize].clone(),
+                    lemma: self.lemma(li).to_owned(),
+                    tag: self.tags[ti as usize].to_string(),
                 })
                 .collect(),
         )
@@ -152,7 +212,7 @@ impl Tagger {
     /// The entry of exactly `key` (no lower-case fallback).
     fn exact_entry(&self, key: &str) -> Option<&[(u32, u32)]> {
         let i = usize::try_from(self.fst.get(key.as_bytes())?).ok()?;
-        self.entries.get(i).map(Vec::as_slice)
+        self.entry_slice(i)
     }
 
     /// The analyses of exactly `word` (no lower-case fallback), in dictionary order; empty if none.
@@ -162,8 +222,8 @@ impl Tagger {
             .unwrap_or_default()
             .iter()
             .map(|&(li, ti)| WordData {
-                lemma: self.lemmas[li as usize].clone(),
-                tag: self.tags[ti as usize].clone(),
+                lemma: self.lemma(li).to_owned(),
+                tag: self.tags[ti as usize].to_string(),
             })
             .collect()
     }
@@ -173,16 +233,16 @@ impl Tagger {
         let entry = self.exact_entry(key).unwrap_or_default();
         for &(li, ti) in entry {
             push_unique(&mut token.tags, &self.tags[ti as usize]);
-            push_unique(&mut token.lemmas, &self.lemmas[li as usize]);
+            push_unique(&mut token.lemmas, self.lemma(li));
         }
         !entry.is_empty()
     }
 
     pub fn tag_token(&self, token: &mut Token) {
-        if let Some(entry) = self.index(&token.text).and_then(|i| self.entries.get(i)) {
+        if let Some(entry) = self.index(&token.text).and_then(|i| self.entry_slice(i)) {
             for &(li, ti) in entry {
                 push_unique(&mut token.tags, &self.tags[ti as usize]);
-                push_unique(&mut token.lemmas, &self.lemmas[li as usize]);
+                push_unique(&mut token.lemmas, self.lemma(li));
             }
         }
     }
@@ -191,10 +251,10 @@ impl Tagger {
     /// normalization (e.g. Arabic tashkeel stripped), so a vocalized word resolves to its unvocalized
     /// dict entry while `token.text`/`span` keep the original marked bytes.
     pub fn tag_token_as(&self, token: &mut Token, key: &str) {
-        if let Some(entry) = self.index(key).and_then(|i| self.entries.get(i)) {
+        if let Some(entry) = self.index(key).and_then(|i| self.entry_slice(i)) {
             for &(li, ti) in entry {
                 push_unique(&mut token.tags, &self.tags[ti as usize]);
-                push_unique(&mut token.lemmas, &self.lemmas[li as usize]);
+                push_unique(&mut token.lemmas, self.lemma(li));
             }
         }
     }

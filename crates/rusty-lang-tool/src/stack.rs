@@ -76,46 +76,50 @@ impl LanguageChecker {
         let cfg = config(code)?;
         let mut engine = NativeEngine::from_bytes(cfg, &bytes.segment_srx, &bytes.tagger)
             .map_err(|e| invalid(code, "the tagger or segment.srx", e))?;
-        if !bytes.disambig.is_empty() {
-            let d = Disambiguator::from_rkyv_bytes(&bytes.disambig)
-                .map_err(|e| invalid(code, "disambig.rkyv", e))?;
-            engine = engine.with_disambiguator(d);
-        }
-        let synthesizer: Option<Arc<dyn Synthesizer>> = match (bytes.synth.is_empty(), cfg.synth) {
-            (true, _) => None,
-            (false, None) => {
-                return Err(invalid(
-                    code,
-                    "synth.rkyv",
-                    "the language has no synthesizer configured",
-                ));
+        let (engine, matcher, confusion) = rlt_core::with_shared_regex_cache(|| -> Result<_> {
+            if !bytes.disambig.is_empty() {
+                let d = Disambiguator::from_rkyv_bytes(&bytes.disambig)
+                    .map_err(|e| invalid(code, "disambig.rkyv", e))?;
+                engine = engine.with_disambiguator(d);
             }
-            (false, Some(s)) => Some(Arc::new(
-                DictSynthesizer::from_bytes(&bytes.synth, s.policy)
-                    .map_err(|e| invalid(code, "synth.rkyv", e))?
-                    .with_compounds(engine.compound_splitter()),
-            )),
-        };
-        let mut matcher = IrMatcher::from_rkyv_bytes_with(&bytes.grammar, synthesizer)
-            .map_err(|e| invalid(code, "grammar.rkyv", e))?;
-        if let Some(clock) = clock {
-            matcher = matcher.with_clock(clock.clone());
-        }
-        if !bytes.compound_rule.is_empty() {
-            let lists = std::str::from_utf8(&bytes.compound_rule)
-                .map_err(|e| invalid(code, "compound-rule.txt", e))?;
-            if let Some(rule) = rlt_native::compound_rule(cfg, lists)
-                .map_err(|e| invalid(code, "compound-rule.txt", e))?
-            {
-                matcher = matcher.with_compound_rule(Arc::new(rule));
+            let synthesizer: Option<Arc<dyn Synthesizer>> =
+                match (bytes.synth.is_empty(), cfg.synth) {
+                    (true, _) => None,
+                    (false, None) => {
+                        return Err(invalid(
+                            code,
+                            "synth.rkyv",
+                            "the language has no synthesizer configured",
+                        ));
+                    }
+                    (false, Some(s)) => Some(Arc::new(
+                        DictSynthesizer::from_bytes(&bytes.synth, s.policy)
+                            .map_err(|e| invalid(code, "synth.rkyv", e))?
+                            .with_compounds(engine.compound_splitter()),
+                    )),
+                };
+            let mut matcher = IrMatcher::from_rkyv_bytes_with(&bytes.grammar, synthesizer)
+                .map_err(|e| invalid(code, "grammar.rkyv", e))?;
+            if let Some(clock) = clock {
+                matcher = matcher.with_clock(clock.clone());
             }
-        }
-        let confusion = if bytes.confusion.is_empty() {
-            ConfusionChecker::empty()
-        } else {
-            ConfusionChecker::from_rkyv_bytes(&bytes.confusion)
-                .map_err(|e| invalid(code, "confusion.rkyv", e))?
-        };
+            if !bytes.compound_rule.is_empty() {
+                let lists = std::str::from_utf8(&bytes.compound_rule)
+                    .map_err(|e| invalid(code, "compound-rule.txt", e))?;
+                if let Some(rule) = rlt_native::compound_rule(cfg, lists)
+                    .map_err(|e| invalid(code, "compound-rule.txt", e))?
+                {
+                    matcher = matcher.with_compound_rule(Arc::new(rule));
+                }
+            }
+            let confusion = if bytes.confusion.is_empty() {
+                ConfusionChecker::empty()
+            } else {
+                ConfusionChecker::from_rkyv_bytes(&bytes.confusion)
+                    .map_err(|e| invalid(code, "confusion.rkyv", e))?
+            };
+            Ok((engine, matcher, confusion))
+        })?;
         Ok(Self {
             stack: Checker::with_spell(
                 WithConfusion::new(Composite::new(engine, matcher), confusion),

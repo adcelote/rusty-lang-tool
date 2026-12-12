@@ -40,11 +40,14 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
     message: &str,
 ) -> Vec<Diagnostic> {
     let alphabet: Vec<char> = alphabet.chars().collect();
+    let ascii_ok = ascii_mask(&alphabet);
     let mut diagnostics = Vec::new();
     for token in &analysis.tokens {
         // LT's spellers pass over immunized tokens (`HunspellRule.java:469`,
         // `MorfologikSpellerRule.java:270`, v6.8).
-        if token.immunized || !is_checkable(&token.text, &alphabet) || engine.is_known(&token.text)
+        if token.immunized
+            || !is_checkable_with_mask(&token.text, &alphabet, &ascii_ok)
+            || engine.is_known(&token.text)
         {
             continue;
         }
@@ -60,10 +63,30 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
     diagnostics
 }
 
+fn ascii_mask(alphabet: &[char]) -> [bool; 128] {
+    let mut ascii_ok = [false; 128];
+    for &c in alphabet {
+        if let Ok(b) = u8::try_from(u32::from(c)) {
+            if b < 128 {
+                ascii_ok[usize::from(b)] = true;
+                if b.is_ascii_lowercase() {
+                    ascii_ok[usize::from(b - b'a' + b'A')] = true;
+                } else if b.is_ascii_uppercase() {
+                    ascii_ok[usize::from(b - b'A' + b'a')] = true;
+                }
+            }
+        }
+    }
+    ascii_ok
+}
+
 /// A token is checkable if it is a run of at least [`MIN_LEN`] letters all drawn from `alphabet`
 /// (case-insensitively) — this skips numbers, punctuation, URLs and mixed alphanumerics, which a
 /// lexicon would wrongly flag, and tokens in a different script than the active language.
-fn is_checkable(word: &str, alphabet: &[char]) -> bool {
+fn is_checkable_with_mask(word: &str, alphabet: &[char], ascii_ok: &[bool; 128]) -> bool {
+    if word.is_ascii() {
+        return word.len() >= MIN_LEN && word.bytes().all(|b| ascii_ok[usize::from(b)]);
+    }
     let mut len = 0;
     for c in word.chars() {
         if is_combining_mark(c) {
@@ -75,6 +98,11 @@ fn is_checkable(word: &str, alphabet: &[char]) -> bool {
         }
     }
     len >= MIN_LEN
+}
+
+#[cfg(test)]
+fn is_checkable(word: &str, alphabet: &[char]) -> bool {
+    is_checkable_with_mask(word, alphabet, &ascii_mask(alphabet))
 }
 
 /// Fuzz/test hook: the count of edit-distance-1 candidates for `word` over `alphabet`. Exercises the
@@ -96,10 +124,12 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         .chars()
         .filter(|c| !is_combining_mark(*c))
         .collect();
-    let known: BTreeSet<String> = edits1(&lower, alphabet)
-        .into_iter()
-        .filter(|cand| engine.is_known(cand))
-        .collect();
+    let mut known = BTreeSet::new();
+    for_each_edit1(&lower, alphabet, |cand| {
+        if !known.contains(cand) && engine.is_known(cand) {
+            known.insert(cand.to_owned());
+        }
+    });
 
     known
         .into_iter()
@@ -110,45 +140,70 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         .collect()
 }
 
-/// All strings one edit (delete / transpose / replace / insert from `alphabet`) away from `word`.
-/// Operates on `char`s so it is correct — and panic-free — for multibyte scripts.
-fn edits1(word: &str, alphabet: &[char]) -> BTreeSet<String> {
-    let chars: Vec<char> = word.chars().collect();
-    let n = chars.len();
-    let mut out = BTreeSet::new();
-    let build = |cs: &[char]| cs.iter().collect::<String>();
+/// Yield every string one edit (delete / transpose / replace / insert from `alphabet`) away from
+/// `word`, reusing a single buffer to avoid per-candidate allocations.
+fn for_each_edit1(word: &str, alphabet: &[char], mut f: impl FnMut(&str)) {
+    let bounds: Vec<(usize, usize, char)> = word
+        .char_indices()
+        .map(|(s, c)| (s, s + c.len_utf8(), c))
+        .collect();
+    let n = bounds.len();
+    let mut buf = String::with_capacity(word.len() + 4);
 
     // Deletes
-    for i in 0..n {
-        let mut s = chars.clone();
-        s.remove(i);
-        out.insert(build(&s));
+    for &(s, e, _) in &bounds {
+        buf.clear();
+        buf.push_str(&word[..s]);
+        buf.push_str(&word[e..]);
+        f(&buf);
     }
     // Transposes
     for i in 0..n.saturating_sub(1) {
-        let mut s = chars.clone();
-        s.swap(i, i + 1);
-        out.insert(build(&s));
+        let (s1, _, c1) = bounds[i];
+        let (_, e2, c2) = bounds[i + 1];
+        buf.clear();
+        buf.push_str(&word[..s1]);
+        buf.push(c2);
+        buf.push(c1);
+        buf.push_str(&word[e2..]);
+        f(&buf);
     }
     // Replaces
-    for i in 0..n {
+    for &(s, e, orig) in &bounds {
         for &c in alphabet {
-            if c == chars[i] {
+            if c == orig {
                 continue;
             }
-            let mut s = chars.clone();
-            s[i] = c;
-            out.insert(build(&s));
+            buf.clear();
+            buf.push_str(&word[..s]);
+            buf.push(c);
+            buf.push_str(&word[e..]);
+            f(&buf);
         }
     }
     // Inserts
-    for i in 0..=n {
+    for at in bounds
+        .iter()
+        .map(|&(s, _, _)| s)
+        .chain(std::iter::once(word.len()))
+    {
         for &c in alphabet {
-            let mut s = chars.clone();
-            s.insert(i, c);
-            out.insert(build(&s));
+            buf.clear();
+            buf.push_str(&word[..at]);
+            buf.push(c);
+            buf.push_str(&word[at..]);
+            f(&buf);
         }
     }
+}
+
+/// All strings one edit (delete / transpose / replace / insert from `alphabet`) away from `word`.
+/// Operates on `char`s so it is correct — and panic-free — for multibyte scripts.
+fn edits1(word: &str, alphabet: &[char]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for_each_edit1(word, alphabet, |cand| {
+        out.insert(cand.to_owned());
+    });
     out
 }
 
