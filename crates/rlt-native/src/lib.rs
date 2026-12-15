@@ -332,13 +332,18 @@ impl Engine for NativeEngine {
                     let prev_colon_quote =
                         idx >= 3 && sentence[idx - 1].text == "„" && sentence[idx - 2].text == ":";
                     let at_first_pos = idx == 1 && self.sentence_start_lowercase;
-                    let fallback_lower = self.sentence_start_lowercase
-                        && (de_is_first || prev_colon || prev_colon_quote);
-                    self.words
-                        .tag_german(&mut sentence[idx], at_first_pos, fallback_lower);
-                    if sentence[idx].text.chars().any(char::is_alphanumeric) {
-                        de_is_first = false;
-                    }
+                    let next_text = sentence.get(idx + 1).map(|t| t.text.clone());
+                    self.words.tag_german(
+                        &mut sentence[idx],
+                        &mut words::DeTagContext {
+                            at_first_pos,
+                            de_is_first: &mut de_is_first,
+                            prev_colon,
+                            prev_colon_quote,
+                            ignore_case: self.sentence_start_lowercase,
+                            next_text: next_text.as_deref(),
+                        },
+                    );
                     push_structural_tags(&mut sentence[idx], self.tagset);
                 }
             } else {
@@ -489,7 +494,7 @@ pub fn english_lexicon(tagger: &[u8]) -> Result<NativeLexicon, NativeError> {
 ///   `postag="UNKNOWN"`, which the multi-word spelling rules match).
 fn push_structural_tags(token: &mut Token, tagset: &TagSet) {
     let text = token.text.as_str();
-    if !text.is_empty() && text.chars().all(is_decimal_digit) {
+    if !tagset.digit_tag.is_empty() && !text.is_empty() && text.chars().all(is_decimal_digit) {
         token.tags.clear();
         token.lemmas.clear();
         token.tags.push(tagset.digit_tag.to_owned());
@@ -833,6 +838,19 @@ mod tests {
         // en/de/ru never reclassify "½"/"Ⅻ" — proves the Nd (not is_numeric) choice.
         assert_ne!(digit_tags("½"), vec!["CD".to_owned()]);
         assert_ne!(digit_tags("Ⅻ"), vec!["CD".to_owned()]);
+
+        // German (`DE`) leaves digit sequences untagged (`UNKNOWN`), matching LT 6.8 GermanTagger.
+        let mut de_digit = Token {
+            text: "128".to_owned(),
+            span: Span { start: 0, end: 3 },
+            tags: Vec::new(),
+            lemmas: Vec::new(),
+            chunks: None,
+            immunized: false,
+            ignore_spelling: false,
+        };
+        push_structural_tags(&mut de_digit, &rlt_lang::DE.tagset);
+        assert_eq!(de_digit.tags, vec!["UNKNOWN".to_owned()]);
     }
 
     #[test]
@@ -1057,6 +1075,89 @@ mod tests {
             .unwrap();
         assert_eq!(bh.tags, vec!["SUB:NOM:SIN:NEU"]);
         assert_eq!(bh.lemmas, vec!["Bundes-Haus"]);
+    }
+
+    #[test]
+    fn german_is_first_substantivated_and_prefixed_verbs() {
+        use std::collections::BTreeMap;
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/segment.srx");
+        let Ok(xml) = std::fs::read_to_string(path) else {
+            eprintln!("skip: {path} not fetched");
+            return;
+        };
+        let w = |lemma: &str, tag: &str| WordData {
+            lemma: lemma.to_owned(),
+            tag: tag.to_owned(),
+        };
+        let mut words = BTreeMap::new();
+        words.insert("Bitte".to_owned(), vec![w("Bitte", "SUB:NOM:SIN:FEM")]);
+        words.insert("bitte".to_owned(), vec![w("bitte", "ADV:MOD")]);
+        words.insert("melde".to_owned(), vec![w("melden", "VER:IMP:SIN:SFT")]);
+        words.insert("klicken".to_owned(), vec![w("klicken", "VER:INF:SFT")]);
+        words.insert("klickt".to_owned(), vec![w("klicken", "VER:3:SIN:PRÄ:SFT")]);
+        words.insert("fahren".to_owned(), vec![w("fahren", "VER:INF:NON")]);
+        words.insert(
+            "Abgeordnete".to_owned(),
+            vec![w("Abgeordnete", "SUB:NOM:SIN:FEM:ADJ")],
+        );
+        words.insert(
+            "Obdachlose".to_owned(),
+            vec![w("Obdachlose", "SUB:NOM:SIN:FEM:ADJ")],
+        );
+        words.insert("Obdach".to_owned(), vec![w("Obdach", "SUB:NOM:SIN:NEU")]);
+        words.insert("Loser".to_owned(), vec![w("Loser", "SUB:NOM:SIN:MAS")]);
+        words.insert("der".to_owned(), vec![w("der", "ART:DEF:NOM:SIN:MAS")]);
+        words.insert("ging".to_owned(), vec![w("gehen", "VER:3:SIN:PRT:NON")]);
+        words.insert("weg".to_owned(), vec![w("weg", "ADV:TMP")]);
+        words.insert("dich".to_owned(), vec![w("du", "PRO:PER:AKK:SIN:2")]);
+        let artifact = build_artifact(&words).unwrap();
+        let engine = NativeEngine::from_bytes(&rlt_lang::DE, &xml, &artifact).unwrap();
+
+        let tags_of = |sent: &str, surf: &str| -> (Vec<String>, Vec<String>) {
+            let a = engine.analyze(sent);
+            let t = a.tokens.iter().find(|t| t.text == surf).unwrap();
+            (t.tags.clone(), t.lemmas.clone())
+        };
+
+        // isFirst stays true across known capitalized/lowercase tokens, resolves unknown `Melde`,
+        // then turns false so a second unknown capitalized word stays UNKNOWN.
+        let (melde_tags, _) = tags_of("Bitte Melde dich.", "Melde");
+        assert_eq!(melde_tags, vec!["VER:IMP:SIN:SFT"]);
+        let (unbekannt_tags, _) = tags_of("Bitte Melde Klicken dich.", "Klicken");
+        assert_eq!(unbekannt_tags, vec!["UNKNOWN"]);
+
+        // getSubstantivatedForms runs before compound splitting (`Obdachloser` != Obdach + Loser).
+        let (ob_tags, _) = tags_of("der Obdachloser ging", "Obdachloser");
+        assert_eq!(ob_tags, vec!["SUB:NOM:SIN:MAS:ADJ", "SUB:GEN:PLU:MAS:ADJ"]);
+        // Skipped before `als` or uppercase next token.
+        let (ab_als, _) = tags_of("der Abgeordneter als", "Abgeordneter");
+        assert_eq!(ab_als, vec!["UNKNOWN"]);
+        let (ab_upper, _) = tags_of("der Abgeordneter Weg", "Abgeordneter");
+        assert_eq!(ab_upper, vec!["UNKNOWN"]);
+
+        // Prefixed-verb fallback: anklicken, anklickt (:NEB), runterzufahren (VER:EIZ), Anklicken (SUB).
+        let (inf_tags, inf_lemmas) = tags_of("das anklicken.", "anklicken");
+        assert_eq!(inf_tags, vec!["VER:INF:SFT"]);
+        assert_eq!(inf_lemmas, vec!["anklicken"]);
+
+        let (fin_tags, fin_lemmas) = tags_of("er anklickt.", "anklickt");
+        assert_eq!(fin_tags, vec!["VER:3:SIN:PRÄ:SFT:NEB"]);
+        assert_eq!(fin_lemmas, vec!["anklicken"]);
+
+        let (rz_tags, rz_lemmas) = tags_of("hoch und runterzufahren.", "runterzufahren");
+        assert_eq!(rz_tags, vec!["VER:EIZ:NON"]);
+        assert_eq!(rz_lemmas, vec!["runterfahren"]);
+
+        let (ak_cap_tags, _) = tags_of("das Anklicken.", "Anklicken");
+        assert_eq!(
+            ak_cap_tags,
+            vec![
+                "SUB:NOM:SIN:NEU:INF",
+                "SUB:DAT:SIN:NEU:INF",
+                "SUB:AKK:SIN:NEU:INF",
+            ]
+        );
     }
 
     /// English tags as LT's `EnglishTagger.tag` does (v6.8 lines 58-89): a capitalised or

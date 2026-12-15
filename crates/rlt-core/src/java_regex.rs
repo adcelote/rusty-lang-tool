@@ -11,26 +11,57 @@
 //!   pairs (`\ud83c\udc00`); `regex` takes code points and rejects surrogates.
 //!
 //! - `(?)` is an empty flag group in Java and an error in `regex`; it is dropped.
+//! - Without `UNICODE_CHARACTER_CLASS` (`(?U)`), Java's `\s` and `\S` match ASCII whitespace only
+//!   (`[ \t\n\x0B\f\r]` / `[^ \t\n\x0B\f\r]`), unlike `regex`'s Unicode `\s` (which matches
+//!   `\u{00A0}`, `\u{202F}`, etc.).
+//! - Java's inline flag `(?U)` enables `UNICODE_CHARACTER_CLASS` (Rust `(?u)`), whereas `regex`
+//!   reads `(?U)` as ungreedy (`swap_greed`).
 //!
 //! Look-around has no equivalent here and is left as it is (the regex then fails to compile).
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-/// `src` with the Java-only escapes above rewritten; unchanged when it has no backslash.
+/// `src` with the Java-only syntax above rewritten; unchanged when it needs no translation.
 #[must_use]
 pub fn translate(src: &str) -> Cow<'_, str> {
-    if !src.contains('\\') && !src.contains("(?)") {
+    if !src.contains('\\') && !src.contains("(?") {
         return Cow::Borrowed(src);
     }
     let chars: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
+    let mut in_class = false;
+    let mut class_allow_close_lit = false;
+    let mut unicode_class = false;
     while i < chars.len() {
         let c = chars[i];
-        // `(?)` is a group of no flags in Java (LT writes `(?)ife`), which `regex` rejects.
-        if c == '(' && chars.get(i + 1) == Some(&'?') && chars.get(i + 2) == Some(&')') {
-            i += 3;
+        if in_class {
+            if c == '\\' {
+                class_allow_close_lit = false;
+            } else if c == '^' && class_allow_close_lit && out.ends_with('[') {
+                out.push(c);
+                i += 1;
+                continue;
+            } else if c == ']' && !class_allow_close_lit {
+                in_class = false;
+                out.push(c);
+                i += 1;
+                continue;
+            } else {
+                class_allow_close_lit = false;
+                out.push(c);
+                i += 1;
+                continue;
+            }
+        } else if c == '[' {
+            in_class = true;
+            class_allow_close_lit = true;
+            out.push(c);
+            i += 1;
+            continue;
+        } else if let Some(next_i) = translate_flag_group(&chars, i, &mut unicode_class, &mut out) {
+            i = next_i;
             continue;
         }
         let Some(&next) = chars.get(i + 1).filter(|_| c == '\\') else {
@@ -45,6 +76,20 @@ pub fn translate(src: &str) -> Cow<'_, str> {
                 continue;
             }
         }
+        if !unicode_class && next == 's' {
+            if in_class {
+                out.push_str(r" \t\n\x0B\f\r");
+            } else {
+                out.push_str(r"[ \t\n\x0B\f\r]");
+            }
+            i += 2;
+            continue;
+        }
+        if !unicode_class && next == 'S' && !in_class {
+            out.push_str(r"[^ \t\n\x0B\f\r]");
+            i += 2;
+            continue;
+        }
         if next.is_ascii_alphanumeric() || next == '\\' {
             out.push(c);
             out.push(next); // a class, an assertion, or another escape `regex` reads like Java
@@ -57,6 +102,67 @@ pub fn translate(src: &str) -> Cow<'_, str> {
         i += 2;
     }
     Cow::Owned(out)
+}
+
+/// If `chars[i..]` opens an inline flag group `(?flags)` or `(?flags:...)`, rewrite Java's `U`
+/// flag (`UNICODE_CHARACTER_CLASS`) to Rust `regex`'s `u`, strip empty groups, and return the next
+/// index after the header.
+fn translate_flag_group(
+    chars: &[char],
+    i: usize,
+    unicode_class: &mut bool,
+    out: &mut String,
+) -> Option<usize> {
+    if chars.get(i) != Some(&'(') || chars.get(i + 1) != Some(&'?') {
+        return None;
+    }
+    let mut j = i + 2;
+    while chars
+        .get(j)
+        .is_some_and(|ch| matches!(ch, 'i' | 'd' | 'm' | 's' | 'u' | 'x' | 'U' | '-'))
+    {
+        j += 1;
+    }
+    let term = *chars.get(j).filter(|&&ch| ch == ')' || ch == ':')?;
+    let slice = &chars[i + 2..j];
+    if slice.iter().filter(|&&ch| ch == '-').count() > 1 {
+        return None;
+    }
+    let is_scoped = term == ':';
+    let (pos, neg) = match slice.iter().position(|&ch| ch == '-') {
+        Some(p) => (&slice[..p], &slice[p + 1..]),
+        None => (slice, &[][..]),
+    };
+    if !is_scoped {
+        if pos.contains(&'U') {
+            *unicode_class = true;
+        }
+        if neg.contains(&'U') {
+            *unicode_class = false;
+        }
+    }
+    let mut new_pos = Vec::with_capacity(pos.len());
+    for &f in pos {
+        let mapped = if f == 'U' { 'u' } else { f };
+        if !new_pos.contains(&mapped) {
+            new_pos.push(mapped);
+        }
+    }
+    let new_neg: Vec<char> = neg.iter().copied().filter(|&f| f != 'U').collect();
+    if new_pos.is_empty() && new_neg.is_empty() {
+        if is_scoped {
+            out.push_str("(?:");
+        }
+    } else {
+        out.push_str("(?");
+        out.extend(new_pos);
+        if !new_neg.is_empty() {
+            out.push('-');
+            out.extend(new_neg);
+        }
+        out.push(if is_scoped { ':' } else { ')' });
+    }
+    Some(j + 1)
 }
 
 /// `rep`, a Java `Matcher.replaceAll` replacement for a pattern with `groups` capture groups, in the
@@ -183,5 +289,41 @@ mod tests {
         ] {
             assert!(regex::Regex::new(&translate(src)).is_ok(), "{src}");
         }
+    }
+
+    #[test]
+    fn java_ascii_whitespace_and_unicode_class_flag() {
+        // Without `(?U)`, `\s` in Java matches ASCII whitespace only (not NBSP / narrow NBSP).
+        let re_s = regex::Regex::new(&translate(r"u\.\sv\.")).unwrap();
+        assert!(re_s.is_match("u. v."));
+        assert!(re_s.is_match("u.\tv."));
+        assert!(re_s.is_match("u.\nv."));
+        assert!(!re_s.is_match("u.\u{00A0}v."));
+        assert!(!re_s.is_match("u.\u{202F}v."));
+
+        // `smart_regexp_spaces` bracket form keeps explicit `\u00A0`/`\u202F` alongside ASCII `\s`.
+        let smart = translate(r"a(?:[\s\u{00A0}\u{202F}]+)b");
+        let re_smart = regex::Regex::new(&smart).unwrap();
+        assert!(re_smart.is_match("a b"));
+        assert!(re_smart.is_match("a\u{00A0}b"));
+        assert!(re_smart.is_match("a\u{202F}b"));
+
+        // `\S` outside `[...]` matches narrow NBSP and letters, not ASCII space.
+        let re_big_s = regex::Regex::new(&translate(r"^\S+$")).unwrap();
+        assert!(re_big_s.is_match("a\u{202F}b"));
+        assert!(!re_big_s.is_match("a b"));
+
+        // `(?U)` maps to `(?u)` (Unicode character class, NOT Rust's ungreedy `swap_greed`) and
+        // activates Unicode `\s` afterwards.
+        assert_eq!(translate("(?U)[0-9]{1,5}"), "(?u)[0-9]{1,5}");
+        assert_eq!(translate("(?iU)foo"), "(?iu)foo");
+        assert_eq!(translate("(?-U)foo"), "foo");
+        assert_eq!(translate("(?U:foo)"), "(?u:foo)");
+        assert_eq!(translate(r"(?U)\s"), r"(?u)\s");
+
+        let re_greedy = regex::Regex::new(&translate("(?U)[0-9]{1,5}")).unwrap();
+        assert_eq!(re_greedy.find("12345").unwrap().as_str(), "12345");
+        let re_uni_s = regex::Regex::new(&translate(r"(?U)\s")).unwrap();
+        assert!(re_uni_s.is_match("\u{202F}"));
     }
 }
