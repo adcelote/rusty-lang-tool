@@ -80,6 +80,9 @@ pub enum WordTokenizer {
         /// Characters split at on top of the base list.
         extra: &'static str,
     },
+    /// LT's `SpanishWordTokenizer` (v6.8): keeps decimals/ordinals, normalizes curly
+    /// apostrophes, splits unknown hyphenated tokens, and joins emails and URLs.
+    Spanish,
 }
 
 /// How a word's surface form is looked up in the POS dictionary.
@@ -91,6 +94,15 @@ pub enum WordTagger {
     /// word, its lower-case form's readings; failing both, an all-upper-case word's capitalised form,
     /// then the `ing` form of a word ending in `in'`.
     English,
+    /// LT's `GermanTagger.tag` (v6.8): exact lookup first, sentence-start or after-colon lowercase
+    /// fallback when `sentence_start_lowercase` holds, all-uppercase capitalized/lowercase fallback,
+    /// then compound and hyphenated splitting.
+    German,
+    /// LT's `SpanishTagger.tag` (v6.8): the word's readings plus its lower-case form's for a
+    /// non-lower-case, non-mixed-case word, the capitalised form of an all-upper-case word, and
+    /// `additionalTags` (`-mente` adverbs, `auto-`/`autor-`/`super-` prefixes, hyphenated
+    /// adjectives) for a word still untagged.
+    Spanish,
 }
 
 /// Where a language's synthesis dictionary comes from and how its lookups are filtered.
@@ -591,6 +603,11 @@ impl LangConfig {
     pub fn disambiguation_xml_path(&self) -> String {
         format!("{}/disambiguation.xml", self.lt_resource_dir())
     }
+    /// Path of this language's `multiwords.txt` in the LT checkout.
+    #[must_use]
+    pub fn multiwords_txt_path(&self) -> String {
+        format!("{}/multiwords.txt", self.lt_resource_dir())
+    }
     /// The `languagetool-language-modules/<lt_module>/…/org/languagetool` sparse-checkout path.
     #[must_use]
     pub fn lt_sparse_path(&self) -> String {
@@ -747,7 +764,7 @@ pub static DE: LangConfig = LangConfig {
     sentence_start_lowercase: true,
     // `GermanWordTokenizer` (v6.8): the base tokenizer plus `_` and the single low quotation mark.
     word_tokenizer: WordTokenizer::LanguageTool { extra: "_‚" },
-    word_tagger: WordTagger::Lookup,
+    word_tagger: WordTagger::German,
     // `GermanSynthesizer` (LT v6.8): its `REMOVE` list and `lookup` case guard, reading
     // `german_synth.dict` and `german_tags.txt` from the same jar as the POS dictionary.
     synth: Some(SynthConfig {
@@ -977,9 +994,23 @@ pub static ES: LangConfig = LangConfig {
     compounds: None,
     compound_rule: None,
     sentence_start_lowercase: false,
-    word_tokenizer: WordTokenizer::Generic,
-    word_tagger: WordTagger::Lookup,
-    synth: None,
+    word_tokenizer: WordTokenizer::Spanish,
+    word_tagger: WordTagger::Spanish,
+    // `SpanishSynthesizer` (LT v6.8, `languagetool-language-modules/es/.../synthesis/es/
+    // SpanishSynthesizer.java`): `BaseSynthesizer` over `es-ES_synth.dict` and `es-ES_tags.txt`
+    // from the POS-dict jar. No case guard and no forbidden forms: it does not override `lookup`.
+    synth: Some(SynthConfig {
+        jar_dict_path: "org/languagetool/resource/es/es-ES_synth.dict",
+        jar_info_path: "org/languagetool/resource/es/es-ES_synth.info",
+        jar_tags_path: "org/languagetool/resource/es/es-ES_tags.txt",
+        policy: SynthPolicy {
+            keep_case_class: false,
+            case_exempt_lemmas: &[],
+            forbidden_forms: &[],
+            drop_apostrophe_initial: false,
+            compound_forms: false,
+        },
+    }),
 };
 
 /// Italian — Romance, but the **first FSA5** language: `italian.dict` ships in the LT repo in the older

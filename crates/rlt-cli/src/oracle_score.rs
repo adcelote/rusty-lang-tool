@@ -10,7 +10,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow};
 use rlt_convert::Example;
 use rlt_core::{
-    Checker, Composite, Date, Engine, FixedClock, GrammarChecker, IrMatcher, Source, Synthesizer,
+    Checker, Composite, Date, Engine, FixedClock, GrammarChecker, IrMatcher, Lexicon, Source,
+    Synthesizer,
 };
 use rlt_engine::VendoredEngine;
 use serde::Serialize;
@@ -138,7 +139,8 @@ pub fn score_ir_native(
     )
     .map_err(|e| anyhow!("loading native engine: {e}"))?;
     let synthesizer = load_synthesizer(cfg, engine.compound_splitter())?;
-    score_ir_with_engine(engine, blob, grammar, synthesizer)
+    let lexicon = load_lexicon(cfg, &engine)?;
+    score_ir_with_engine_and_lexicon(engine, blob, grammar, synthesizer, Some(lexicon))
 }
 
 /// `cfg`'s word-form synthesizer: `None` when the language has no synthesis configured or its
@@ -242,14 +244,31 @@ pub fn score_ir_with_engine<E: Engine>(
     grammar: &Path,
     synthesizer: Option<Arc<dyn Synthesizer>>,
 ) -> Result<ScoreReport> {
+    score_ir_with_engine_and_lexicon(engine, blob, grammar, synthesizer, None)
+}
+
+/// Score `Composite<E, IrMatcher>` with both an optional `synthesizer` and optional [`Lexicon`].
+///
+/// # Errors
+/// Returns an error if the blob can't load or the grammar can't be parsed.
+pub fn score_ir_with_engine_and_lexicon<E: Engine>(
+    engine: E,
+    blob: &Path,
+    grammar: &Path,
+    synthesizer: Option<Arc<dyn Synthesizer>>,
+    lexicon: Option<Arc<dyn Lexicon>>,
+) -> Result<ScoreReport> {
     let bytes = std::fs::read(blob).with_context(|| format!("reading {}", blob.display()))?;
     // LT's own tests run with the date fixed to 1 January 2014 (`TestHackHelper`), because its
     // examples were written for that year; the score uses it too so it does not drift with the day
     // it is run on.
     let examples_date = Date::new(2014, 1, 1).context("the examples' date")?;
-    let ir = IrMatcher::from_rkyv_bytes_with(&bytes, synthesizer)
+    let mut ir = IrMatcher::from_rkyv_bytes_with(&bytes, synthesizer)
         .map_err(|e| anyhow!("compiling IR rules from {}: {e}", blob.display()))?
         .with_clock(Arc::new(FixedClock(examples_date)));
+    if let Some(lexicon) = lexicon {
+        ir = ir.with_lexicon(lexicon);
+    }
     let checker = Checker::new(Composite::new(engine, ir));
 
     let positives = positive_examples(grammar)?;

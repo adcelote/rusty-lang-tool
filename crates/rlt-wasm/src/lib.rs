@@ -133,7 +133,8 @@ impl RltChecker {
             synth,
             compound_rule,
             engine.compound_splitter(),
-        )?;
+        )?
+        .with_lexicon(Arc::new(engine.lexicon(None, None)));
         Ok(Self {
             inner: Box::new(Checker::with_spell(
                 Composite::new(engine, ir),
@@ -173,7 +174,8 @@ impl RltChecker {
             synth,
             compound_rule,
             engine.compound_splitter(),
-        )?;
+        )?
+        .with_lexicon(Arc::new(engine.lexicon(None, None)));
         let confusion = ConfusionChecker::from_rkyv_bytes(confusion_blob)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self {
@@ -216,7 +218,8 @@ impl RltChecker {
             synth,
             compound_rule,
             engine.compound_splitter(),
-        )?;
+        )?
+        .with_lexicon(Arc::new(engine.lexicon(None, None)));
         let l4 = Tagger::from_bytes(l4_model, l4_tokenizer, l4_labels, l4_meta, l4_verb)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self {

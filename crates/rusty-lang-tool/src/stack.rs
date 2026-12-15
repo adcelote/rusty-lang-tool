@@ -99,7 +99,8 @@ impl LanguageChecker {
                     )),
                 };
             let mut matcher = IrMatcher::from_rkyv_bytes_with(&bytes.grammar, synthesizer)
-                .map_err(|e| invalid(code, "grammar.rkyv", e))?;
+                .map_err(|e| invalid(code, "grammar.rkyv", e))?
+                .with_lexicon(Arc::new(engine.lexicon(None, None)));
             if let Some(clock) = clock {
                 matcher = matcher.with_clock(clock.clone());
             }

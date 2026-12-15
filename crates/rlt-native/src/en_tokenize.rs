@@ -15,8 +15,8 @@
 //!   tokens; a piece with a hyphen or apostrophe stays whole when the English tagger knows it,
 //!   and is otherwise split at its apostrophes (never at its hyphens).
 //!
-//! Not ported: `joinEMailsAndUrls` (the base `WordTokenizer` joining e-mail addresses and URLs
-//! back into one token).
+//! Email addresses and URLs are joined back via [`crate::url_join::join_emails_and_urls`]
+//! (mirroring `WordTokenizer.joinEMailsAndUrls`).
 //!
 //! LT's `EnglishTagger.tag` then replaces a typographic apostrophe with a straight one in every
 //! token longer than one character (lines 52-57 of `EnglishTagger.java`), so rules written with
@@ -108,6 +108,7 @@ pub(crate) fn tokenize(
     is_tagged: &dyn Fn(&str) -> bool,
     out: &mut Vec<Token>,
 ) {
+    let start_idx = out.len();
     let emit = |start: usize, end: usize, out: &mut Vec<Token>| {
         let raw = &sentence[start..end];
         let text = if raw.chars().nth(1).is_some() && raw.contains('’') {
@@ -125,6 +126,7 @@ pub(crate) fn tokenize(
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         });
     };
     let mut word_start: Option<usize> = None;
@@ -154,6 +156,7 @@ pub(crate) fn tokenize(
             emit(a, b, out);
         });
     }
+    crate::url_join::join_emails_and_urls(base + sentence.len(), out, start_idx);
 }
 
 /// Split the word `sentence[start..end]` (lines 96-115), reporting each token's byte range.

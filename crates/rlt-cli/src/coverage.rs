@@ -416,6 +416,7 @@ pub fn lt_analysis(text: &str, lt: &LtSentence, oov_tag: &str) -> Analysis {
                 lemmas,
                 chunks: Some(t.chunks.clone()),
                 immunized: false,
+                ignore_spelling: false,
             }
         })
         .collect();
@@ -758,6 +759,7 @@ mod tests {
                             lemmas: vec![],
                             chunks: None,
                             immunized: false,
+                            ignore_spelling: false,
                         });
                         start = None;
                     }

@@ -10,10 +10,12 @@
 mod compound;
 pub use compound::CompoundSplitter;
 mod en_tokenize;
+mod es_tokenize;
 mod lt_tokenize;
 mod srx_subset;
 mod synth;
 mod tagger;
+mod url_join;
 mod words;
 pub use words::NativeLexicon;
 
@@ -77,6 +79,7 @@ pub struct NativeEngine {
     /// Add the lower-case form's analyses to the sentence-initial word (German).
     sentence_start_lowercase: bool,
     word_tokenizer: WordTokenizer,
+    spell_alphabet: &'static str,
 }
 
 impl NativeEngine {
@@ -99,6 +102,7 @@ impl NativeEngine {
             elision: &[],
             sentence_start_lowercase: false,
             word_tokenizer: WordTokenizer::Generic,
+            spell_alphabet: rlt_lang::EN.spell.alphabet,
         }
     }
 
@@ -184,6 +188,7 @@ impl NativeEngine {
                 first_word_lowercase: self.sentence_start_lowercase,
                 pos_dict,
                 spelling,
+                spell_alphabet: self.spell_alphabet,
             },
         )
     }
@@ -226,6 +231,7 @@ impl NativeEngine {
             elision: cfg.elision,
             sentence_start_lowercase: cfg.sentence_start_lowercase,
             word_tokenizer: cfg.word_tokenizer,
+            spell_alphabet: cfg.spell.alphabet,
         })
     }
 
@@ -309,6 +315,7 @@ impl Engine for NativeEngine {
                 lemmas: Vec::new(),
                 chunks: None,
                 immunized: false,
+                ignore_spelling: false,
             }];
             tokenize_words(
                 self.word_tokenizer,
@@ -318,11 +325,29 @@ impl Engine for NativeEngine {
                 range.start,
                 &mut sentence,
             );
-            for token in &mut sentence {
-                let sentence_initial = token.span.start == range.start;
-                self.words
-                    .tag(token, self.sentence_start_lowercase && sentence_initial);
-                push_structural_tags(token, self.tagset);
+            if self.words.word_tagger == WordTagger::German {
+                let mut de_is_first = true;
+                for idx in 1..sentence.len() {
+                    let prev_colon = sentence.get(idx - 1).is_some_and(|t| t.text == ":");
+                    let prev_colon_quote =
+                        idx >= 3 && sentence[idx - 1].text == "„" && sentence[idx - 2].text == ":";
+                    let at_first_pos = idx == 1 && self.sentence_start_lowercase;
+                    let fallback_lower = self.sentence_start_lowercase
+                        && (de_is_first || prev_colon || prev_colon_quote);
+                    self.words
+                        .tag_german(&mut sentence[idx], at_first_pos, fallback_lower);
+                    if sentence[idx].text.chars().any(char::is_alphanumeric) {
+                        de_is_first = false;
+                    }
+                    push_structural_tags(&mut sentence[idx], self.tagset);
+                }
+            } else {
+                for token in &mut sentence {
+                    let sentence_initial = token.span.start == range.start;
+                    self.words
+                        .tag(token, self.sentence_start_lowercase && sentence_initial);
+                    push_structural_tags(token, self.tagset);
+                }
             }
             if let Some(chunker) = &self.chunker {
                 add_chunk_tags(chunker, text, range.clone(), &mut sentence);
@@ -449,6 +474,7 @@ pub fn english_lexicon(tagger: &[u8]) -> Result<NativeLexicon, NativeError> {
             first_word_lowercase: en.sentence_start_lowercase,
             pos_dict: None,
             spelling: None,
+            spell_alphabet: en.spell.alphabet,
         },
     ))
 }
@@ -501,6 +527,9 @@ fn tokenize_words(
         WordTokenizer::LanguageTool { extra } => lt_tokenize::tokenize(text, base, extra, out),
         WordTokenizer::English => {
             en_tokenize::tokenize(text, base, &|w| words.en_is_tagged(w), out);
+        }
+        WordTokenizer::Spanish => {
+            es_tokenize::tokenize(text, base, &|w| words.es_is_tagged(w), out);
         }
     }
     if !elision.is_empty() {
@@ -634,6 +663,7 @@ fn split_elision(token: Token, clitics: &[&str], out: &mut Vec<Token>) {
                     lemmas: Vec::new(),
                     chunks: None,
                     immunized: false,
+                    ignore_spelling: false,
                 });
                 split_elision(
                     Token {
@@ -646,6 +676,7 @@ fn split_elision(token: Token, clitics: &[&str], out: &mut Vec<Token>) {
                         lemmas: Vec::new(),
                         chunks: None,
                         immunized: false,
+                        ignore_spelling: false,
                     },
                     clitics,
                     out,
@@ -668,6 +699,7 @@ fn make_token(sentence: &str, start: usize, end: usize, base: usize) -> Token {
         lemmas: Vec::new(),
         chunks: None,
         immunized: false,
+        ignore_spelling: false,
     }
 }
 
@@ -788,6 +820,7 @@ mod tests {
                 lemmas: Vec::new(),
                 chunks: None,
                 immunized: false,
+                ignore_spelling: false,
             };
             push_structural_tags(&mut t, tagset);
             t.tags
@@ -876,6 +909,154 @@ mod tests {
             tags(&engine(&rlt_lang::RU), "Ich sagte"),
             [vec!["SUB:NOM:SIN:NEU".to_owned()]]
         );
+    }
+
+    #[test]
+    fn english_casing_policy_tags_titlecase_mixed_and_all_upper() {
+        use std::collections::BTreeMap;
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/segment.srx");
+        let Ok(xml) = std::fs::read_to_string(path) else {
+            eprintln!("skip: {path} not fetched");
+            return;
+        };
+        let w = |lemma: &str, tag: &str| WordData {
+            lemma: lemma.to_owned(),
+            tag: tag.to_owned(),
+        };
+        let mut words = BTreeMap::new();
+        words.insert("Can".to_owned(), vec![w("Can", "NNP")]);
+        words.insert(
+            "can".to_owned(),
+            vec![w("can", "MD"), w("can", "NN"), w("can", "VB")],
+        );
+        words.insert("iPhone".to_owned(), vec![w("iPhone", "NNP")]);
+        words.insert("iphone".to_owned(), vec![w("iphone", "NN")]);
+        words.insert("John".to_owned(), vec![w("John", "NNP")]);
+        words.insert("Going".to_owned(), vec![w("go", "VBG")]);
+        words.insert("going".to_owned(), vec![w("go", "VBG")]);
+        let artifact = build_artifact(&words).unwrap();
+        let engine = NativeEngine::from_bytes(&rlt_lang::EN, &xml, &artifact).unwrap();
+
+        let analyzed = engine.analyze("Can CAN JOHN iPhone goin'.");
+        let by_tok = |surf: &str| -> Vec<String> {
+            analyzed
+                .tokens
+                .iter()
+                .find(|t| t.text == surf)
+                .unwrap()
+                .tags
+                .clone()
+        };
+        assert_eq!(by_tok("Can"), vec!["NNP", "MD", "NN", "VB"]);
+        assert_eq!(by_tok("CAN"), vec!["MD", "NN", "VB"]);
+        assert_eq!(by_tok("JOHN"), vec!["NNP"]);
+        assert_eq!(by_tok("iPhone"), vec!["NNP"]);
+        assert_eq!(by_tok("goin'"), vec!["VBG"]);
+    }
+
+    #[test]
+    fn spanish_additional_tags_and_hyphen_policy() {
+        use std::collections::BTreeMap;
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/segment.srx");
+        let Ok(xml) = std::fs::read_to_string(path) else {
+            eprintln!("skip: {path} not fetched");
+            return;
+        };
+        let w = |lemma: &str, tag: &str| WordData {
+            lemma: lemma.to_owned(),
+            tag: tag.to_owned(),
+        };
+        let mut words = BTreeMap::new();
+        words.insert("rápida".to_owned(), vec![w("rápido", "AQ0FS0")]);
+        words.insert("financiar".to_owned(), vec![w("financiar", "VMN0000")]);
+        words.insert("regular".to_owned(), vec![w("regular", "VMN0000")]);
+        words.insert("grande".to_owned(), vec![w("grande", "AQ0CS0")]);
+        words.insert("físico".to_owned(), vec![w("físico", "AQ0MS0")]);
+        words.insert("químico".to_owned(), vec![w("químico", "AQ0MS0")]);
+        let artifact = build_artifact(&words).unwrap();
+        let engine = NativeEngine::from_bytes(&rlt_lang::ES, &xml, &artifact).unwrap();
+
+        let analyzed =
+            engine.analyze("rápidamente autofinanciar autorregular supergrande físico-químico.");
+        let find = |surf: &str| -> (&[String], &[String]) {
+            let t = analyzed.tokens.iter().find(|t| t.text == surf).unwrap();
+            (&t.tags, &t.lemmas)
+        };
+        assert_eq!(
+            find("rápidamente"),
+            (&["RG".to_owned()][..], &["rápidamente".to_owned()][..])
+        );
+        assert_eq!(
+            find("autofinanciar"),
+            (
+                &["VMN0000".to_owned()][..],
+                &["autofinanciar".to_owned()][..]
+            )
+        );
+        assert_eq!(
+            find("autorregular"),
+            (
+                &["VMN0000".to_owned()][..],
+                &["autorregular".to_owned()][..]
+            )
+        );
+        assert_eq!(
+            find("supergrande"),
+            (&["AQ0CS0".to_owned()][..], &["supergrande".to_owned()][..])
+        );
+        assert_eq!(
+            find("físico-químico"),
+            (
+                &["AQ0MS0".to_owned()][..],
+                &["físico-químico".to_owned()][..]
+            )
+        );
+    }
+
+    #[test]
+    fn german_colon_quote_and_hyphen_tail_tagging() {
+        use std::collections::BTreeMap;
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/segment.srx");
+        let Ok(xml) = std::fs::read_to_string(path) else {
+            eprintln!("skip: {path} not fetched");
+            return;
+        };
+        let w = |lemma: &str, tag: &str| WordData {
+            lemma: lemma.to_owned(),
+            tag: tag.to_owned(),
+        };
+        let mut words = BTreeMap::new();
+        words.insert("Ich".to_owned(), vec![w("Ich", "SUB:NOM:SIN:NEU")]);
+        words.insert("ich".to_owned(), vec![w("ich", "PRO:PER:NOM:SIN:ALG")]);
+        words.insert("kommt".to_owned(), vec![w("kommen", "VER:3:SIN:PRÄ:IND")]);
+        words.insert("Haus".to_owned(), vec![w("Haus", "SUB:NOM:SIN:NEU")]);
+        let artifact = build_artifact(&words).unwrap();
+        let engine = NativeEngine::from_bytes(&rlt_lang::DE, &xml, &artifact).unwrap();
+
+        let analyzed = engine.analyze("Er sagt: Kommt bald. Sie: „Kommt“. Bundes-Haus.");
+        let kommt: Vec<Vec<String>> = analyzed
+            .tokens
+            .iter()
+            .filter(|t| t.text == "Kommt")
+            .map(|t| t.tags.clone())
+            .collect();
+        assert_eq!(
+            kommt,
+            vec![
+                vec!["VER:3:SIN:PRÄ:IND".to_owned()],
+                vec!["VER:3:SIN:PRÄ:IND".to_owned()],
+            ]
+        );
+        let bh = analyzed
+            .tokens
+            .iter()
+            .find(|t| t.text == "Bundes-Haus")
+            .unwrap();
+        assert_eq!(bh.tags, vec!["SUB:NOM:SIN:NEU"]);
+        assert_eq!(bh.lemmas, vec!["Bundes-Haus"]);
     }
 
     /// English tags as LT's `EnglishTagger.tag` does (v6.8 lines 58-89): a capitalised or
