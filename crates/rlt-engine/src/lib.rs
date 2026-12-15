@@ -175,6 +175,7 @@ impl Engine for VendoredEngine {
                     lemmas,
                     chunks: None,
                     immunized: false,
+                    ignore_spelling: false,
                 });
             }
         }

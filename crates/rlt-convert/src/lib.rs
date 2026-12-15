@@ -19,7 +19,8 @@ mod disambig;
 mod lt_schema;
 
 pub use disambig::{
-    DEFAULT_DISAMBIGUATION, DisambigReport, convert_disambiguation, lower_disambiguation,
+    DEFAULT_DISAMBIGUATION, DisambigReport, convert_disambiguation,
+    convert_disambiguation_with_multiwords, lower_disambiguation, parse_multiwords,
 };
 pub use rlt_morfologik::{DictMeta, Encoder, parse_info, read_triples};
 
@@ -772,7 +773,13 @@ fn lower_rule(
         match c {
             rules::RuleElementTypeContent::Pattern(p) => {
                 let case_sensitive = p.case_sensitive.as_ref().is_some_and(is_yes);
-                lower_pattern(&p.content, &mut patterns, phrases, unifications, case_sensitive);
+                lower_pattern(
+                    &p.content,
+                    &mut patterns,
+                    phrases,
+                    unifications,
+                    case_sensitive,
+                );
             }
             rules::RuleElementTypeContent::Antipattern(a) => {
                 antipatterns.extend(lower_antipattern(a, phrases, unifications));
@@ -2278,9 +2285,22 @@ mod tests {
                     && features[0].equivalences[0].0 == "S"
                     && features[1].equivalences.len() == 2
         ));
-        assert!(rules[0].pattern.iter().any(|c| matches!(c, super::Construct::UnifyIgnoreStart)));
-        assert!(rules[0].pattern.iter().any(|c| matches!(c, super::Construct::UnifyIgnoreEnd)));
-        assert!(matches!(rules[0].pattern.last(), Some(super::Construct::UnifyEnd)));
+        assert!(
+            rules[0]
+                .pattern
+                .iter()
+                .any(|c| matches!(c, super::Construct::UnifyIgnoreStart))
+        );
+        assert!(
+            rules[0]
+                .pattern
+                .iter()
+                .any(|c| matches!(c, super::Construct::UnifyIgnoreEnd))
+        );
+        assert!(matches!(
+            rules[0].pattern.last(),
+            Some(super::Construct::UnifyEnd)
+        ));
     }
 
     #[test]

@@ -20,8 +20,9 @@ use std::sync::Arc;
 
 use regex::{Regex, RegexSet, RegexSetBuilder};
 use rlt_ir::{
-    BackRef, Case, Construct, DisambigRule, ExceptionPat, ExceptionScope, RefToken, Rule, SugPart,
-    Suggestion as IrSuggestion, TagAction, TokenPat,
+    BackRef, Case, Construct, DisambigBundle, DisambigRule, ExceptionPat, ExceptionScope,
+    MultiwordEntry, RefToken, Rule, SugPart, Suggestion as IrSuggestion, TagAction, TokenPat,
+    WdReading,
 };
 
 use crate::clock::Clock;
@@ -3516,12 +3517,15 @@ impl TokenMatcher {
             match &self.text {
                 None => !self.negate,
                 Some(TextMatch::BackRef(_)) => false,
-                Some(tm) => subjects.iter().any(|s| tm.matches_subject(s) != self.negate),
+                Some(tm) => subjects
+                    .iter()
+                    .any(|s| tm.matches_subject(s) != self.negate),
             }
         };
         let cheap_tag_first = self.postag.as_ref().is_some_and(TagMatch::is_cheap)
             && self.text.as_ref().is_some_and(TextMatch::is_expensive);
-        #[allow(clippy::if_same_then_else)] // short-circuits cheap tag check before regex text check
+        #[allow(clippy::if_same_then_else)]
+        // short-circuits cheap tag check before regex text check
         let ok = if cheap_tag_first {
             check_tag() && check_text()
         } else {
@@ -4062,26 +4066,31 @@ fn match_elements_inner(
     None
 }
 
-/// Whether every `<unify>` block in `blocks` is satisfied for the captured tokens.
-fn unifications_hold(
-    blocks: &[CompiledUnifyBlock],
-    elements: &[Elem],
-    tokens: &[Token],
-    captures: &[Option<(usize, usize)>],
-    synth: Option<&dyn Synthesizer>,
-) -> bool {
-    blocks
-        .iter()
-        .all(|b| check_unification(b, elements, tokens, captures, synth))
+#[derive(Clone, Copy)]
+struct UnifyEval<'a> {
+    elements: &'a [Elem],
+    tokens: &'a [Token],
+    captures: &'a [Option<(usize, usize)>],
+    synth: Option<&'a dyn Synthesizer>,
 }
 
-fn check_unification(
+impl<'a> UnifyEval<'a> {
+    fn ctx_for(&self, ei: usize) -> RefCtx<'a> {
+        RefCtx {
+            first: if self.elements[ei].has_ref {
+                self.captures[..ei].iter().flatten().next().map(|c| c.0)
+            } else {
+                None
+            },
+            synth: self.synth,
+        }
+    }
+}
+
+fn collect_unify_pairs(
     block: &CompiledUnifyBlock,
-    elements: &[Elem],
-    tokens: &[Token],
     captures: &[Option<(usize, usize)>],
-    synth: Option<&dyn Synthesizer>,
-) -> bool {
+) -> Vec<(usize, usize)> {
     let mut tok_pairs: Vec<(usize, usize)> = Vec::new();
     for (ei, cap) in captures
         .iter()
@@ -4098,6 +4107,28 @@ fn check_unification(
             }
         }
     }
+    tok_pairs
+}
+
+/// Whether every `<unify>` block in `blocks` is satisfied for the captured tokens.
+fn unifications_hold(
+    blocks: &[CompiledUnifyBlock],
+    elements: &[Elem],
+    tokens: &[Token],
+    captures: &[Option<(usize, usize)>],
+    synth: Option<&dyn Synthesizer>,
+) -> bool {
+    let eval = UnifyEval {
+        elements,
+        tokens,
+        captures,
+        synth,
+    };
+    blocks.iter().all(|b| check_unification(b, &eval))
+}
+
+fn check_unification(block: &CompiledUnifyBlock, eval: &UnifyEval<'_>) -> bool {
+    let tok_pairs = collect_unify_pairs(block, eval.captures);
     if tok_pairs.is_empty() {
         return true;
     }
@@ -4106,9 +4137,9 @@ fn check_unification(
     }
     let total: usize = block.features.iter().map(Vec::len).product();
     let unified = if total <= 64 {
-        check_unification_u64(block, elements, tokens, captures, synth, &tok_pairs, total)
+        common_unify_mask_u64(block, eval, &tok_pairs, total).is_some()
     } else {
-        check_unification_wide(block, elements, tokens, captures, synth, &tok_pairs, total)
+        common_unify_mask_wide(block, eval, &tok_pairs, total).is_some()
     };
     unified != block.negate
 }
@@ -4138,57 +4169,96 @@ fn reading_tuple_mask_u64(block: &CompiledUnifyBlock, token: &Token, tag: Option
     r_mask
 }
 
-fn check_unification_u64(
+fn common_unify_mask_u64(
     block: &CompiledUnifyBlock,
-    elements: &[Elem],
-    tokens: &[Token],
-    captures: &[Option<(usize, usize)>],
-    synth: Option<&dyn Synthesizer>,
+    eval: &UnifyEval<'_>,
     tok_pairs: &[(usize, usize)],
     total: usize,
-) -> bool {
+) -> Option<u64> {
     let mut common = if total == 64 {
         u64::MAX
     } else {
         (1u64 << total) - 1
     };
     for &(ei, k) in tok_pairs {
-        let ctx = RefCtx {
-            first: if elements[ei].has_ref {
-                captures[..ei].iter().flatten().next().map(|c| c.0)
-            } else {
-                None
-            },
-            synth,
-        };
-        let token = &tokens[k];
+        let ctx = eval.ctx_for(ei);
+        let token = &eval.tokens[k];
         let mut tok_mask = 0u64;
         if token.tags.is_empty() {
             tok_mask |= reading_tuple_mask_u64(block, token, None);
         } else {
             for t in &token.tags {
-                if elements[ei].matcher.qualifies_tag(t, tokens, k, &ctx) {
+                if eval.elements[ei]
+                    .matcher
+                    .qualifies_tag(t, eval.tokens, k, &ctx)
+                {
                     tok_mask |= reading_tuple_mask_u64(block, token, Some(t.as_str()));
                 }
             }
         }
         common &= tok_mask;
         if common == 0 {
-            return false;
+            return None;
         }
     }
-    common != 0
+    (common != 0).then_some(common)
 }
 
-fn check_unification_wide(
+fn accum_reading_wide(
     block: &CompiledUnifyBlock,
-    elements: &[Elem],
-    tokens: &[Token],
-    captures: &[Option<(usize, usize)>],
-    synth: Option<&dyn Synthesizer>,
+    token: &Token,
+    tag: Option<&str>,
+    r_mask: &mut [u64],
+    next_mask: &mut [u64],
+    out_mask: &mut [u64],
+) {
+    r_mask.fill(0);
+    r_mask[0] = 1;
+    let mut cur_max_idx = 0usize;
+    let mut stride = 1usize;
+    for equivs in &block.features {
+        next_mask.fill(0);
+        let mut any = false;
+        for (e, eq_matcher) in equivs.iter().enumerate() {
+            if !eq_matcher.matches_reading(token, tag) {
+                continue;
+            }
+            any = true;
+            let shift = e * stride;
+            let cur_words = (cur_max_idx / 64) + 1;
+            let w_shift = shift / 64;
+            let b_shift = shift % 64;
+            for wi in 0..cur_words {
+                let val = r_mask[wi];
+                if val == 0 {
+                    continue;
+                }
+                if wi + w_shift < next_mask.len() {
+                    next_mask[wi + w_shift] |= val << b_shift;
+                }
+                if b_shift != 0 && wi + w_shift + 1 < next_mask.len() {
+                    next_mask[wi + w_shift + 1] |= val >> (64 - b_shift);
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        r_mask.copy_from_slice(next_mask);
+        cur_max_idx = (cur_max_idx + 1) * equivs.len() - 1;
+        stride *= equivs.len();
+    }
+    for (om, rm) in out_mask.iter_mut().zip(r_mask.iter()) {
+        *om |= *rm;
+    }
+}
+
+fn common_unify_mask_wide(
+    block: &CompiledUnifyBlock,
+    eval: &UnifyEval<'_>,
     tok_pairs: &[(usize, usize)],
     total: usize,
-) -> bool {
+) -> Option<Vec<u64>> {
     let words = total.div_ceil(64);
     let mut common = vec![u64::MAX; words];
     let rem = total % 64;
@@ -4200,67 +4270,33 @@ fn check_unification_wide(
     let mut tok_mask = vec![0u64; words];
 
     for &(ei, k) in tok_pairs {
-        let ctx = RefCtx {
-            first: if elements[ei].has_ref {
-                captures[..ei].iter().flatten().next().map(|c| c.0)
-            } else {
-                None
-            },
-            synth,
-        };
-        let token = &tokens[k];
+        let ctx = eval.ctx_for(ei);
+        let token = &eval.tokens[k];
         tok_mask.fill(0);
-        let accum_reading = |tag: Option<&str>,
-                             r_mask: &mut [u64],
-                             next_mask: &mut [u64],
-                             tok_mask: &mut [u64]| {
-            r_mask.fill(0);
-            r_mask[0] = 1;
-            let mut cur_max_idx = 0usize;
-            let mut stride = 1usize;
-            for equivs in &block.features {
-                next_mask.fill(0);
-                let mut any = false;
-                for (e, eq_matcher) in equivs.iter().enumerate() {
-                    if !eq_matcher.matches_reading(token, tag) {
-                        continue;
-                    }
-                    any = true;
-                    let shift = e * stride;
-                    let cur_words = (cur_max_idx / 64) + 1;
-                    let w_shift = shift / 64;
-                    let b_shift = shift % 64;
-                    for wi in 0..cur_words {
-                        let val = r_mask[wi];
-                        if val == 0 {
-                            continue;
-                        }
-                        if wi + w_shift < next_mask.len() {
-                            next_mask[wi + w_shift] |= val << b_shift;
-                        }
-                        if b_shift != 0 && wi + w_shift + 1 < next_mask.len() {
-                            next_mask[wi + w_shift + 1] |= val >> (64 - b_shift);
-                        }
-                    }
-                }
-                if !any {
-                    return;
-                }
-                r_mask.copy_from_slice(next_mask);
-                cur_max_idx = (cur_max_idx + 1) * equivs.len() - 1;
-                stride *= equivs.len();
-            }
-            for (tm, rm) in tok_mask.iter_mut().zip(r_mask.iter()) {
-                *tm |= *rm;
-            }
-        };
 
         if token.tags.is_empty() {
-            accum_reading(None, &mut r_mask, &mut next_mask, &mut tok_mask);
+            accum_reading_wide(
+                block,
+                token,
+                None,
+                &mut r_mask,
+                &mut next_mask,
+                &mut tok_mask,
+            );
         } else {
             for t in &token.tags {
-                if elements[ei].matcher.qualifies_tag(t, tokens, k, &ctx) {
-                    accum_reading(Some(t.as_str()), &mut r_mask, &mut next_mask, &mut tok_mask);
+                if eval.elements[ei]
+                    .matcher
+                    .qualifies_tag(t, eval.tokens, k, &ctx)
+                {
+                    accum_reading_wide(
+                        block,
+                        token,
+                        Some(t.as_str()),
+                        &mut r_mask,
+                        &mut next_mask,
+                        &mut tok_mask,
+                    );
                 }
             }
         }
@@ -4270,10 +4306,10 @@ fn check_unification_wide(
             non_zero |= *c != 0;
         }
         if !non_zero {
-            return false;
+            return None;
         }
     }
-    common.iter().any(|&w| w != 0)
+    common.iter().any(|&w| w != 0).then_some(common)
 }
 
 /// Whether any of `antipatterns` matches a token range overlapping `[start, end)` — the LT suppression
@@ -4862,10 +4898,13 @@ fn apply_case(s: &str, case: Case, sample: &str) -> String {
 
 // ---- Disambiguation: applying disambiguation.xml tag-actions over a tagged token sequence --------
 
-/// Runs LanguageTool's `disambiguation.xml` rules over a tagged token sequence, mutating tags/lemmas
-/// to narrow or fix the raw-lexicon analyses before the L2 grammar matcher keys on them. Reuses the
-/// exact pattern-matching engine the grammar matcher uses.
+/// Runs LanguageTool's `disambiguation.xml` rules (plus optional `multiwords.txt` chunker) over
+/// a tagged token sequence, mutating tags/lemmas/chunks/flags to narrow or fix the raw-lexicon
+/// analyses before the L2 grammar matcher keys on them. Reuses the exact pattern-matching engine
+/// the grammar matcher uses.
 pub struct Disambiguator {
+    multiwords: MultiWordMatcher,
+    has_add_chunk: bool,
     rules: Vec<CompiledDisambig>,
     by_word: FxHashMap<Box<str>, Vec<usize>>,
     always: Vec<usize>,
@@ -4875,6 +4914,203 @@ pub struct Disambiguator {
     lexicons: FilterLexicons,
 }
 
+/// LT's `MultiWordChunker` lexicon index for phrases from `multiwords.txt`.
+#[derive(Default)]
+struct MultiWordMatcher {
+    /// First space-separated word (plus hyphen/apostrophe prefix) -> max space-word count.
+    m_start_space: FxHashMap<String, usize>,
+    /// First char of space-free phrase -> max character length.
+    m_start_no_space: FxHashMap<char, usize>,
+    /// Exact and cased phrase variants -> assigned multiword POS tag.
+    phrase_tags: FxHashMap<String, String>,
+}
+
+impl MultiWordMatcher {
+    fn new(entries: &[MultiwordEntry]) -> Self {
+        let mut m_start_space: FxHashMap<String, usize> = FxHashMap::default();
+        let mut m_start_no_space: FxHashMap<char, usize> = FxHashMap::default();
+        let mut phrase_tags: FxHashMap<String, String> =
+            FxHashMap::with_capacity_and_hasher(entries.len() * 3, FxBuildHasher);
+
+        let bump_space = |map: &mut FxHashMap<String, usize>, key: String, words: usize| {
+            map.entry(key)
+                .and_modify(|max| *max = (*max).max(words))
+                .or_insert(words);
+        };
+        let bump_no_space = |map: &mut FxHashMap<char, usize>, key: char, chars: usize| {
+            map.entry(key)
+                .and_modify(|max| *max = (*max).max(chars))
+                .or_insert(chars);
+        };
+
+        // Pass 1: exact entries (later entries overwrite earlier ones, matching Java `Map.put`).
+        for entry in entries {
+            if entry.phrase.is_empty() {
+                continue;
+            }
+            phrase_tags.insert(entry.phrase.clone(), entry.postag.clone());
+            if let Some((first_word, _)) = entry.phrase.split_once(' ') {
+                let word_count = entry.phrase.split(' ').count();
+                bump_space(&mut m_start_space, first_word.to_owned(), word_count);
+                bump_space(
+                    &mut m_start_space,
+                    crate::capitalize_first(first_word),
+                    word_count,
+                );
+                bump_space(&mut m_start_space, first_word.to_uppercase(), word_count);
+                if let Some(pos) = first_word.find(['-', '\'']) {
+                    if pos > 0 {
+                        let prefix = &first_word[..pos];
+                        bump_space(&mut m_start_space, prefix.to_owned(), word_count);
+                        bump_space(
+                            &mut m_start_space,
+                            crate::capitalize_first(prefix),
+                            word_count,
+                        );
+                        bump_space(&mut m_start_space, prefix.to_uppercase(), word_count);
+                    }
+                }
+            } else if let Some(first_char) = entry.phrase.chars().next() {
+                let char_len = entry.phrase.chars().count();
+                bump_no_space(&mut m_start_no_space, first_char, char_len);
+                for uc in first_char.to_uppercase() {
+                    bump_no_space(&mut m_start_no_space, uc, char_len);
+                }
+            }
+        }
+
+        // Pass 2: case variants (`allowFirstCapitalized = true`, `allowAllUppercase = true`) with
+        // lower priority than exact lexicon entries.
+        for entry in entries {
+            if entry.phrase.is_empty() {
+                continue;
+            }
+            phrase_tags
+                .entry(crate::capitalize_first(&entry.phrase))
+                .or_insert_with(|| entry.postag.clone());
+            phrase_tags
+                .entry(entry.phrase.to_uppercase())
+                .or_insert_with(|| entry.postag.clone());
+        }
+
+        Self {
+            m_start_space,
+            m_start_no_space,
+            phrase_tags,
+        }
+    }
+
+    fn apply(&self, tokens: &mut [Token]) {
+        if self.phrase_tags.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens[i].text.is_empty() {
+                i += 1;
+                continue;
+            }
+            let mut best: Option<(usize, &str, String)> = None;
+
+            if let Some(&max_words) = self.m_start_space.get(&tokens[i].text) {
+                let mut buf = tokens[i].text.clone();
+                let mut words = 1usize;
+                for j in i + 1..tokens.len() {
+                    if tokens[j].text.is_empty() {
+                        break;
+                    }
+                    if has_space_before(tokens, j) {
+                        words += 1;
+                        if words > max_words {
+                            break;
+                        }
+                        buf.push(' ');
+                    }
+                    buf.push_str(&tokens[j].text);
+                    if let Some(tag) = self.phrase_tags.get(&buf) {
+                        if best.as_ref().is_none_or(|b| j > b.0) {
+                            best = Some((j, tag.as_str(), buf.clone()));
+                        }
+                    }
+                }
+            }
+
+            if let Some(fc) = tokens[i].text.chars().next() {
+                if let Some(&max_chars) = self.m_start_no_space.get(&fc) {
+                    let mut buf = String::new();
+                    let mut chars = 0usize;
+                    for j in i..tokens.len() {
+                        if tokens[j].text.is_empty() || (j > i && has_space_before(tokens, j)) {
+                            break;
+                        }
+                        buf.push_str(&tokens[j].text);
+                        chars += tokens[j].text.chars().count();
+                        if chars > max_chars {
+                            break;
+                        }
+                        if let Some(tag) = self.phrase_tags.get(&buf) {
+                            if best.as_ref().is_none_or(|b| j > b.0) {
+                                best = Some((j, tag.as_str(), buf.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((end_idx, postag, phrase)) = best {
+                for tok in &mut tokens[i..=end_idx] {
+                    tok.ignore_spelling = true;
+                }
+                if postag != "_NONE_" && !postag.is_empty() {
+                    if end_idx == i {
+                        crate::push_unique(&mut tokens[i].tags, postag);
+                        crate::push_unique(&mut tokens[i].lemmas, &phrase);
+                    } else {
+                        let next_tag = multiword_next_postag(postag);
+                        for (off, tok) in tokens[i..=end_idx].iter_mut().enumerate() {
+                            let tag = if off == 0 { postag } else { next_tag.as_str() };
+                            replace_tags_preserving_boundaries(&mut tok.tags, &[tag.to_owned()]);
+                            tok.lemmas = vec![phrase.clone()];
+                        }
+                    }
+                }
+                i = end_idx + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn multiword_next_postag(tag: &str) -> String {
+    if tag.starts_with("NC") && tag.len() >= 4 {
+        format!("AQ0{}0", &tag[2..4])
+    } else if let Some(rest) = tag.strip_prefix("N ") {
+        format!("J {rest}")
+    } else {
+        tag.to_owned()
+    }
+}
+
+fn is_boundary_tag(tag: &str) -> bool {
+    tag == "SENT_START" || tag == "SENT_END"
+}
+
+fn replace_tags_preserving_boundaries(tags: &mut Vec<String>, new_tags: &[String]) {
+    let has_start = tags.iter().any(|t| t == "SENT_START");
+    let has_end = tags.iter().any(|t| t == "SENT_END");
+    tags.clear();
+    for t in new_tags {
+        crate::push_unique(tags, t);
+    }
+    if has_start {
+        crate::push_unique(tags, "SENT_START");
+    }
+    if has_end {
+        crate::push_unique(tags, "SENT_END");
+    }
+}
+
 /// A disambiguation rule compiled for matching: pattern elements, the marked element range (the
 /// tokens the action mutates), the antipatterns that suppress it, and the action.
 struct CompiledDisambig {
@@ -4882,7 +5118,7 @@ struct CompiledDisambig {
     id: String,
     elements: Vec<Elem>,
     /// Words a text needs for the rule to match ([`CompiledRule::required_words`]). Actions change
-    /// only tags and lemmas, never a token's text, so this holds throughout disambiguation.
+    /// only tags, lemmas, chunks, or flags, never a token's text, so this holds throughout.
     required: Vec<Vec<String>>,
     /// Whether element 0 is `min >= 1`, no back-ref, and requires `SENT_START`.
     first_sent_start: bool,
@@ -4908,26 +5144,48 @@ struct CompiledDisambig {
     action: CompiledAction,
 }
 
-/// A compiled [`TagAction`]: postag/lemma edits applied to a matched token's flattened tag/lemma
-/// lists, or its immunization.
+/// A compiled [`TagAction`]: postag/lemma/chunk/flag edits applied to matched token(s).
 enum CompiledAction {
     Replace {
         postags: Vec<String>,
         lemmas: Vec<String>,
     },
+    ReplacePerToken {
+        readings: Vec<WdReading>,
+    },
     Add {
         postags: Vec<String>,
         lemmas: Vec<String>,
+    },
+    AddPerToken {
+        readings: Vec<WdReading>,
     },
     Remove {
         tags: Vec<TagMatch>,
         lemmas: Vec<String>,
     },
+    RemovePerToken {
+        readings: Vec<WdReading>,
+    },
     Filter {
         tags: Vec<TagMatch>,
     },
+    FilterAll,
+    Unify,
     /// Set [`Token::immunized`].
     Immunize,
+    /// Set [`Token::ignore_spelling`].
+    IgnoreSpelling,
+    /// Attach chunk tags 1-to-1 across marked tokens.
+    AddChunk {
+        chunks: Vec<String>,
+    },
+}
+
+struct DisambigHit {
+    start: usize,
+    end: usize,
+    captures: Vec<Option<(usize, usize)>>,
 }
 
 struct DisambigIndex {
@@ -4948,6 +5206,10 @@ fn build_disambig_index(rules: &mut [CompiledDisambig]) -> DisambigIndex {
             CompiledAction::Replace { postags, .. } | CompiledAction::Add { postags, .. } => {
                 postags.iter().any(|t| t == "SENT_START")
             }
+            CompiledAction::ReplacePerToken { readings }
+            | CompiledAction::AddPerToken { readings } => readings
+                .iter()
+                .any(|r| r.pos.as_deref() == Some("SENT_START")),
             _ => false,
         };
         if let Some(first) = rule.elements.first() {
@@ -5002,7 +5264,34 @@ impl Disambiguator {
         let mut compiled: Vec<CompiledDisambig> =
             crate::regex_cache::scoped(|| rules.iter().filter_map(compile_disambig).collect());
         let idx = build_disambig_index(&mut compiled);
+        let has_add_chunk = compiled
+            .iter()
+            .any(|r| matches!(r.action, CompiledAction::AddChunk { .. }));
         Self {
+            multiwords: MultiWordMatcher::default(),
+            has_add_chunk,
+            rules: compiled,
+            by_word: idx.by_word,
+            always: idx.always,
+            writes_sent_start: idx.writes_sent_start,
+            first_text_regexes: idx.first_text_regexes,
+            lexicons: FilterLexicons::default(),
+        }
+    }
+
+    /// Compile from a full [`DisambigBundle`] (multiword entries + XML rules).
+    #[must_use]
+    pub fn from_bundle(bundle: &DisambigBundle) -> Self {
+        let mut compiled: Vec<CompiledDisambig> = crate::regex_cache::scoped(|| {
+            bundle.rules.iter().filter_map(compile_disambig).collect()
+        });
+        let idx = build_disambig_index(&mut compiled);
+        let has_add_chunk = compiled
+            .iter()
+            .any(|r| matches!(r.action, CompiledAction::AddChunk { .. }));
+        Self {
+            multiwords: MultiWordMatcher::new(&bundle.multiwords),
+            has_add_chunk,
             rules: compiled,
             by_word: idx.by_word,
             always: idx.always,
@@ -5035,9 +5324,11 @@ impl Disambiguator {
     /// Compile from the rkyv artifact produced by the converter.
     ///
     /// # Errors
-    /// Returns an error if `bytes` is not a valid archived `Vec<DisambigRule>`.
+    /// Returns an error if `bytes` is not a valid disambiguation bundle.
     pub fn from_rkyv_bytes(bytes: &[u8]) -> Result<Self, rkyv::rancor::Error> {
-        Ok(Self::new(&rlt_ir::deserialize_disambig(bytes)?))
+        Ok(Self::from_bundle(&rlt_ir::deserialize_disambig_bundle(
+            bytes,
+        )?))
     }
 
     /// Number of compiled (applicable) rules.
@@ -5046,10 +5337,18 @@ impl Disambiguator {
         self.rules.len()
     }
 
-    /// Apply every rule in order, mutating `tokens`' tags/lemmas. Rules run sequentially, so a later
-    /// rule sees earlier rules' edits — matching LanguageTool's pipeline.
+    /// Apply multiwords first, then every rule in order, mutating `tokens`.
     pub fn disambiguate(&self, tokens: &mut [Token]) {
-        if self.rules.is_empty() || tokens.is_empty() {
+        if tokens.is_empty() {
+            return;
+        }
+        self.multiwords.apply(tokens);
+        if self.has_add_chunk {
+            for tok in tokens.iter_mut() {
+                tok.chunks.get_or_insert_with(Vec::new);
+            }
+        }
+        if self.rules.is_empty() {
             return;
         }
         let lower: Vec<String> = tokens
@@ -5134,7 +5433,8 @@ fn match_disambig_at(
     check_first: bool,
     scratch: &mut MatchScratch,
     anti_scratch: &mut MatchScratch,
-    hits: &mut Vec<(usize, usize)>,
+    hits: &mut Vec<DisambigHit>,
+    need_captures: bool,
 ) -> Option<usize> {
     if !rule.first_sent_start {
         if let Some(fws) = &rule.first_words {
@@ -5192,14 +5492,28 @@ fn match_disambig_at(
         })
     };
     if end <= ti
-        || !unifications_hold(&rule.unifications, &rule.elements, tokens, &scratch.captures, None)
+        || !unifications_hold(
+            &rule.unifications,
+            &rule.elements,
+            tokens,
+            &scratch.captures,
+            None,
+        )
         || antipatterns_suppress(antipatterns, tokens, ti, end, None, anti_scratch)
         || rejected()
     {
         return None;
     }
-    if let Some(range) = marker_token_range(rule.marker, &scratch.captures, ti, end) {
-        hits.push(range);
+    if let Some((start, end)) = marker_token_range(rule.marker, &scratch.captures, ti, end) {
+        hits.push(DisambigHit {
+            start,
+            end,
+            captures: if need_captures {
+                scratch.captures.clone()
+            } else {
+                Vec::new()
+            },
+        });
     }
     Some(end)
 }
@@ -5219,9 +5533,13 @@ fn apply_disambig_rule(
     re_cache: &mut [u8],
     scratch: &mut MatchScratch,
     anti_scratch: &mut MatchScratch,
-    hits: &mut Vec<(usize, usize)>,
+    hits: &mut Vec<DisambigHit>,
 ) {
     hits.clear();
+    let need_captures = matches!(
+        rule.action,
+        CompiledAction::FilterAll | CompiledAction::Unify
+    );
     let check_first =
         !rule.is_fixed_linear && rule.elements[0].min >= 1 && !rule.elements[0].has_ref;
     if rule.first_sent_start && !writes_sent_start {
@@ -5243,6 +5561,7 @@ fn apply_disambig_rule(
                 scratch,
                 anti_scratch,
                 hits,
+                need_captures,
             ) {
                 min_ti = end;
             }
@@ -5263,6 +5582,7 @@ fn apply_disambig_rule(
                 scratch,
                 anti_scratch,
                 hits,
+                need_captures,
             ) {
                 ti = end; // non-overlapping: resume past this match
             } else {
@@ -5270,45 +5590,258 @@ fn apply_disambig_rule(
             }
         }
     }
-    for &(start, end) in hits.iter() {
-        tracing::trace!(rule = %rule.id, start, end, "disambiguation rule applies");
-        // LT's FILTER acts on the first marked token only (`fromPos`); the other actions on all.
-        let end = if matches!(rule.action, CompiledAction::Filter { .. }) {
-            start + 1
-        } else {
-            end
-        };
-        for token in &mut tokens[start..end] {
-            apply_action(&rule.action, token);
+    if !hits.is_empty() {
+        apply_disambig_hits(rule, hits, tokens);
+    }
+}
+
+fn apply_replace_reading(tok: &mut Token, pos: Option<&str>, lemma: Option<&str>) {
+    if let Some(pos) = pos {
+        replace_tags_preserving_boundaries(&mut tok.tags, &[pos.to_owned()]);
+    }
+    if let Some(lemma) = lemma {
+        tok.lemmas = vec![lemma.to_owned()];
+    }
+}
+
+fn apply_disambig_hits(rule: &CompiledDisambig, hits: &[DisambigHit], tokens: &mut [Token]) {
+    for hit in hits {
+        tracing::trace!(rule = %rule.id, start = hit.start, end = hit.end, "disambiguation rule applies");
+    }
+    match &rule.action {
+        CompiledAction::FilterAll => {
+            let snapshot = tokens.to_vec();
+            apply_filterall_action(rule, hits, tokens, &snapshot);
+        }
+        CompiledAction::Unify => {
+            let snapshot = tokens.to_vec();
+            apply_unify_action(rule, hits, tokens, &snapshot);
+        }
+        CompiledAction::ReplacePerToken { readings } => {
+            for hit in hits {
+                if readings.len() != hit.end - hit.start {
+                    continue;
+                }
+                for (tok, r) in tokens[hit.start..hit.end].iter_mut().zip(readings) {
+                    apply_replace_reading(tok, r.pos.as_deref(), r.lemma.as_deref());
+                }
+            }
+        }
+        CompiledAction::AddPerToken { readings } => {
+            for hit in hits {
+                if readings.len() != hit.end - hit.start {
+                    continue;
+                }
+                for (tok, r) in tokens[hit.start..hit.end].iter_mut().zip(readings) {
+                    if let Some(pos) = &r.pos {
+                        crate::push_unique(&mut tok.tags, pos);
+                    }
+                    if let Some(lemma) = &r.lemma {
+                        crate::push_unique(&mut tok.lemmas, lemma);
+                    }
+                }
+            }
+        }
+        CompiledAction::RemovePerToken { readings } => {
+            for hit in hits {
+                if readings.len() != hit.end - hit.start {
+                    continue;
+                }
+                for (tok, r) in tokens[hit.start..hit.end].iter_mut().zip(readings) {
+                    if let Some(pos) = &r.pos {
+                        tok.tags.retain(|t| t != pos);
+                    }
+                    if let Some(lemma) = &r.lemma {
+                        tok.lemmas.retain(|l| l != lemma);
+                    }
+                }
+            }
+        }
+        CompiledAction::Immunize => {
+            for hit in hits {
+                for tok in &mut tokens[hit.start..hit.end] {
+                    tok.immunized = true;
+                }
+            }
+        }
+        CompiledAction::IgnoreSpelling => {
+            for hit in hits {
+                for tok in &mut tokens[hit.start..hit.end] {
+                    tok.ignore_spelling = true;
+                }
+            }
+        }
+        CompiledAction::AddChunk { chunks } => {
+            for hit in hits {
+                if chunks.len() != hit.end - hit.start {
+                    continue;
+                }
+                for (tok, ch) in tokens[hit.start..hit.end].iter_mut().zip(chunks) {
+                    crate::push_unique(tok.chunks.get_or_insert_with(Vec::new), ch);
+                }
+            }
+        }
+        _ => {
+            for hit in hits {
+                // LT's FILTER acts on the first marked token only (`fromPos`); the other actions on all.
+                let end = if matches!(rule.action, CompiledAction::Filter { .. }) {
+                    hit.start + 1
+                } else {
+                    hit.end
+                };
+                for token in &mut tokens[hit.start..end] {
+                    apply_action(&rule.action, token);
+                }
+            }
         }
     }
 }
 
-/// Apply one compiled action to a single token's flattened tag/lemma lists.
-fn apply_action(action: &CompiledAction, token: &mut Token) {
-    match action {
-        CompiledAction::Replace { postags, lemmas } => {
-            // Soft replace: when the target reading is already among the token's analyses, narrow to
-            // it (the rule's intent — pick the right reading); when it is absent, *add* it rather than
-            // clobber. Hard-clobbering craters recall when a replace rule over-fires on the
-            // over-generated raw lexicon, destroying tags later grammar rules need.
-            if !postags.is_empty() {
-                if postags.iter().any(|p| token.tags.contains(p)) {
-                    token.tags.retain(|t| postags.contains(t));
+fn apply_filterall_action(
+    rule: &CompiledDisambig,
+    hits: &[DisambigHit],
+    tokens: &mut [Token],
+    snapshot: &[Token],
+) {
+    let (em_start, em_end) = rule.marker.unwrap_or((0, rule.elements.len()));
+    for hit in hits {
+        for ei in em_start..em_end {
+            let Some((ts, te)) = hit.captures.get(ei).copied().flatten() else {
+                continue;
+            };
+            let ctx = RefCtx {
+                first: if rule.elements[ei].has_ref {
+                    hit.captures[..ei].iter().flatten().next().map(|c| c.0)
                 } else {
-                    for p in postags {
-                        crate::push_unique(&mut token.tags, p);
+                    None
+                },
+                synth: None,
+            };
+            for k in ts..te {
+                if k < hit.start || k >= hit.end {
+                    continue;
+                }
+                let kept: Vec<String> = snapshot[k]
+                    .tags
+                    .iter()
+                    .filter(|t| {
+                        !is_boundary_tag(t)
+                            && rule.elements[ei]
+                                .matcher
+                                .qualifies_tag(t, snapshot, k, &ctx)
+                    })
+                    .cloned()
+                    .collect();
+                if !kept.is_empty() {
+                    replace_tags_preserving_boundaries(&mut tokens[k].tags, &kept);
+                }
+            }
+        }
+    }
+}
+
+fn apply_unify_action(
+    rule: &CompiledDisambig,
+    hits: &[DisambigHit],
+    tokens: &mut [Token],
+    snapshot: &[Token],
+) {
+    for hit in hits {
+        let eval = UnifyEval {
+            elements: &rule.elements,
+            tokens: snapshot,
+            captures: &hit.captures,
+            synth: None,
+        };
+        for block in &rule.unifications {
+            if block.negate {
+                continue;
+            }
+            let tok_pairs = collect_unify_pairs(block, &hit.captures);
+            if tok_pairs.is_empty() {
+                continue;
+            }
+            let total: usize = block.features.iter().map(Vec::len).product();
+            if total <= 64 {
+                let Some(common) = common_unify_mask_u64(block, &eval, &tok_pairs, total) else {
+                    continue;
+                };
+                for &(ei, k) in &tok_pairs {
+                    if k < hit.start || k >= hit.end {
+                        continue;
+                    }
+                    let ctx = eval.ctx_for(ei);
+                    let kept: Vec<String> = tokens[k]
+                        .tags
+                        .iter()
+                        .filter(|t| {
+                            !is_boundary_tag(t)
+                                && rule.elements[ei]
+                                    .matcher
+                                    .qualifies_tag(t, snapshot, k, &ctx)
+                                && (reading_tuple_mask_u64(block, &snapshot[k], Some(t.as_str()))
+                                    & common)
+                                    != 0
+                        })
+                        .cloned()
+                        .collect();
+                    if !kept.is_empty() {
+                        replace_tags_preserving_boundaries(&mut tokens[k].tags, &kept);
+                    }
+                }
+            } else {
+                let Some(common) = common_unify_mask_wide(block, &eval, &tok_pairs, total) else {
+                    continue;
+                };
+                let words = total.div_ceil(64);
+                let mut r_mask = vec![0u64; words];
+                let mut next_mask = vec![0u64; words];
+                let mut reading_mask = vec![0u64; words];
+                for &(ei, k) in &tok_pairs {
+                    if k < hit.start || k >= hit.end {
+                        continue;
+                    }
+                    let ctx = eval.ctx_for(ei);
+                    let mut kept = Vec::new();
+                    for t in &tokens[k].tags {
+                        if is_boundary_tag(t)
+                            || !rule.elements[ei]
+                                .matcher
+                                .qualifies_tag(t, snapshot, k, &ctx)
+                        {
+                            continue;
+                        }
+                        reading_mask.fill(0);
+                        accum_reading_wide(
+                            block,
+                            &snapshot[k],
+                            Some(t.as_str()),
+                            &mut r_mask,
+                            &mut next_mask,
+                            &mut reading_mask,
+                        );
+                        if reading_mask.iter().zip(&common).any(|(a, b)| (a & b) != 0) {
+                            kept.push(t.clone());
+                        }
+                    }
+                    if !kept.is_empty() {
+                        replace_tags_preserving_boundaries(&mut tokens[k].tags, &kept);
                     }
                 }
             }
+        }
+    }
+}
+
+/// Apply one single-target compiled action to a token's flattened tag/lemma lists.
+fn apply_action(action: &CompiledAction, token: &mut Token) {
+    match action {
+        CompiledAction::Replace { postags, lemmas } => {
+            if !postags.is_empty() {
+                replace_tags_preserving_boundaries(&mut token.tags, postags);
+            }
             if !lemmas.is_empty() {
-                if lemmas.iter().any(|l| token.lemmas.contains(l)) {
-                    token.lemmas.retain(|l| lemmas.contains(l));
-                } else {
-                    for l in lemmas {
-                        crate::push_unique(&mut token.lemmas, l);
-                    }
-                }
+                token.lemmas.clone_from(lemmas);
             }
         }
         CompiledAction::Add { postags, lemmas } => {
@@ -5325,13 +5858,19 @@ fn apply_action(action: &CompiledAction, token: &mut Token) {
                 token.lemmas.retain(|l| !lemmas.iter().any(|rm| rm == l));
             }
         }
-        CompiledAction::Immunize => token.immunized = true,
         CompiledAction::Filter { tags } => {
             // LT only filters when some reading matches; otherwise the token is left as it is.
-            if token.tags.iter().any(|t| tags.iter().any(|m| m.matches(t))) {
-                token.tags.retain(|t| tags.iter().any(|m| m.matches(t)));
+            if token
+                .tags
+                .iter()
+                .any(|t| !is_boundary_tag(t) && tags.iter().any(|m| m.matches(t)))
+            {
+                token
+                    .tags
+                    .retain(|t| is_boundary_tag(t) || tags.iter().any(|m| m.matches(t)));
             }
         }
+        _ => {}
     }
 }
 
@@ -5406,9 +5945,15 @@ fn compile_action(a: &TagAction) -> Option<CompiledAction> {
             postags: postags.clone(),
             lemmas: lemmas.clone(),
         },
+        TagAction::ReplacePerToken { readings } => CompiledAction::ReplacePerToken {
+            readings: readings.clone(),
+        },
         TagAction::Add { postags, lemmas } => CompiledAction::Add {
             postags: postags.clone(),
             lemmas: lemmas.clone(),
+        },
+        TagAction::AddPerToken { readings } => CompiledAction::AddPerToken {
+            readings: readings.clone(),
         },
         TagAction::Remove {
             postags,
@@ -5418,13 +5963,22 @@ fn compile_action(a: &TagAction) -> Option<CompiledAction> {
             tags: tag_matches(postags, *postag_regexp)?,
             lemmas: lemmas.clone(),
         },
+        TagAction::RemovePerToken { readings } => CompiledAction::RemovePerToken {
+            readings: readings.clone(),
+        },
         TagAction::Filter {
             postags,
             postag_regexp,
         } => CompiledAction::Filter {
             tags: tag_matches(postags, *postag_regexp)?,
         },
+        TagAction::FilterAll => CompiledAction::FilterAll,
+        TagAction::Unify => CompiledAction::Unify,
         TagAction::Immunize => CompiledAction::Immunize,
+        TagAction::IgnoreSpelling => CompiledAction::IgnoreSpelling,
+        TagAction::AddChunk { chunks } => CompiledAction::AddChunk {
+            chunks: chunks.clone(),
+        },
         _ => return None, // TagAction::Unsupported (and any future variant)
     })
 }
@@ -5454,6 +6008,7 @@ mod tests {
                 lemmas: lemmas.iter().map(|s| (*s).to_owned()).collect(),
                 chunks: None,
                 immunized: false,
+                ignore_spelling: false,
             });
         }
         Analysis { tokens }
@@ -5502,6 +6057,7 @@ mod tests {
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         };
         // "pan. No": pan[0,3] .[3,4] No[5,7] — a space precedes "No".
         let spaced = [tok(0, 3), tok(3, 4), tok(5, 7)];
@@ -5626,7 +6182,7 @@ mod tests {
     }
 
     #[test]
-    fn disambiguator_applies_remove_add_filter_and_soft_replace() {
+    fn disambiguator_applies_remove_add_filter_and_replace() {
         use rlt_ir::{DisambigRule, TagAction};
 
         let tok = |text: &str, tags: &[&str]| Token {
@@ -5660,7 +6216,7 @@ mod tests {
                     lemmas: vec![],
                 },
             ),
-            // soft-replace: "or" narrows to CC (present) — JJ/NN:U dropped
+            // replace: "or" narrows to CC — JJ/NN:U dropped
             rule(
                 "S",
                 "or",
@@ -5669,7 +6225,7 @@ mod tests {
                     lemmas: vec![],
                 },
             ),
-            // soft-replace where target absent → added, not clobbered
+            // hard-replace where target absent → clobbers FOO with CD while preserving SENT_END
             rule(
                 "S2",
                 "10",
@@ -5684,16 +6240,16 @@ mod tests {
             tok("gives", &["NNS", "VBZ"]),
             tok(",", &[]),
             tok("or", &["CC", "JJ", "NN:U"]),
-            tok("10", &["FOO"]),
+            tok("10", &["FOO", "SENT_END"]),
         ];
         dis.disambiguate(&mut tokens);
         assert_eq!(tokens[0].tags, vec!["VBZ"], "NNS removed");
         assert_eq!(tokens[1].tags, vec!["PCT"], "PCT added");
-        assert_eq!(tokens[2].tags, vec!["CC"], "narrowed to the present target");
+        assert_eq!(tokens[2].tags, vec!["CC"], "narrowed to the target");
         assert_eq!(
             tokens[3].tags,
-            vec!["FOO", "CD"],
-            "target absent → added, not clobbered"
+            vec!["CD", "SENT_END"],
+            "hard-replace sets target while preserving SENT_END"
         );
     }
 
@@ -5790,6 +6346,339 @@ mod tests {
             vec!["NNP", "VB"],
             "antipattern context suppresses the action"
         );
+    }
+
+    #[test]
+    fn multiword_matcher_tags_space_nospace_uppercase_and_preserves_sent_end() {
+        use rlt_ir::{DisambigBundle, MultiwordEntry};
+
+        let tok_span = |text: &str, start: usize, tags: &[&str]| Token {
+            text: text.to_owned(),
+            span: Span {
+                start,
+                end: start + text.len(),
+            },
+            tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+            lemmas: vec![text.to_owned()],
+            ..Default::default()
+        };
+
+        let bundle = DisambigBundle {
+            multiwords: vec![
+                MultiwordEntry {
+                    phrase: "status quo".to_owned(),
+                    postag: "NN:UN".to_owned(),
+                },
+                MultiwordEntry {
+                    phrase: "time-lapse".to_owned(),
+                    postag: "AQ0CN0".to_owned(),
+                },
+                MultiwordEntry {
+                    phrase: "time-lapse".to_owned(),
+                    postag: "NCMS000".to_owned(),
+                },
+                MultiwordEntry {
+                    phrase: "Foo Bar".to_owned(),
+                    postag: "_NONE_".to_owned(),
+                },
+            ],
+            rules: vec![],
+        };
+        let dis = Disambiguator::from_bundle(&bundle);
+
+        // "status quo." — space phrase before adjacent period; trailing period keeps SENT_END.
+        let mut s_period = vec![
+            tok_span("status", 0, &["NN"]),
+            tok_span("quo", 7, &["UNKNOWN"]),
+            tok_span(".", 10, &[".", "SENT_END"]),
+        ];
+        dis.disambiguate(&mut s_period);
+        assert_eq!(s_period[0].tags, vec!["NN:UN"]);
+        assert_eq!(s_period[1].tags, vec!["NN:UN"]);
+        assert_eq!(s_period[0].lemmas, vec!["status quo"]);
+        assert_eq!(s_period[1].lemmas, vec!["status quo"]);
+        assert!(s_period[0].ignore_spelling && s_period[1].ignore_spelling);
+        assert!(!s_period[2].ignore_spelling);
+        assert_eq!(s_period[2].tags, vec![".", "SENT_END"]);
+
+        // "STATUS QUO" without punctuation preserves SENT_END on final word.
+        let mut s_upper = vec![
+            tok_span("STATUS", 0, &["NN"]),
+            tok_span("QUO", 7, &["UNKNOWN", "SENT_END"]),
+        ];
+        dis.disambiguate(&mut s_upper);
+        assert_eq!(s_upper[0].tags, vec!["NN:UN"]);
+        assert_eq!(s_upper[1].tags, vec!["NN:UN", "SENT_END"]);
+        assert_eq!(s_upper[1].lemmas, vec!["STATUS QUO"]);
+
+        // ES "time-lapse" split ("time", "-", "lapse"): latter entry NCMS000 wins, next gets AQ0MS0.
+        let mut s_split = vec![
+            tok_span("time", 0, &["X"]),
+            tok_span("-", 4, &["HYPH"]),
+            tok_span("lapse", 5, &["Y"]),
+        ];
+        dis.disambiguate(&mut s_split);
+        assert_eq!(s_split[0].tags, vec!["NCMS000"]);
+        assert_eq!(s_split[1].tags, vec!["AQ0MS0"]);
+        assert_eq!(s_split[2].tags, vec!["AQ0MS0"]);
+        assert_eq!(s_split[0].lemmas, vec!["time-lapse"]);
+        assert!(s_split.iter().all(|t| t.ignore_spelling));
+
+        // ES unsplit single-token "time-lapse" keeps existing tags and adds NCMS000.
+        let mut s_unsplit = vec![tok_span("time-lapse", 0, &["OLD"])];
+        dis.disambiguate(&mut s_unsplit);
+        assert_eq!(s_unsplit[0].tags, vec!["OLD", "NCMS000"]);
+        assert!(s_unsplit[0].ignore_spelling);
+
+        // "_NONE_" sets ignore_spelling without altering tags.
+        let mut s_none = vec![
+            tok_span("Foo", 0, &["ORIG1"]),
+            tok_span("Bar", 4, &["ORIG2"]),
+        ];
+        dis.disambiguate(&mut s_none);
+        assert_eq!(s_none[0].tags, vec!["ORIG1"]);
+        assert_eq!(s_none[1].tags, vec!["ORIG2"]);
+        assert!(s_none[0].ignore_spelling && s_none[1].ignore_spelling);
+    }
+
+    #[test]
+    fn disambiguator_per_token_replace_add_remove_and_length_guard() {
+        use rlt_ir::{DisambigRule, TagAction, WdReading};
+
+        let tok = |text: &str, tags: &[&str], lemmas: &[&str]| Token {
+            text: text.to_owned(),
+            tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+            lemmas: lemmas.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+
+        let dis = Disambiguator::new(&[
+            DisambigRule {
+                id: "REP2".to_owned(),
+                pattern: vec![lit("new"), lit("york")],
+                antipatterns: vec![],
+                action: TagAction::ReplacePerToken {
+                    readings: vec![
+                        WdReading {
+                            pos: Some("NNP".to_owned()),
+                            lemma: Some("New".to_owned()),
+                        },
+                        WdReading {
+                            pos: Some("NNP".to_owned()),
+                            lemma: Some("York".to_owned()),
+                        },
+                    ],
+                },
+            },
+            DisambigRule {
+                id: "ADD2".to_owned(),
+                pattern: vec![lit("a"), lit("lot")],
+                antipatterns: vec![],
+                action: TagAction::AddPerToken {
+                    readings: vec![
+                        WdReading {
+                            pos: Some("ADV".to_owned()),
+                            lemma: None,
+                        },
+                        WdReading {
+                            pos: Some("ADV".to_owned()),
+                            lemma: Some("alot".to_owned()),
+                        },
+                    ],
+                },
+            },
+            DisambigRule {
+                id: "REM2".to_owned(),
+                pattern: vec![lit("red"), lit("car")],
+                antipatterns: vec![],
+                action: TagAction::RemovePerToken {
+                    readings: vec![
+                        WdReading {
+                            pos: Some("NN".to_owned()),
+                            lemma: None,
+                        },
+                        WdReading {
+                            pos: Some("VB".to_owned()),
+                            lemma: None,
+                        },
+                    ],
+                },
+            },
+            // Mismatched reading length (1 reading for 2 marked tokens) must be a no-op.
+            DisambigRule {
+                id: "BAD_LEN".to_owned(),
+                pattern: vec![lit("too"), lit("short")],
+                antipatterns: vec![],
+                action: TagAction::AddPerToken {
+                    readings: vec![WdReading {
+                        pos: Some("BAD".to_owned()),
+                        lemma: None,
+                    }],
+                },
+            },
+        ]);
+
+        let mut tokens = vec![
+            tok("new", &["JJ", "NNP"], &["new", "New"]),
+            tok("york", &["NN", "SENT_END"], &["york"]),
+        ];
+        dis.disambiguate(&mut tokens);
+        assert_eq!(tokens[0].tags, vec!["NNP"]);
+        assert_eq!(tokens[0].lemmas, vec!["New"]);
+        assert_eq!(tokens[1].tags, vec!["NNP", "SENT_END"]);
+        assert_eq!(tokens[1].lemmas, vec!["York"]);
+
+        let mut add_toks = vec![tok("a", &["DT"], &["a"]), tok("lot", &["NN"], &["lot"])];
+        dis.disambiguate(&mut add_toks);
+        assert_eq!(add_toks[0].tags, vec!["DT", "ADV"]);
+        assert_eq!(add_toks[1].tags, vec!["NN", "ADV"]);
+        assert_eq!(add_toks[1].lemmas, vec!["lot", "alot"]);
+
+        let mut rem_toks = vec![
+            tok("red", &["JJ", "NN"], &["red"]),
+            tok("car", &["NN", "VB"], &["car"]),
+        ];
+        dis.disambiguate(&mut rem_toks);
+        assert_eq!(rem_toks[0].tags, vec!["JJ"]);
+        assert_eq!(rem_toks[1].tags, vec!["NN"]);
+
+        let mut guard_toks = vec![
+            tok("too", &["RB"], &["too"]),
+            tok("short", &["JJ"], &["short"]),
+        ];
+        dis.disambiguate(&mut guard_toks);
+        assert_eq!(guard_toks[0].tags, vec!["RB"]);
+        assert_eq!(guard_toks[1].tags, vec!["JJ"]);
+    }
+
+    #[test]
+    fn disambiguator_filterall_and_unify_narrow_marked_tokens_preserving_boundaries() {
+        use rlt_ir::{DisambigRule, TagAction, UnifyFeatureDef};
+
+        let tok = |text: &str, tags: &[&str]| Token {
+            text: text.to_owned(),
+            tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+        let pos_pat = |p: &str| {
+            Construct::Token(TokenPat {
+                postag: Some(p.to_owned()),
+                postag_regexp: true,
+                ..Default::default()
+            })
+        };
+
+        let filter_dis = Disambiguator::new(&[DisambigRule {
+            id: "FA".to_owned(),
+            pattern: vec![
+                lit("the"),
+                Construct::MarkerStart,
+                pos_pat("JJ.*"),
+                pos_pat("NN.*"),
+                Construct::MarkerEnd,
+            ],
+            antipatterns: vec![],
+            action: TagAction::FilterAll,
+        }]);
+        let mut fa_toks = vec![
+            tok("the", &["DT"]),
+            tok("fast", &["JJ", "VB", "RB"]),
+            tok("cars", &["NNS", "VBZ", "SENT_END"]),
+        ];
+        filter_dis.disambiguate(&mut fa_toks);
+        assert_eq!(fa_toks[1].tags, vec!["JJ"]);
+        assert_eq!(fa_toks[2].tags, vec!["NNS", "SENT_END"]);
+
+        let num_feature = UnifyFeatureDef {
+            feature: "number".to_owned(),
+            equivalences: vec![
+                (
+                    "sg".to_owned(),
+                    TokenPat {
+                        postag: Some(".*SG".to_owned()),
+                        postag_regexp: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "pl".to_owned(),
+                    TokenPat {
+                        postag: Some(".*PL".to_owned()),
+                        postag_regexp: true,
+                        ..Default::default()
+                    },
+                ),
+            ],
+        };
+        let unify_dis = Disambiguator::new(&[DisambigRule {
+            id: "UN".to_owned(),
+            pattern: vec![
+                Construct::UnifyStart {
+                    negate: false,
+                    features: vec![num_feature],
+                },
+                Construct::Token(TokenPat::default()),
+                Construct::Token(TokenPat::default()),
+                Construct::UnifyEnd,
+            ],
+            antipatterns: vec![],
+            action: TagAction::Unify,
+        }]);
+        let mut un_toks = vec![
+            tok("die", &["ART:SG", "ART:PL"]),
+            tok("katze", &["N:SG", "SENT_END"]),
+        ];
+        unify_dis.disambiguate(&mut un_toks);
+        assert_eq!(un_toks[0].tags, vec!["ART:SG"]);
+        assert_eq!(un_toks[1].tags, vec!["N:SG", "SENT_END"]);
+    }
+
+    #[test]
+    fn disambiguator_ignore_spelling_and_addchunk() {
+        use rlt_ir::{DisambigRule, TagAction};
+
+        let mut tokens = vec![
+            Token {
+                text: "ha".to_owned(),
+                span: Span { start: 0, end: 2 },
+                tags: vec!["V".to_owned()],
+                ..Default::default()
+            },
+            Token {
+                text: "cantado".to_owned(),
+                span: Span { start: 3, end: 10 },
+                tags: vec!["VMP".to_owned()],
+                ..Default::default()
+            },
+            Token {
+                text: "xyzzy".to_owned(),
+                span: Span { start: 11, end: 16 },
+                tags: vec!["X".to_owned()],
+                ..Default::default()
+            },
+        ];
+        let dis = Disambiguator::new(&[
+            DisambigRule {
+                id: "CHUNK".to_owned(),
+                pattern: vec![lit("ha"), lit("cantado")],
+                antipatterns: vec![],
+                action: TagAction::AddChunk {
+                    chunks: vec!["GV".to_owned(), "GV".to_owned()],
+                },
+            },
+            DisambigRule {
+                id: "IGN".to_owned(),
+                pattern: vec![lit("xyzzy")],
+                antipatterns: vec![],
+                action: TagAction::IgnoreSpelling,
+            },
+        ]);
+        dis.disambiguate(&mut tokens);
+        assert_eq!(tokens[0].chunks, Some(vec!["GV".to_owned()]));
+        assert_eq!(tokens[1].chunks, Some(vec!["GV".to_owned()]));
+        assert_eq!(tokens[2].chunks, Some(Vec::new()));
+        assert!(tokens[2].ignore_spelling);
+        assert!(!tokens[0].ignore_spelling);
     }
 
     #[test]
@@ -6804,6 +7693,7 @@ mod tests {
             lemmas: vec![],
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         };
         let sentence_start = |at: usize| Token {
             tags: vec!["SENT_START".to_owned()],
@@ -7588,6 +8478,7 @@ mod tests {
                     lemmas: vec![],
                     chunks: None,
                     immunized: false,
+                    ignore_spelling: false,
                 }
             })
             .collect();

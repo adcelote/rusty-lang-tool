@@ -603,6 +603,11 @@ impl LangConfig {
     pub fn disambiguation_xml_path(&self) -> String {
         format!("{}/disambiguation.xml", self.lt_resource_dir())
     }
+    /// Path of this language's `multiwords.txt` in the LT checkout.
+    #[must_use]
+    pub fn multiwords_txt_path(&self) -> String {
+        format!("{}/multiwords.txt", self.lt_resource_dir())
+    }
     /// The `languagetool-language-modules/<lt_module>/…/org/languagetool` sparse-checkout path.
     #[must_use]
     pub fn lt_sparse_path(&self) -> String {

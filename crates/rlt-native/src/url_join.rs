@@ -122,6 +122,7 @@ fn join_emails_run(run: Vec<Token>) -> Vec<Token> {
                     lemmas: Vec::new(),
                     chunks: None,
                     immunized: false,
+                    ignore_spelling: false,
                 });
                 char_pos = end_pos;
                 tok_idx = last_idx + 1;
@@ -244,6 +245,7 @@ fn flush_url(out: &mut Vec<Token>, run: &[Token], start: usize, end_exclusive: u
         lemmas: Vec::new(),
         chunks: None,
         immunized: false,
+        ignore_spelling: false,
     });
 }
 
@@ -292,6 +294,7 @@ mod tests {
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         }
     }
 

@@ -210,6 +210,9 @@ pub struct Token {
     /// `AnalyzedTokenReadings.immunize`): no grammar-rule pattern token matches it, and the spelling
     /// check and the compound rule pass over it.
     pub immunized: bool,
+    /// Whether a disambiguation `ignore_spelling` rule or multiword entry shielded this token from
+    /// L1 spell checking.
+    pub ignore_spelling: bool,
 }
 
 /// The result of running an [`Engine`] over a piece of text: the token graph downstream layers walk.

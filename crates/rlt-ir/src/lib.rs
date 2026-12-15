@@ -177,9 +177,10 @@ struct GrammarArtifact {
     chunks: ChunkTable,
 }
 
-/// The disambiguation artifact: the rules, and their tokens' chunk constraints kept apart.
+/// The disambiguation artifact: multiwords, XML rules, and their tokens' chunk constraints kept apart.
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct DisambigArtifact {
+    multiwords: Vec<MultiwordEntry>,
     rules: Vec<DisambigRule>,
     chunks: ChunkTable,
 }
@@ -899,9 +900,59 @@ pub struct DisambigRule {
     pub action: TagAction,
 }
 
+/// A single `<wd pos=… lemma=…>` reading in a disambiguation action (applied 1-to-1 per marked
+/// token when multiple `<wd>` children are present).
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Archive,
+    Serialize,
+    Deserialize,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct WdReading {
+    /// Target part-of-speech tag (`pos="…"`), if specified.
+    pub pos: Option<String>,
+    /// Target lemma (`lemma="…"`), if specified.
+    pub lemma: Option<String>,
+}
+
+/// An entry loaded from `multiwords.txt` for `MultiWordChunker`.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Archive,
+    Serialize,
+    Deserialize,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct MultiwordEntry {
+    /// Multi-token surface phrase (`status quo`, `time-lapse`, `Ahmed al-Sharaa`).
+    pub phrase: String,
+    /// Multiword POS tag assigned to constituent tokens.
+    pub postag: String,
+}
+
+/// Combined disambiguation data (`multiwords.txt` entries and ordered `disambiguation.xml` rules).
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct DisambigBundle {
+    /// `MultiWordChunker` lexicon entries (run before XML disambiguation rules).
+    pub multiwords: Vec<MultiwordEntry>,
+    /// Ordered `disambiguation.xml` rules.
+    pub rules: Vec<DisambigRule>,
+}
+
 /// What a matched [`DisambigRule`] does to the marked tokens. Operates on the token's flattened,
-/// deduplicated `tags`/`lemmas` lists (the engine models analyses as separate tag + lemma lists, not
-/// paired readings), which captures the disambiguation effect the L2 matcher keys on.
+/// deduplicated `tags`/`lemmas` lists (or per-token `<wd>` lists).
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[non_exhaustive]
@@ -913,12 +964,22 @@ pub enum TagAction {
         /// Lemmas to set (empty = leave the surface-derived lemmas).
         lemmas: Vec<String>,
     },
+    /// `action="replace"` with per-token `<wd>` elements applied 1-to-1 across the marked tokens.
+    ReplacePerToken {
+        /// Per-token readings matching the marked token span length.
+        readings: Vec<WdReading>,
+    },
     /// `action="add"`: add these as additional readings.
     Add {
         /// Postags to add.
         postags: Vec<String>,
         /// Lemmas to add.
         lemmas: Vec<String>,
+    },
+    /// `action="add"` with per-token `<wd>` elements applied 1-to-1 across the marked tokens.
+    AddPerToken {
+        /// Per-token readings matching the marked token span length.
+        readings: Vec<WdReading>,
     },
     /// `action="remove"`: drop readings whose postag (or lemma) matches one of these.
     Remove {
@@ -929,6 +990,11 @@ pub enum TagAction {
         /// Whether `postags` are regexes (`postag_regexp="yes"`).
         postag_regexp: bool,
     },
+    /// `action="remove"` with per-token `<wd>` elements applied 1-to-1 across the marked tokens.
+    RemovePerToken {
+        /// Per-token readings matching the marked token span length.
+        readings: Vec<WdReading>,
+    },
     /// `action="filter"`: keep only the postags matching one of these patterns.
     Filter {
         /// Postag patterns to keep (regex when `postag_regexp`).
@@ -936,11 +1002,21 @@ pub enum TagAction {
         /// Whether `postags` are regexes (`postag_regexp="yes"`).
         postag_regexp: bool,
     },
+    /// `action="filterall"`: filter every marked token against its matching pattern element's POS.
+    FilterAll,
+    /// `action="unify"`: retain only the readings participating in valid `<unify>` equivalence sets.
+    Unify,
     /// `action="immunize"`: mark the tokens so that no grammar-rule pattern token matches them and
     /// the spelling check passes over them (LT's `DisambiguationPatternRuleReplacer`, `IMMUNIZE`).
     Immunize,
-    /// `action="unify"/"filterall"/"ignore_spelling"`, `<match>` postag synthesis, or a `chunk_re`
-    /// token (no chunker) — recognized but not applied. The rule is kept (named) but inert.
+    /// `action="ignore_spelling"`: shield marked tokens from L1 spell checking.
+    IgnoreSpelling,
+    /// `action="addchunk"`: attach chunk tags 1-to-1 across the marked tokens.
+    AddChunk {
+        /// Per-token chunk tags matching the marked token span length.
+        chunks: Vec<String>,
+    },
+    /// `<match>` postag synthesis or unrecognized action — recognized but inert.
     Unsupported,
 }
 
@@ -952,6 +1028,39 @@ impl TagAction {
     }
 }
 
+/// Serialize `multiwords` and disambiguation `rules` together into one artifact with their tokens'
+/// chunk constraints in a side table (see [`TokenPat::chunk`]).
+///
+/// # Errors
+/// Returns an error if rkyv fails, or there are more than `u32::MAX` rules or tokens in a rule.
+pub fn serialize_disambig_bundle(
+    rules: &[DisambigRule],
+    multiwords: &[MultiwordEntry],
+) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error> {
+    let mut rules = rules.to_vec();
+    let chunks = take_chunks(&mut rules)?;
+    rkyv::to_bytes::<rkyv::rancor::Error>(&DisambigArtifact {
+        multiwords: multiwords.to_vec(),
+        rules,
+        chunks,
+    })
+}
+
+/// Deserialize [`DisambigBundle`] from an artifact [`serialize_disambig_bundle`] wrote.
+///
+/// # Errors
+/// Returns an error if `bytes` is not a valid disambiguation artifact, or a chunk constraint names a
+/// rule or token that does not exist.
+pub fn deserialize_disambig_bundle(bytes: &[u8]) -> Result<DisambigBundle, rkyv::rancor::Error> {
+    let DisambigArtifact {
+        multiwords,
+        mut rules,
+        chunks,
+    } = rkyv::from_bytes::<DisambigArtifact, rkyv::rancor::Error>(&align_bytes(bytes))?;
+    restore_chunks(&mut rules, chunks)?;
+    Ok(DisambigBundle { multiwords, rules })
+}
+
 /// Serialize disambiguation rules as the artifact [`deserialize_disambig`] reads, with their tokens'
 /// chunk constraints in a side table (see [`TokenPat::chunk`]).
 ///
@@ -960,9 +1069,7 @@ impl TagAction {
 pub fn serialize_disambig(
     rules: &[DisambigRule],
 ) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error> {
-    let mut rules = rules.to_vec();
-    let chunks = take_chunks(&mut rules)?;
-    rkyv::to_bytes::<rkyv::rancor::Error>(&DisambigArtifact { rules, chunks })
+    serialize_disambig_bundle(rules, &[])
 }
 
 /// Deserialize the rules of a disambiguation artifact [`serialize_disambig`] wrote.
@@ -971,10 +1078,7 @@ pub fn serialize_disambig(
 /// Returns an error if `bytes` is not a valid disambiguation artifact, or a chunk constraint names a
 /// rule or token that does not exist.
 pub fn deserialize_disambig(bytes: &[u8]) -> Result<Vec<DisambigRule>, rkyv::rancor::Error> {
-    let DisambigArtifact { mut rules, chunks } =
-        rkyv::from_bytes::<DisambigArtifact, rkyv::rancor::Error>(&align_bytes(bytes))?;
-    restore_chunks(&mut rules, chunks)?;
-    Ok(rules)
+    Ok(deserialize_disambig_bundle(bytes)?.rules)
 }
 
 #[cfg(test)]
@@ -1110,6 +1214,60 @@ mod tests {
                 Some("B-VP".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn disambig_bundle_round_trips_multiwords_chunks_and_actions() {
+        let tok = |tag: Option<&str>| TokenPat {
+            chunk: tag.map(|t| {
+                Box::new(ChunkPat {
+                    tag: t.to_owned(),
+                    regexp: false,
+                })
+            }),
+            ..Default::default()
+        };
+        let multiwords = vec![MultiwordEntry {
+            phrase: "status quo".to_owned(),
+            postag: "NN:UN".to_owned(),
+        }];
+        let rules = vec![
+            DisambigRule {
+                id: "R1".to_owned(),
+                pattern: vec![Construct::Token(tok(Some("B-NP")))],
+                antipatterns: vec![],
+                action: TagAction::ReplacePerToken {
+                    readings: vec![WdReading {
+                        pos: Some("NN".to_owned()),
+                        lemma: Some("x".to_owned()),
+                    }],
+                },
+            },
+            DisambigRule {
+                id: "R2".to_owned(),
+                pattern: vec![Construct::Token(tok(None))],
+                antipatterns: vec![],
+                action: TagAction::AddChunk {
+                    chunks: vec!["GV".to_owned()],
+                },
+            },
+        ];
+        let bytes = serialize_disambig_bundle(&rules, &multiwords).expect("serialize");
+        let bundle = deserialize_disambig_bundle(&bytes).expect("deserialize");
+        assert_eq!(bundle.multiwords, multiwords);
+        assert_eq!(bundle.rules.len(), 2);
+        assert!(matches!(
+            &bundle.rules[0].pattern[0],
+            Construct::Token(t) if t.chunk.as_ref().is_some_and(|c| c.tag == "B-NP" && !c.regexp)
+        ));
+        assert!(matches!(
+            &bundle.rules[0].action,
+            TagAction::ReplacePerToken { readings } if readings.len() == 1
+        ));
+        assert!(matches!(
+            &bundle.rules[1].action,
+            TagAction::AddChunk { chunks } if chunks == &["GV".to_owned()]
+        ));
     }
 
     fn sample_confusion() -> ConfusionModel {

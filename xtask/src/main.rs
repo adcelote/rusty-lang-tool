@@ -1374,20 +1374,27 @@ fn build_synth(cfg: &'static rlt_lang::LangConfig) -> Result<()> {
     Ok(())
 }
 
-/// Lower `cfg`'s `disambiguation.xml` into `resources/<lang>/disambig.rkyv`.
+/// Lower `cfg`'s `disambiguation.xml` (and optional `multiwords.txt`) into `resources/<lang>/disambig.rkyv`.
 fn build_disambig(cfg: &'static rlt_lang::LangConfig) -> Result<()> {
     std::fs::create_dir_all(cfg.resource_dir())?;
     let src = cfg.disambiguation_xml_path();
     if !Path::new(&src).exists() {
         bail!("missing {src} — run `cargo xtask fetch-lt` first");
     }
+    let mw = cfg.multiwords_txt_path();
+    let mw_opt = Path::new(&mw).exists().then_some(Path::new(&mw));
     let out = cfg.disambig_path();
-    let report = rlt_convert::convert_disambiguation(Path::new(&src), Path::new(&out))?;
+    let report = rlt_convert::convert_disambiguation_with_multiwords(
+        Path::new(&src),
+        mw_opt,
+        Path::new(&out),
+    )?;
     println!(
-        "wrote {out}: {} rules ({} applicable, {} unsupported)",
+        "wrote {out}: {} rules ({} applicable, {} unsupported, {} multiwords)",
         report.rules.len(),
         report.applicable,
         report.rules.len() - report.applicable,
+        report.multiwords,
     );
     Ok(())
 }

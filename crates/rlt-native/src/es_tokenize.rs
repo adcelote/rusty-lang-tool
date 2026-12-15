@@ -123,6 +123,7 @@ fn words_to_add(
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         });
         return;
     }
@@ -152,6 +153,7 @@ fn words_to_add(
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         });
         return;
     }
@@ -171,6 +173,7 @@ fn words_to_add(
                     lemmas: Vec::new(),
                     chunks: None,
                     immunized: false,
+                    ignore_spelling: false,
                 });
             }
             out.push(Token {
@@ -183,6 +186,7 @@ fn words_to_add(
                 lemmas: Vec::new(),
                 chunks: None,
                 immunized: false,
+                ignore_spelling: false,
             });
             piece = i + c.len_utf8();
         }
@@ -198,6 +202,7 @@ fn words_to_add(
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         });
     }
 }
@@ -242,6 +247,7 @@ pub(crate) fn tokenize(
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         });
     }
     if let Some(s) = word_start {

@@ -353,6 +353,7 @@ impl Lexicon for NativeLexicon {
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         };
         self.words.tag(&mut token, self.first_word_lowercase);
         token.tags

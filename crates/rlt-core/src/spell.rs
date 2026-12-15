@@ -43,9 +43,10 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
     let ascii_ok = ascii_mask(&alphabet);
     let mut diagnostics = Vec::new();
     for token in &analysis.tokens {
-        // LT's spellers pass over immunized tokens (`HunspellRule.java:469`,
+        // LT's spellers pass over immunized or ignore_spelling tokens (`HunspellRule.java:469`,
         // `MorfologikSpellerRule.java:270`, v6.8).
         if token.immunized
+            || token.ignore_spelling
             || !is_checkable_with_mask(&token.text, &alphabet, &ascii_ok)
             || engine.is_known(&token.text)
         {
@@ -433,5 +434,19 @@ mod tests {
             // Every candidate is valid UTF-8 (it's a String) and contains no replacement char.
             assert!(cands.iter().all(|c| !c.contains('\u{fffd}')));
         }
+    }
+
+    #[test]
+    fn skips_tokens_marked_ignore_spelling() {
+        let engine = FakeEngine {
+            lexicon: &["receive", "the", "message"],
+        };
+        let mut ignored = token("recieve");
+        ignored.ignore_spelling = true;
+        let analysis = Analysis {
+            tokens: vec![ignored, token("recieve")],
+        };
+        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled");
+        assert_eq!(diags.len(), 1);
     }
 }

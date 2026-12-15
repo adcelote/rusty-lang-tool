@@ -126,6 +126,7 @@ pub(crate) fn tokenize(
             lemmas: Vec::new(),
             chunks: None,
             immunized: false,
+            ignore_spelling: false,
         });
     };
     let mut word_start: Option<usize> = None;
