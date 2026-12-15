@@ -49,4 +49,28 @@ pub trait Lexicon: Send + Sync {
         let _ = (text, accepted);
         None
     }
+
+    /// Whether a single word is known in the lexicon (including morphology/compounds).
+    fn is_known(&self, word: &str) -> bool {
+        !self.word_tags(word).is_empty()
+    }
+
+    /// Whether every word-like token in `phrase` is known (multi-word suggestions).
+    fn is_known_phrase(&self, phrase: &str) -> bool {
+        phrase
+            .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-')
+            .filter(|w| w.chars().any(char::is_alphabetic))
+            .all(|w| self.is_known(w))
+    }
+
+    /// `(lemma, tag)` readings assigned to a single `word` by the language's tagger.
+    fn readings(&self, word: &str) -> Vec<(String, String)> {
+        let _ = word;
+        Vec::new()
+    }
+
+    /// Lower-case spell alphabet for edit-distance candidate generation.
+    fn spell_alphabet(&self) -> &'static str {
+        crate::spell::ASCII_ALPHABET
+    }
 }

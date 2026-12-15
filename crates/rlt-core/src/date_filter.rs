@@ -1,20 +1,16 @@
-//! LanguageTool's rule filters: the German and English date filters (`FutureDateFilter`,
-//! `DateCheckFilter`, `NewYearDateFilter`) and the English suggestion filters
-//! (see [`crate::suggestion_filter`]).
+//! LanguageTool's rule filters: the German, English, and Spanish date filters (`FutureDateFilter`,
+//! `DateCheckFilter`, `NewYearDateFilter`), the English suggestion/compound filters, and the
+//! post-render filters in [`crate::rule_filters`].
 //!
 //! A rule's `<filter class="…" args="…"/>` runs after its pattern matched and may reject the match
-//! or rewrite it. The date filters are ported from LT v6.8
+//! or rewrite it (either before template rendering in [`PreFilter`] or after rendering in
+//! [`PostFilter`]). The date filters are ported from LT v6.8
 //! (`languagetool-core/.../rules/AbstractFutureDateFilter.java`, `AbstractNewYearDateFilter.java`,
 //! `AbstractDateCheckWithSuggestionsFilter.java`, and
-//! `languagetool-language-modules/{de,en}/.../rules/{de,en}/{FutureDateFilter,NewYearDateFilter,DateCheckFilter,DateFilterHelper}.java`).
-//! The two languages differ only in their month and weekday tables, one message and how a day of
-//! the month is written back ([`Lang`]).
+//! `languagetool-language-modules/{de,en,es}/.../rules/{de,en,es}/{FutureDateFilter,NewYearDateFilter,DateCheckFilter,DateFilterHelper}.java`).
 //!
 //! The date they compare with comes from a [`Clock`](crate::Clock); see [`crate::clock`]. LT's
 //! test-only shortcut (`TestHackHelper.isJUnitTest`, a fixed 2014 date) is not reproduced.
-//!
-//! The date filters of the other languages (French, Spanish, Russian, Italian, Arabic have their
-//! own month and weekday tables) are not ported: a rule with such a filter is skipped.
 
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
@@ -23,10 +19,11 @@ use std::sync::Arc;
 
 use crate::find_suggestions::{FindSuggestionsArgs, Found};
 use crate::insert_comma::InsertComma;
+use crate::rule_filters::{PostFilter, PostFilterCtx, PostVerdict};
 use crate::spelling_filters::{self, SuppressMisspelled};
 use crate::{Lexicon, Span, Token};
 
-/// The filter classes this matcher implements.
+/// The pre-render filter classes this matcher implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     FutureDate,
@@ -48,11 +45,22 @@ enum Kind {
 enum Lang {
     De,
     En,
+    Es,
 }
 
-/// A rule's filter: its class and its `args`, as written.
+/// A rule's filter: either a pre-render filter or a post-render/lexicon filter.
 #[derive(Debug, Clone)]
-pub(crate) struct CompiledFilter {
+pub(crate) struct CompiledFilter(FilterInner);
+
+#[derive(Debug, Clone)]
+enum FilterInner {
+    Pre(PreFilter),
+    Post(PostFilter),
+}
+
+/// Pre-render filter state: its class, language, `args`, and optional compiled arguments.
+#[derive(Debug, Clone)]
+struct PreFilter {
     kind: Kind,
     lang: Lang,
     /// `key:value` pairs in order; a value `\N` refers to the Nth pattern element.
@@ -149,61 +157,110 @@ impl Matched<'_> {
 }
 
 impl CompiledFilter {
+    /// Whether `class` requires a [`Synthesizer`](crate::Synthesizer) to compile.
+    pub(crate) fn requires_synthesizer(class: &str) -> bool {
+        PostFilter::requires_synthesizer(class)
+    }
+
     /// The filter for a rule's `class` and `args`, or `None` if this matcher does not implement it.
-    pub(crate) fn compile(class: &str, args: &str) -> Option<Self> {
-        let (kind, lang) = match class {
-            "org.languagetool.rules.de.FutureDateFilter" => (Kind::FutureDate, Lang::De),
-            "org.languagetool.rules.de.DateCheckFilter" => (Kind::DateCheck, Lang::De),
-            "org.languagetool.rules.de.NewYearDateFilter" => (Kind::NewYear, Lang::De),
-            "org.languagetool.rules.en.FutureDateFilter" => (Kind::FutureDate, Lang::En),
-            "org.languagetool.rules.en.DateCheckFilter" => (Kind::DateCheck, Lang::En),
-            "org.languagetool.rules.en.NewYearDateFilter" => (Kind::NewYear, Lang::En),
-            "org.languagetool.rules.en.OrdinalSuffixFilter" => (Kind::OrdinalSuffix, Lang::En),
-            "org.languagetool.rules.en.AdverbFilter" => (Kind::Adverb, Lang::En),
-            "org.languagetool.rules.UnderlineSpacesFilter" => (Kind::UnderlineSpaces, Lang::En),
-            "org.languagetool.rules.en.FindSuggestionsFilter" => (Kind::FindSuggestions, Lang::En),
-            "org.languagetool.rules.de.InsertCommaFilter" => (Kind::InsertComma, Lang::De),
-            // Shared by en and de; no date tables are read, so the language does not matter.
-            "org.languagetool.rules.spelling.multitoken.MultitokenSpellerFilter" => {
-                (Kind::MultitokenSpeller, Lang::En)
-            }
-            "org.languagetool.rules.de.RemoveUnknownCompoundsFilter" => {
-                (Kind::RemoveUnknownCompounds, Lang::De)
-            }
-            "org.languagetool.rules.de.PotentialCompoundFilter" => {
-                (Kind::PotentialCompound, Lang::De)
-            }
-            "org.languagetool.rules.en.EnglishSuppressMisspelledSuggestionsFilter" => {
-                (Kind::SuppressMisspelled, Lang::En)
-            }
-            _ => return None,
-        };
-        let args = args
+    pub(crate) fn compile(class: &str, args: &str, synthesis: bool) -> Option<Self> {
+        let parsed = args
             .split_whitespace()
             .map(|a| a.split_once(':').map(|(k, v)| (k.to_owned(), v.to_owned())))
             .collect::<Option<Vec<_>>>()?;
-        let find_suggestions = match kind {
-            Kind::FindSuggestions => Some(FindSuggestionsArgs::compile(&args)?),
+        let pre = match class {
+            "org.languagetool.rules.de.FutureDateFilter" => Some((Kind::FutureDate, Lang::De)),
+            "org.languagetool.rules.de.DateCheckFilter" => Some((Kind::DateCheck, Lang::De)),
+            "org.languagetool.rules.de.NewYearDateFilter" => Some((Kind::NewYear, Lang::De)),
+            "org.languagetool.rules.en.FutureDateFilter" => Some((Kind::FutureDate, Lang::En)),
+            "org.languagetool.rules.en.DateCheckFilter" => Some((Kind::DateCheck, Lang::En)),
+            "org.languagetool.rules.en.NewYearDateFilter" => Some((Kind::NewYear, Lang::En)),
+            "org.languagetool.rules.es.DateCheckFilter" => Some((Kind::DateCheck, Lang::Es)),
+            "org.languagetool.rules.es.NewYearDateFilter" => Some((Kind::NewYear, Lang::Es)),
+            "org.languagetool.rules.en.OrdinalSuffixFilter" => {
+                Some((Kind::OrdinalSuffix, Lang::En))
+            }
+            "org.languagetool.rules.en.AdverbFilter" => Some((Kind::Adverb, Lang::En)),
+            "org.languagetool.rules.UnderlineSpacesFilter" => {
+                Some((Kind::UnderlineSpaces, Lang::En))
+            }
+            "org.languagetool.rules.en.FindSuggestionsFilter" => {
+                Some((Kind::FindSuggestions, Lang::En))
+            }
+            "org.languagetool.rules.de.InsertCommaFilter" => Some((Kind::InsertComma, Lang::De)),
+            // Shared by en and de; no date tables are read, so the language does not matter.
+            "org.languagetool.rules.spelling.multitoken.MultitokenSpellerFilter" => {
+                Some((Kind::MultitokenSpeller, Lang::En))
+            }
+            "org.languagetool.rules.de.RemoveUnknownCompoundsFilter" => {
+                Some((Kind::RemoveUnknownCompounds, Lang::De))
+            }
+            "org.languagetool.rules.de.PotentialCompoundFilter" => {
+                Some((Kind::PotentialCompound, Lang::De))
+            }
+            "org.languagetool.rules.en.EnglishSuppressMisspelledSuggestionsFilter" => {
+                Some((Kind::SuppressMisspelled, Lang::En))
+            }
             _ => None,
         };
-        // `suppressMatch` is required (`getRequired`, line 47); `SuppressPostag` (line 48) needs a
-        // tagger over the suggestions and is not ported, so a rule that sets it is skipped.
-        if kind == Kind::SuppressMisspelled
-            && (!args.iter().any(|(k, _)| k == "suppressMatch")
-                || args.iter().any(|(k, _)| k == "SuppressPostag"))
-        {
-            return None;
+        if let Some((kind, lang)) = pre {
+            let find_suggestions = match kind {
+                Kind::FindSuggestions => Some(FindSuggestionsArgs::compile(&parsed)?),
+                _ => None,
+            };
+            // `suppressMatch` is required (`getRequired`, line 47); `SuppressPostag` (line 48)
+            // needs a tagger over the suggestions and is not ported, so a rule that sets it is
+            // skipped.
+            if kind == Kind::SuppressMisspelled
+                && (!parsed.iter().any(|(k, _)| k == "suppressMatch")
+                    || parsed.iter().any(|(k, _)| k == "SuppressPostag"))
+            {
+                return None;
+            }
+            return Some(Self(FilterInner::Pre(PreFilter {
+                kind,
+                lang,
+                args: parsed,
+                find_suggestions,
+            })));
         }
-        Some(Self {
-            kind,
-            lang,
-            args,
-            find_suggestions,
-        })
+        Some(Self(FilterInner::Post(PostFilter::compile(
+            class, &parsed, synthesis,
+        )?)))
     }
 
     /// Whether the filter builds the suggestions itself, so that a rule without any can run.
     pub(crate) fn supplies_suggestions(&self) -> bool {
+        match &self.0 {
+            FilterInner::Pre(pre) => pre.supplies_suggestions(),
+            FilterInner::Post(post) => post.supplies_suggestions(),
+        }
+    }
+
+    /// Run the pre-render filter on a match; post-render filters are deferred until after template rendering.
+    pub(crate) fn evaluate(&self, m: &Matched<'_>) -> Verdict {
+        match &self.0 {
+            FilterInner::Pre(pre) => pre.evaluate(m),
+            FilterInner::Post(_) => Verdict::Keep(Vec::new()),
+        }
+    }
+
+    /// Whether this filter runs in the post-render phase rather than pre-render.
+    pub(crate) fn is_post_render(&self) -> bool {
+        matches!(self.0, FilterInner::Post(_))
+    }
+
+    /// Evaluate the post-render stage of this filter, if it is a post-render filter.
+    pub(crate) fn evaluate_post(&self, ctx: PostFilterCtx<'_>) -> Option<PostVerdict> {
+        match &self.0 {
+            FilterInner::Post(post) => Some(post.evaluate(ctx)),
+            FilterInner::Pre(_) => None,
+        }
+    }
+}
+
+impl PreFilter {
+    fn supplies_suggestions(&self) -> bool {
         matches!(
             self.kind,
             Kind::DateCheck
@@ -214,8 +271,7 @@ impl CompiledFilter {
         )
     }
 
-    /// Run the filter on a match.
-    pub(crate) fn evaluate(&self, m: &Matched<'_>) -> Verdict {
+    fn evaluate(&self, m: &Matched<'_>) -> Verdict {
         let result = match self.kind {
             Kind::FutureDate => self.future_date(m),
             Kind::NewYear => self.new_year(m),
@@ -601,6 +657,17 @@ impl Lang {
                     ("sa", Weekday::Saturday),
                 ],
             ),
+            // es `DateFilterHelper.getDayOfWeek(String)`
+            Self::Es => match day.as_str() {
+                "do" | "domingo" => Some(Weekday::Sunday),
+                "lu" | "lunes" => Some(Weekday::Monday),
+                "ma" | "martes" => Some(Weekday::Tuesday),
+                "mi" | "miércoles" => Some(Weekday::Wednesday),
+                "ju" | "jueves" => Some(Weekday::Thursday),
+                "vi" | "viernes" => Some(Weekday::Friday),
+                "sa" | "sábado" => Some(Weekday::Saturday),
+                _ => None,
+            },
         }
     }
 
@@ -644,6 +711,36 @@ impl Lang {
                     ("dec", 12),
                 ],
             ),
+            // es `DateFilterHelper.getMonth`
+            Self::Es => {
+                if mon.starts_with("en") {
+                    Some(1)
+                } else if mon.starts_with("fe") {
+                    Some(2)
+                } else if mon.starts_with("mar") || mon.starts_with("mzo") {
+                    Some(3)
+                } else if mon.starts_with("ab") {
+                    Some(4)
+                } else if mon.starts_with("may") || mon.starts_with("my") {
+                    Some(5)
+                } else if mon.starts_with("jun") || mon == "jn" {
+                    Some(6)
+                } else if mon.starts_with("jul") || mon == "jl" {
+                    Some(7)
+                } else if mon.starts_with("ag") {
+                    Some(8)
+                } else if mon.starts_with("se") {
+                    Some(9)
+                } else if mon.starts_with("oc") {
+                    Some(10)
+                } else if mon.starts_with("no") {
+                    Some(11)
+                } else if mon.starts_with("di") {
+                    Some(12)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -664,6 +761,13 @@ impl Lang {
             (Self::En, Weekday::Thursday) => "Thursday",
             (Self::En, Weekday::Friday) => "Friday",
             (Self::En, Weekday::Saturday) => "Saturday",
+            (Self::Es, Weekday::Sunday) => "domingo",
+            (Self::Es, Weekday::Monday) => "lunes",
+            (Self::Es, Weekday::Tuesday) => "martes",
+            (Self::Es, Weekday::Wednesday) => "miércoles",
+            (Self::Es, Weekday::Thursday) => "jueves",
+            (Self::Es, Weekday::Friday) => "viernes",
+            (Self::Es, Weekday::Saturday) => "sábado",
         }
     }
 
@@ -675,6 +779,9 @@ impl Lang {
             }
             // en `DateCheckFilter.java:42`.
             Self::En => format!("This date is wrong. Did you mean \"{year}\"?"),
+            Self::Es => {
+                format!("Este fecha no es correcta. ¿Se refería al año \"{year}\"?")
+            }
         }
     }
 
@@ -682,18 +789,18 @@ impl Lang {
     /// the ordinal suffix unless `original` is numeric (en `DateCheckFilter.java:63-80`).
     fn day_like_original(self, day: i64, original: &str) -> String {
         match self {
-            Self::De => day.to_string(),
+            Self::De | Self::Es => day.to_string(),
             Self::En if is_numeric(original) => day.to_string(),
             Self::En => format!("{day}{}", ordinal_suffix(day)),
         }
     }
 
-    /// `adjustSuggestion`: the German "So." versus "Sonntag" take different commas; English
-    /// leaves the suggestion as it is.
+    /// `adjustSuggestion`: the German "So." versus "Sonntag" take different commas; English and
+    /// Spanish leave the suggestion as it is.
     fn adjust_suggestion(self, sugg: String) -> String {
         match self {
             Self::De => adjust_german_suggestion(&sugg),
-            Self::En => sugg,
+            Self::En | Self::Es => sugg,
         }
     }
 }

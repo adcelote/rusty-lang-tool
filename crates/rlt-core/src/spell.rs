@@ -200,7 +200,7 @@ fn for_each_edit1(word: &str, alphabet: &[char], mut f: impl FnMut(&str)) {
 
 /// All strings one edit (delete / transpose / replace / insert from `alphabet`) away from `word`.
 /// Operates on `char`s so it is correct — and panic-free — for multibyte scripts.
-fn edits1(word: &str, alphabet: &[char]) -> BTreeSet<String> {
+pub(crate) fn edits1(word: &str, alphabet: &[char]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for_each_edit1(word, alphabet, |cand| {
         out.insert(cand.to_owned());

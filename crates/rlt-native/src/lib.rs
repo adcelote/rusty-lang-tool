@@ -79,6 +79,7 @@ pub struct NativeEngine {
     /// Add the lower-case form's analyses to the sentence-initial word (German).
     sentence_start_lowercase: bool,
     word_tokenizer: WordTokenizer,
+    spell_alphabet: &'static str,
 }
 
 impl NativeEngine {
@@ -101,6 +102,7 @@ impl NativeEngine {
             elision: &[],
             sentence_start_lowercase: false,
             word_tokenizer: WordTokenizer::Generic,
+            spell_alphabet: rlt_lang::EN.spell.alphabet,
         }
     }
 
@@ -186,6 +188,7 @@ impl NativeEngine {
                 first_word_lowercase: self.sentence_start_lowercase,
                 pos_dict,
                 spelling,
+                spell_alphabet: self.spell_alphabet,
             },
         )
     }
@@ -228,6 +231,7 @@ impl NativeEngine {
             elision: cfg.elision,
             sentence_start_lowercase: cfg.sentence_start_lowercase,
             word_tokenizer: cfg.word_tokenizer,
+            spell_alphabet: cfg.spell.alphabet,
         })
     }
 
@@ -470,6 +474,7 @@ pub fn english_lexicon(tagger: &[u8]) -> Result<NativeLexicon, NativeError> {
             first_word_lowercase: en.sentence_start_lowercase,
             pos_dict: None,
             spelling: None,
+            spell_alphabet: en.spell.alphabet,
         },
     ))
 }

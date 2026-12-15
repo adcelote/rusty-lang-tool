@@ -29,6 +29,7 @@ use crate::clock::Clock;
 use crate::date_filter::{CompiledFilter, Matched, Rewrite, Verdict};
 use crate::disambig_filter::{DisambigFilter, FilterLexicons};
 use crate::lookaround::{Groups, TextRegex};
+use crate::rule_filters::{PostFilterCtx, PostVerdict};
 use crate::synth::CompiledSynth;
 use crate::{
     Analysis, Diagnostic, GrammarChecker, Lexicon, Source, Span, Suggestion, Synthesizer, Token,
@@ -716,8 +717,7 @@ impl IrMatcher {
                 return;
             }
             let verdict = match &rule.filter {
-                None => Verdict::Keep(Vec::new()),
-                Some(f) => {
+                Some(f) if !f.is_post_render() => {
                     let marker =
                         marker_token_range(rule.marker, &bufs.scratch.captures, start, end);
                     f.evaluate(&Matched {
@@ -735,6 +735,7 @@ impl IrMatcher {
                             .unwrap_or_default(),
                     })
                 }
+                _ => Verdict::Keep(Vec::new()),
             };
             if matches!(verdict, Verdict::Reject) {
                 return;
@@ -743,10 +744,12 @@ impl IrMatcher {
                 rule,
                 ctx.text,
                 ctx.tokens,
+                ctx.sentence.clone(),
                 start,
                 end,
                 &bufs.scratch.captures,
                 synth,
+                self.lexicon.as_deref(),
                 verdict,
             ) {
                 out.push((rule.order, d));
@@ -1859,7 +1862,10 @@ fn compile_rule(r: &Rule, synthesis: bool) -> Option<CompiledRule> {
     let mut filter = None;
     for c in &r.pattern {
         if let Construct::Opaque { class, args } = c {
-            filter = Some(CompiledFilter::compile(class, args)?);
+            if CompiledFilter::requires_synthesizer(class) && !synthesis {
+                return None;
+            }
+            filter = Some(CompiledFilter::compile(class, args, synthesis)?);
         }
     }
     // Compile suggestions up front (pre-compiling regex transforms); a rule with no renderable
@@ -4470,10 +4476,12 @@ fn render(
     rule: &CompiledRule,
     text: &str,
     tokens: &[Token],
+    sentence: std::ops::Range<usize>,
     start: usize,
     end: usize,
     captures: &[Option<(usize, usize)>],
     synthesizer: Option<&dyn Synthesizer>,
+    lexicon: Option<&dyn Lexicon>,
     verdict: Verdict,
 ) -> Option<Diagnostic> {
     let (mtok_start, mtok_end) = marker_token_range(rule.marker, captures, start, end)?;
@@ -4535,21 +4543,71 @@ fn render(
             t.as_ref().is_some_and(CompiledSuggestion::deletes),
         )
     }));
-    let (span, suggestions) = match &verdict {
+    let (mut span, mut suggestions) = match &verdict {
         Verdict::Rewrite(edit) => rewrite(edit, text, span, suggestions),
         _ => (span, suggestions),
     };
-    if suggestions.is_empty() {
+    let mut msg = message(subst);
+    let mut allow_empty = false;
+    if let Some(f) = rule.filter.as_ref().filter(|f| f.is_post_render()) {
+        let lasts = last_tokens(captures);
+        let outcome = apply_post_filter(
+            rule,
+            f,
+            PostFilterCtx {
+                text,
+                tokens,
+                sentence_start: sentence.start,
+                sentence_end: sentence.end,
+                match_start: start,
+                match_end: end,
+                lasts: &lasts,
+                span,
+                message: msg,
+                suggestions: suggestions.into_iter().map(|s| s.replacement).collect(),
+                synthesizer,
+                lexicon,
+            },
+        )?;
+        span = outcome.0;
+        msg = outcome.1;
+        suggestions = outcome.2;
+        allow_empty = outcome.3;
+    }
+    if suggestions.is_empty() && !allow_empty {
         return None;
     }
     Some(Diagnostic {
         span,
         code: rule.id.clone(),
-        message: message(subst),
+        message: msg,
         suggestions,
         source: Source::Grammar,
         priority: rule.priority,
     })
+}
+
+fn apply_post_filter(
+    rule: &CompiledRule,
+    filter: &CompiledFilter,
+    ctx: PostFilterCtx<'_>,
+) -> Option<(Span, String, Vec<Suggestion>, bool)> {
+    match filter.evaluate_post(ctx)? {
+        PostVerdict::Reject => None,
+        PostVerdict::Keep {
+            span,
+            message,
+            suggestions,
+            allow_empty_suggestions,
+        } => {
+            let deletes = rule
+                .suggestions
+                .iter()
+                .any(|s| s.as_ref().is_some_and(CompiledSuggestion::deletes));
+            let deduped = dedup_suggestions(std::iter::once((suggestions.as_slice(), deletes)));
+            Some((span, message, deduped, allow_empty_suggestions))
+        }
+    }
 }
 
 /// Apply a filter's [`Rewrite`] to a rendered match; the message is not touched, as in LT.
@@ -8795,6 +8853,63 @@ mod tests {
             found[0].message,
             "This date is wrong. Did you mean \"2014\"?"
         );
+    }
+
+    #[test]
+    fn spanish_date_check_and_new_year_filters() {
+        const ES: &str = "org.languagetool.rules.es";
+        let es_weekday_rule = filtered_in(
+            ES,
+            "DateCheckFilter",
+            "year:7 month:5 day:3 weekDay:1",
+            vec![
+                re_token("lunes|martes|miércoles|jueves|viernes|sábado|domingo"),
+                lit(","),
+                re_token(r"\d\d?"),
+                lit("de"),
+                re_token(
+                    "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre",
+                ),
+                lit("de"),
+                re_token(r"\d\d\d\d"),
+            ],
+            r"La fecha \3 de \5 de \7 no corresponde a {day}, sino a {realDay}.",
+            vec![],
+        );
+        let matcher = IrMatcher::new(&[es_weekday_rule]).with_clock(on(2014, 6, 1));
+        let found = weekday_hits(&matcher, "martes, 7 de octubre de 2013");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(texts(&found), ["2014"]);
+        assert_eq!(
+            found[0].message,
+            "Este fecha no es correcta. ¿Se refería al año \"2014\"?"
+        );
+
+        let wrong_day = weekday_hits(&matcher, "lunes, 7 de octubre de 2014");
+        assert_eq!(texts(&wrong_day), ["martes, 7", "lunes, 6"]);
+        assert_eq!(weekday_hits(&matcher, "martes, 7 de octubre de 2014"), []);
+
+        let es_new_year = filtered_in(
+            ES,
+            "NewYearDateFilter",
+            r"year:\5 month:\3 day:\1",
+            vec![
+                re_token(r"\d\d?"),
+                lit("de"),
+                re_token("enero|febrero|diciembre"),
+                lit("de"),
+                re_token(r"\d\d\d\d"),
+            ],
+            "¿Quería decir {realYear}?",
+            vec![
+                token_part(1),
+                SugPart::Text(" de ".to_owned()),
+                token_part(3),
+            ],
+        );
+        let jan = IrMatcher::new(&[es_new_year]).with_clock(on(2026, 1, 10));
+        assert_eq!(weekday_hits(&jan, "5 de enero de 2025").len(), 1);
+        assert_eq!(weekday_hits(&jan, "5 de diciembre de 2025"), []);
     }
 
     #[test]

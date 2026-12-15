@@ -27,6 +27,7 @@ mod lookaround;
 mod matcher;
 pub mod overlap;
 mod regex_cache;
+mod rule_filters;
 mod spell;
 mod spelling_filters;
 pub mod string_tools;

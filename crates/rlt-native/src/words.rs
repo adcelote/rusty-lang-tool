@@ -264,6 +264,92 @@ impl WordAnalyzer {
             Cow::Borrowed(surface)
         }
     }
+
+    /// All `(lemma, tag)` pairs assigned to `word` by this analyzer's word tagger.
+    pub(crate) fn readings(&self, word: &str, add_lowercase: bool) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        match self.word_tagger {
+            WordTagger::English => {
+                let key = self.lookup_key(word).into_owned();
+                en_tagger_lookups(&key, |k| push_exact_readings(&self.tagger, k, &mut out));
+            }
+            WordTagger::German => {
+                let mut any = push_exact_readings(&self.tagger, word, &mut out);
+                let lower = word.to_lowercase();
+                if add_lowercase && lower != word {
+                    any |= push_exact_readings(&self.tagger, &lower, &mut out);
+                }
+                if !any && case::is_all_uppercase(word) && word.chars().any(char::is_alphabetic) {
+                    any = push_exact_readings(&self.tagger, &capitalize_first(&lower), &mut out);
+                    if !any {
+                        push_exact_readings(&self.tagger, &lower, &mut out);
+                    }
+                }
+            }
+            WordTagger::Spanish => {
+                let key = self.lookup_key(word).into_owned();
+                let mut any = push_exact_readings(&self.tagger, &key, &mut out);
+                let lower = key.to_lowercase();
+                let is_mixed = case::is_mixed_case(&key);
+                if lower != key && !is_mixed {
+                    any |= push_exact_readings(&self.tagger, &lower, &mut out);
+                }
+                if case::is_all_uppercase(&key) {
+                    any |= push_exact_readings(&self.tagger, &capitalize_first(&lower), &mut out);
+                }
+                if !any && !is_mixed {
+                    for (tag, lemma) in self.es_additional_tags(&key) {
+                        push_reading(&mut out, lemma, tag);
+                    }
+                }
+            }
+            WordTagger::Lookup => {
+                let key = self.lookup_key(word);
+                if let Some(analyses) = self.tagger.analyses(&key) {
+                    for wd in analyses {
+                        push_reading(&mut out, wd.lemma, wd.tag);
+                    }
+                }
+                if add_lowercase {
+                    let lower = key.to_lowercase();
+                    if lower != *key {
+                        if let Some(analyses) = self.tagger.analyses(&lower) {
+                            for wd in analyses {
+                                push_reading(&mut out, wd.lemma, wd.tag);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Some(rules) = self.compounds {
+                if let Some(analyses) = compound::analyze_compound(word, &self.tagger, rules)
+                    .or_else(|| compound::analyze_hyphenated(word, &self.tagger, rules))
+                {
+                    for wd in analyses {
+                        push_reading(&mut out, wd.lemma, wd.tag);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn push_reading(out: &mut Vec<(String, String)>, lemma: String, tag: String) {
+    if !out.iter().any(|(l, t)| l == &lemma && t == &tag) {
+        out.push((lemma, tag));
+    }
+}
+
+fn push_exact_readings(tagger: &Tagger, key: &str, out: &mut Vec<(String, String)>) -> bool {
+    let analyses = tagger.analyses_exact(key);
+    let any = !analyses.is_empty();
+    for wd in analyses {
+        push_reading(out, wd.lemma, wd.tag);
+    }
+    any
 }
 
 /// The dictionary lookups of LT's `EnglishTagger.tag` (v6.8, `EnglishTagger.java` lines 58-89), in
@@ -317,6 +403,8 @@ pub struct NativeLexicon {
     pos_dict: Option<Dictionary>,
     /// The language's spelling rule and multi-word speller.
     spelling: Option<Arc<LtSpelling>>,
+    /// Lower-case spell alphabet for edit-distance candidate generation.
+    spell_alphabet: &'static str,
 }
 
 /// What [`NativeLexicon`] holds besides the engine's own word analysis.
@@ -326,6 +414,7 @@ pub(crate) struct LexiconParts {
     pub(crate) first_word_lowercase: bool,
     pub(crate) pos_dict: Option<Dictionary>,
     pub(crate) spelling: Option<Arc<LtSpelling>>,
+    pub(crate) spell_alphabet: &'static str,
 }
 
 impl NativeLexicon {
@@ -337,6 +426,7 @@ impl NativeLexicon {
             first_word_lowercase: parts.first_word_lowercase,
             pos_dict: parts.pos_dict,
             spelling: parts.spelling,
+            spell_alphabet: parts.spell_alphabet,
         }
     }
 }
@@ -357,6 +447,46 @@ impl Lexicon for NativeLexicon {
         };
         self.words.tag(&mut token, self.first_word_lowercase);
         token.tags
+    }
+
+    fn is_known(&self, word: &str) -> bool {
+        self.words.is_known(word)
+            || (self.words.word_tagger == WordTagger::English && self.words.en_is_tagged(word))
+            || (self.words.word_tagger == WordTagger::Spanish && self.words.es_is_tagged(word))
+    }
+
+    fn is_known_phrase(&self, phrase: &str) -> bool {
+        let mut tokens = Vec::new();
+        crate::tokenize_words(
+            self.word_tokenizer,
+            self.elision,
+            &self.words,
+            phrase,
+            0,
+            &mut tokens,
+        );
+        tokens
+            .into_iter()
+            .filter(|tok| tok.text.chars().any(char::is_alphabetic))
+            .all(|tok| {
+                Lexicon::is_known(self, &tok.text)
+                    || (tok.text.contains('-')
+                        && tok
+                            .text
+                            .split('-')
+                            .filter(|part| {
+                                !part.is_empty() && part.chars().any(char::is_alphabetic)
+                            })
+                            .all(|part| Lexicon::is_known(self, part)))
+            })
+    }
+
+    fn readings(&self, word: &str) -> Vec<(String, String)> {
+        self.words.readings(word, self.first_word_lowercase)
+    }
+
+    fn spell_alphabet(&self) -> &'static str {
+        self.spell_alphabet
     }
 
     /// LT's `FindSuggestionsFilter` keeps one `MorfologikSpeller` with edit distance 1 (its
