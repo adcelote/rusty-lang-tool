@@ -83,6 +83,10 @@ pub enum SugPart {
         /// the matched token's surface while still taking case (e.g. `case_conversion="preserve"`)
         /// from token `no` (LT `MatchState.java`).
         text: Option<String>,
+        /// The enclosing `<message>` or `<suggestion>` sets `suppress_misspelled="yes"`
+        /// (`Match.checksSpelling` in LT `PatternRuleHandler` / `MatchState.toFinalString`): drop
+        /// this suggestion if the rendered candidate word has no POS tag.
+        suppress_misspelled: bool,
     },
     /// `<match no="N" postag="…">`: inflected forms generated from the lemma(s) of the Nth matched
     /// token (or from `lemma`) and a target POS tag, by the language's synthesizer.

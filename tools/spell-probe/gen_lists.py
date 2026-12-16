@@ -109,6 +109,9 @@ lists = [(own, e) for e in jar_entries(own, f"{RESOURCE}{LANG}/hunspell/", ".txt
 lists.append(("languagetool-core-", f"{RESOURCE}spelling_global.txt"))
 if LANG == "en":
     lists.append((own, f"{RESOURCE}en/multiwords.txt"))
+elif LANG == "es":
+    lists.append((own, f"{RESOURCE}es/multiwords.txt"))
+    lists.append((own, f"{RESOURCE}es/hyphenated_words.txt"))
 else:
     lists.append((own, f"{RESOURCE}de/multitoken-suggest.txt"))
 for jar, entry in lists:
@@ -116,7 +119,7 @@ for jar, entry in lists:
     for l in rng.sample(lines, min(1500, len(lines))):
         base = l.split("#")[0].strip()
         add(base)
-        form = re.split(r"[/\t]", base)[0].strip()
+        form = re.split(r"[/\t;]", base)[0].strip()
         add(form)
         if form:
             add(edit(form))
@@ -148,7 +151,7 @@ def addp(p: str) -> None:
 
 
 text = GRAMMAR.read_text(encoding="utf-8")
-prefix = "EN" if LANG == "en" else "DE"
+prefix = LANG.upper()
 for m in re.finditer(r'<rulegroup id="' + prefix + r'_MULTITOKEN_SPELLING_[A-Z]+".*?</rulegroup>', text, re.S):
     body = re.sub(r"<!--.*?-->", "", m.group(0), flags=re.S)
     for ex in re.finditer(r"<marker>(.*?)</marker>", body, re.S):
@@ -161,7 +164,7 @@ for _ in range(400):
     i = rng.randrange(len(s) - n + 1)
     addp(" ".join(s[i : i + n]))
 multi = [
-    re.split(r"[/\t]", l.split("#")[0].strip())[0].strip()
+    re.split(r"[/\t;]", l.split("#")[0].strip())[0].strip()
     for jar, entry in lists
     for l in jar_text(jar, entry)
     if " " in l.split("#")[0].strip() and not l.startswith("#")

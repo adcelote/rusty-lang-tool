@@ -121,7 +121,7 @@ coverage lang="de" *args:
 docs-metrics *args:
     cargo run -q --release -p xtask -- docs-metrics {{ args }}
 
-# Build the rlt-spell artifact (resources/<lang>/spell.rkyv; en or de; needs the coverage runtime)
+# Build the rlt-spell artifact (resources/<lang>/spell.rkyv; en, de or es; needs the coverage runtime)
 build-spell lang="de":
     cargo run --release -p xtask -- build-spell --lang {{lang}}
 

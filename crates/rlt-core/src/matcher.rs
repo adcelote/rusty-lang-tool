@@ -108,10 +108,7 @@ impl std::hash::Hasher for FxHasher {
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 type FxHashSet<T> = HashSet<T, FxBuildHasher>;
 
-/// Most failure marks one match attempt may keep (16 MB of `u32`).
-const MAX_MEMO_SLOTS: usize = 1 << 22;
-
-/// Cap for unbounded (`skip="-1"` / `max="-1"`) quantifiers, to bound backtracking.
+/// Cap for unbounded (`skip="-1"` / `max="-1"`) quantifiers and antipattern reach.
 const UNBOUNDED_CAP: usize = 64;
 
 pub mod compound_rule;
@@ -642,12 +639,18 @@ impl IrMatcher {
                     self.regexp_rules[self.regexp_set_indices[set_idx]].diagnostics(
                         text,
                         &sent_starts,
+                        self.lexicon.as_deref(),
                         &mut out,
                     );
                 }
             }
             for &rr_idx in &self.regexp_fallback_indices {
-                self.regexp_rules[rr_idx].diagnostics(text, &sent_starts, &mut out);
+                self.regexp_rules[rr_idx].diagnostics(
+                    text,
+                    &sent_starts,
+                    self.lexicon.as_deref(),
+                    &mut out,
+                );
             }
         }
         // LT runs its Java rules before the XML ones (order 0; XML rules count from 1).
@@ -703,7 +706,7 @@ impl IrMatcher {
             }
         }
         let skip_first = self.first_group[ri].is_some();
-        let matched = if rule.is_fixed_linear {
+        let Some(end) = (if rule.is_fixed_linear {
             match_fixed_linear(
                 &rule.elements,
                 ctx.tokens,
@@ -714,70 +717,88 @@ impl IrMatcher {
                 &mut bufs.scratch.captures,
             )
         } else {
-            bufs.scratch.reset(&rule.elements, ctx.tokens, start);
+            bufs.scratch.reset(rule.elements.len());
             bufs.scratch.skip_immunized = true;
             match_elements_inner(
                 &rule.elements,
-                0,
                 ctx.tokens,
                 start,
                 &mut bufs.scratch,
                 synth,
                 skip_first,
             )
+        }) else {
+            return;
         };
-        if let Some(end) = matched {
-            if !unifications_hold(
-                &rule.unifications,
-                &rule.elements,
-                ctx.tokens,
-                &bufs.scratch.captures,
-                synth,
-            ) {
-                return;
-            }
-            if suppressed(rule, ctx.tokens, start, end, synth, &mut bufs.anti_scratch) {
-                return;
-            }
-            let verdict = match &rule.filter {
-                Some(f) if !f.is_post_render() => {
-                    let marker =
-                        marker_token_range(rule.marker, &bufs.scratch.captures, start, end);
-                    f.evaluate(&Matched {
-                        tokens: ctx.tokens,
-                        lasts: last_tokens(&bufs.scratch.captures),
-                        today: self.clock.as_ref().and_then(|c| c.today()),
-                        lexicon: self.lexicon.as_ref(),
-                        range: start..end,
-                        marker_start: marker.map_or(start, |(s, _)| s),
-                        underlined: marker
-                            .and_then(|(s, e)| {
-                                ctx.text
-                                    .get(ctx.tokens[s].span.start..ctx.tokens[e - 1].span.end)
-                            })
-                            .unwrap_or_default(),
-                    })
-                }
-                _ => Verdict::Keep(Vec::new()),
-            };
-            if matches!(verdict, Verdict::Reject) {
-                return;
-            }
-            if let Some(d) = render(
-                rule,
-                ctx.text,
-                ctx.tokens,
-                ctx.sentence.clone(),
-                start,
-                end,
-                &bufs.scratch.captures,
-                synth,
-                self.lexicon.as_deref(),
-                verdict,
-            ) {
-                out.push((rule.order, d));
-            }
+        if !unifications_hold(
+            &rule.unifications,
+            &rule.elements,
+            ctx.tokens,
+            &bufs.scratch.captures,
+            synth,
+        ) {
+            return;
         }
+        if suppressed(
+            rule,
+            ctx.tokens,
+            start,
+            end,
+            &bufs.scratch.captures,
+            synth,
+            &mut bufs.anti_scratch,
+        ) {
+            return;
+        }
+        let verdict = self.pre_filter_verdict(rule, ctx, start, end, &bufs.scratch.captures);
+        if matches!(verdict, Verdict::Reject) {
+            return;
+        }
+        if let Some(d) = render(
+            rule,
+            ctx.text,
+            ctx.tokens,
+            ctx.sentence.clone(),
+            start,
+            end,
+            &bufs.scratch.captures,
+            synth,
+            self.lexicon.as_deref(),
+            verdict,
+        ) {
+            out.push((rule.order, d));
+        }
+    }
+
+    fn pre_filter_verdict(
+        &self,
+        rule: &CompiledRule,
+        ctx: &SentenceCtx<'_, '_>,
+        start: usize,
+        end: usize,
+        captures: &[Option<(usize, usize)>],
+    ) -> Verdict {
+        let Some(f) = &rule.filter else {
+            return Verdict::Keep(Vec::new());
+        };
+        if f.is_post_render() {
+            return Verdict::Keep(Vec::new());
+        }
+        let marker = marker_token_range(rule.marker, captures, start, end);
+        f.evaluate(&Matched {
+            tokens: ctx.tokens,
+            lasts: last_tokens(captures),
+            today: self.clock.as_ref().and_then(|c| c.today()),
+            lexicon: self.lexicon.as_ref(),
+            range: start..end,
+            marker_start: marker.map_or(start, |(s, _)| s),
+            underlined: marker
+                .and_then(|(s, e)| {
+                    ctx.text
+                        .get(ctx.tokens[s].span.start..ctx.tokens[e - 1].span.end)
+                })
+                .unwrap_or_default(),
+        })
     }
 
     fn push_general_list(
@@ -1266,6 +1287,7 @@ enum CompiledPart {
         case: Case,
         regex: Option<(TextRegex, String)>,
         text: Option<String>,
+        suppress_misspelled: bool,
     },
     /// The inflected forms of the Nth matched token (see [`CompiledSynth`]); every form is cased
     /// like the matched surface and yields its own suggestion.
@@ -1488,11 +1510,26 @@ fn first_exact_chunks(elem: &Elem) -> Option<Vec<Box<str>>> {
     if elem.min == 0 || elem.has_ref {
         return None;
     }
-    let first_tok = match &elem.matcher {
-        Matcher::One(m) => Some(m),
-        Matcher::Or(ms) | Matcher::And(ms) => ms.first(),
-    };
-    tok_chunks(first_tok?).map(|cs| cs.into_iter().map(Into::into).collect())
+    match &elem.matcher {
+        Matcher::One(m) => tok_chunks(m).map(|cs| cs.into_iter().map(Into::into).collect()),
+        Matcher::And(ms) => {
+            tok_chunks(ms.first()?).map(|cs| cs.into_iter().map(Into::into).collect())
+        }
+        Matcher::Or(ms) => {
+            if ms.is_empty() {
+                return None;
+            }
+            let mut all: Vec<Box<str>> = Vec::new();
+            for m in ms {
+                for c in tok_chunks(m)? {
+                    if !all.iter().any(|existing| &**existing == c) {
+                        all.push(c.into());
+                    }
+                }
+            }
+            Some(all)
+        }
+    }
 }
 
 impl CompiledRule {
@@ -1963,12 +2000,14 @@ fn compile_suggestion(s: &IrSuggestion, synthesis: bool) -> Option<CompiledSugge
                 case,
                 transform,
                 text,
+                suppress_misspelled,
             } => {
                 parts.push(compile_token_part(
                     *no,
                     *case,
                     transform.as_ref(),
                     text.as_deref(),
+                    *suppress_misspelled,
                 )?);
             }
             SugPart::Synth {
@@ -1998,7 +2037,13 @@ fn compile_suggestion(s: &IrSuggestion, synthesis: bool) -> Option<CompiledSugge
                     // line 232); this matcher always dropped a suggestion that needed `postag_replace`.
                     return None;
                 } else {
-                    parts.push(compile_token_part(*no, *case, transform.as_ref(), None)?);
+                    parts.push(compile_token_part(
+                        *no,
+                        *case,
+                        transform.as_ref(),
+                        None,
+                        *suppress_misspelled,
+                    )?);
                 }
             }
             SugPart::Skipped { no, following } => parts.push(CompiledPart::Skipped {
@@ -2017,6 +2062,7 @@ fn compile_token_part(
     case: Case,
     transform: Option<&(String, String)>,
     text: Option<&str>,
+    suppress_misspelled: bool,
 ) -> Option<CompiledPart> {
     let regex = match transform {
         Some((m, r)) => {
@@ -2031,6 +2077,7 @@ fn compile_token_part(
         case,
         regex,
         text: text.map(str::to_owned),
+        suppress_misspelled,
     })
 }
 
@@ -2054,7 +2101,13 @@ struct CompiledRegexpRule {
 impl CompiledRegexpRule {
     /// Append a diagnostic for each regex match over `text`.
     /// Each is paired with the rule's [`CompiledRegexpRule::order`].
-    fn diagnostics(&self, text: &str, sent_starts: &[usize], out: &mut Vec<(usize, Diagnostic)>) {
+    fn diagnostics(
+        &self,
+        text: &str,
+        sent_starts: &[usize],
+        lexicon: Option<&dyn Lexicon>,
+        out: &mut Vec<(usize, Diagnostic)>,
+    ) {
         let caps_list = self.regex.all_captures(text);
         if caps_list.is_empty() {
             return;
@@ -2093,7 +2146,7 @@ impl CompiledRegexpRule {
                 .iter()
                 .map(|s| {
                     s.as_ref()
-                        .and_then(|s| render_regexp_suggestion(s, &caps))
+                        .and_then(|s| render_regexp_suggestion(s, &caps, lexicon))
                         .map(|r| {
                             if start_upper {
                                 crate::capitalize_first(&r)
@@ -2256,7 +2309,11 @@ fn regexp_anti_patterns(pattern: &[Construct]) -> Option<Vec<TextRegex>> {
 }
 
 /// Render a suggestion against regex capture groups (`<match no="N">` / `\N` → group N).
-fn render_regexp_suggestion(sug: &CompiledSuggestion, caps: &Groups<'_>) -> Option<String> {
+fn render_regexp_suggestion(
+    sug: &CompiledSuggestion,
+    caps: &Groups<'_>,
+    lexicon: Option<&dyn Lexicon>,
+) -> Option<String> {
     let mut out = String::new();
     for part in &sug.parts {
         match part {
@@ -2266,6 +2323,7 @@ fn render_regexp_suggestion(sug: &CompiledSuggestion, caps: &Groups<'_>) -> Opti
                 case,
                 regex,
                 text: fixed,
+                suppress_misspelled,
             } => {
                 // A group that took no part renders as "" (`RegexPatternRule`, v6.8 lines
                 // 169-172); a number past the regex's groups has nothing to render.
@@ -2278,7 +2336,13 @@ fn render_regexp_suggestion(sug: &CompiledSuggestion, caps: &Groups<'_>) -> Opti
                     Some((re, rep)) => re.replace_all(base, rep),
                     None => base.to_owned(),
                 };
-                out.push_str(&apply_case(&transformed, *case, surface));
+                let copy = apply_case(&transformed, *case, surface);
+                if *suppress_misspelled
+                    && lexicon.is_some_and(|lex| lex.word_tags(&copy).is_empty())
+                {
+                    return None;
+                }
+                out.push_str(&copy);
             }
             // Never compiled for a rule matched over text (compiled without synthesis).
             CompiledPart::Synth { .. } => return None,
@@ -2313,18 +2377,20 @@ fn dedup_suggestions<'a>(rendered: impl Iterator<Item = (&'a [String], bool)>) -
 
 struct CompiledAntiPattern {
     elements: Vec<Elem>,
+    marker: Option<(usize, usize)>,
     unifications: Vec<CompiledUnifyBlock>,
     is_fixed_linear: bool,
 }
 
-/// Compile a construct list (antipattern body) into matchable elements and `<unify>` blocks;
-/// `None` if it contains an unsupported construct or an uncompilable regex (so it cannot
-/// suppress). Markers are ignored.
+/// Compile a construct list (antipattern body) into matchable elements, optional `<marker>` range,
+/// and `<unify>` blocks; `None` if it contains an unsupported construct or an uncompilable regex
+/// (so it cannot suppress).
 fn compile_antipattern(constructs: &[Construct]) -> Option<CompiledAntiPattern> {
-    let (elements, _, unifications) = compile_pattern_constructs(constructs, false)?;
+    let (elements, marker, unifications) = compile_pattern_constructs(constructs, false)?;
     let is_fixed_linear = elements_fixed_linear(&elements);
     Some(CompiledAntiPattern {
         elements,
+        marker,
         unifications,
         is_fixed_linear,
     })
@@ -3488,10 +3554,9 @@ impl Matcher {
     fn matches(&self, tokens: &[Token], k: usize, ctx: &RefCtx<'_>) -> bool {
         match self {
             Matcher::One(m) => m.matches(tokens, k, ctx) && m.chunk_holds(&tokens[k]),
-            Matcher::Or(ms) => {
-                ms.iter().any(|m| m.matches(tokens, k, ctx))
-                    && ms.first().is_none_or(|m| m.chunk_holds(&tokens[k]))
-            }
+            Matcher::Or(ms) => ms
+                .iter()
+                .any(|m| m.matches(tokens, k, ctx) && m.chunk_holds(&tokens[k])),
             Matcher::And(ms) => {
                 ms.iter().all(|m| m.matches(tokens, k, ctx))
                     && ms.first().is_none_or(|m| m.chunk_holds(&tokens[k]))
@@ -3532,9 +3597,9 @@ impl Matcher {
     fn qualifies_tag(&self, tag: &str, tokens: &[Token], k: usize, ctx: &RefCtx<'_>) -> bool {
         match self {
             Matcher::One(m) => m.qualifies_tag(tag),
-            Matcher::Or(ms) => ms
-                .iter()
-                .any(|m| m.matches(tokens, k, ctx) && m.qualifies_tag(tag)),
+            Matcher::Or(ms) => ms.iter().any(|m| {
+                m.matches(tokens, k, ctx) && m.chunk_holds(&tokens[k]) && m.qualifies_tag(tag)
+            }),
             Matcher::And(ms) => ms.first().is_none_or(|m| m.qualifies_tag(tag)),
         }
     }
@@ -3625,10 +3690,10 @@ impl TokenMatcher {
         })
     }
 
-    /// The chunk test of an element's first token (LT `AbstractPatternRulePerformer.testAllReadings`,
+    /// The chunk test of a token matcher (`AbstractPatternRulePerformer.testAllReadings`,
     /// v6.8 lines 246-254): $(\exists c \in \text{chunks}: \text{test}(c)) \oplus \text{negate}$.
-    /// The first token of an `<or>`/`<and>` group carries the group's test; an `<or>`'s other
-    /// tokens' chunk tags are never read. Holds when the token has no chunk information.
+    /// Checked per branch on `<or>` groups and on the first token of `<and>` groups. Holds when
+    /// the token has no chunk information.
     fn chunk_holds(&self, token: &Token) -> bool {
         match (&self.chunk, &token.chunks) {
             (Some(c), Some(chunks)) => chunks.iter().any(|t| c.test.matches(t)) != self.negate,
@@ -3893,13 +3958,7 @@ fn eq(a: &str, b: &str, case_sensitive: bool) -> bool {
 }
 
 /// Scratch state for matching one pattern from one start token: each element's captured token
-/// range, and the `(element, token)` pairs already known not to lead to a match.
-///
-/// Whether `elements[ei..]` can match from token `ti` depends only on `ei` and `ti` (elements test
-/// token content, and a back-reference reads the first captured token, which is the same on every
-/// path unless the first element is optional), so a pair that failed once fails again.
-/// Remembering failures bounds a match attempt to (elements × reachable tokens) calls; without it,
-/// `k` skipping elements cost on the order of `n^k` on text where each keeps matching.
+/// range.
 #[derive(Default)]
 struct MatchScratch {
     captures: Vec<Option<(usize, usize)>>,
@@ -3907,82 +3966,16 @@ struct MatchScratch {
     /// matcher checks this (`PatternRuleMatcher.testAllReadings`, LT v6.8, line 110); false for
     /// disambiguation rules and anti-patterns, whose matcher does not.
     skip_immunized: bool,
-    /// `failed[(ei * width + (ti - start)) * first_dim + first_slot] == stamp` marks a known
-    /// failure for this attempt.
-    failed: Vec<u32>,
-    /// Whether failures are remembered at all (not when the table would be unreasonably large).
-    memoize: bool,
-    /// 1, or `width + 1` when the outcome also depends on the first captured token: a
-    /// back-reference whose first element is optional can see a different first token on another
-    /// path, so the failure is keyed by it too (slot 0: nothing captured yet).
-    first_dim: usize,
-    /// Test hook: remember nothing, to show what the memoization saves.
-    #[cfg(test)]
-    no_memo: bool,
-    stamp: u32,
-    start: usize,
-    width: usize,
-    /// `match_elements` calls made, for tests that bound the work without timing it.
+    /// `pos` checks made, for tests that bound the work without timing it.
     #[cfg(test)]
     steps: u64,
 }
 
 impl MatchScratch {
-    /// Prepare to match `elements` from token `start` of `tokens`.
-    fn reset(&mut self, elements: &[Elem], tokens: &[Token], start: usize) {
+    /// Prepare to capture `len` elements.
+    fn reset(&mut self, len: usize) {
         self.captures.clear();
-        self.captures.resize(elements.len(), None);
-        // The furthest token a match can reach: every element at its longest run and skip.
-        let reach: usize = elements.iter().map(|e| e.max + e.skip).sum();
-        self.start = start;
-        self.width = reach.min(tokens.len().saturating_sub(start)) + 1;
-        let keyed =
-            elements.iter().any(|e| e.has_ref) && elements.first().is_some_and(|e| e.min == 0);
-        self.first_dim = if keyed { self.width + 1 } else { 1 };
-        let needed = elements.len() * self.width * self.first_dim;
-        // A pattern this wide (never seen in LT's grammars) is matched without memoization
-        // rather than with a table of tens of megabytes.
-        self.memoize = needed <= MAX_MEMO_SLOTS;
-        #[cfg(test)]
-        {
-            self.memoize &= !self.no_memo;
-        }
-        if self.memoize && self.failed.len() < needed {
-            self.failed.resize(needed, 0);
-        }
-        // A new stamp invalidates every earlier mark without clearing the buffer.
-        self.stamp = self.stamp.wrapping_add(1);
-        if self.stamp == 0 {
-            self.failed.fill(0);
-            self.stamp = 1;
-        }
-    }
-
-    /// The failure slot for element `ei` at token `ti`, given what the elements before it captured.
-    fn slot(&self, ei: usize, ti: usize) -> Option<usize> {
-        if !self.memoize {
-            return None;
-        }
-        let rel = ti.checked_sub(self.start)?;
-        let first = if self.first_dim == 1 {
-            0
-        } else {
-            let first = self.captures[..ei].iter().flatten().next().map(|c| c.0);
-            first.map_or(0, |f| f - self.start + 1)
-        };
-        (rel < self.width && first < self.first_dim)
-            .then_some((ei * self.width + rel) * self.first_dim + first)
-    }
-
-    fn known_failure(&self, ei: usize, ti: usize) -> bool {
-        self.slot(ei, ti)
-            .is_some_and(|i| self.failed[i] == self.stamp)
-    }
-
-    fn mark_failure(&mut self, ei: usize, ti: usize) {
-        if let Some(i) = self.slot(ei, ti) {
-            self.failed[i] = self.stamp;
-        }
+        self.captures.resize(len, None);
     }
 }
 
@@ -4024,109 +4017,247 @@ fn match_fixed_linear(
     Some(end)
 }
 
-/// Backtracking match of `elements[ei..]` against `tokens[ti..]`; returns the end token index on
-/// success and records each element's captured token range in `scratch.captures`. Pairs that
-/// failed before in this attempt are skipped (see [`MatchScratch`]); the first match found is the
-/// same as without that, since only failures are remembered.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors LT's AbstractPatternRulePerformer.testAllReadings parameters"
+)]
+fn test_token(
+    tokens: &[Token],
+    elem: &Elem,
+    prev_elem: Option<&Elem>,
+    pos: usize,
+    ctx: &RefCtx<'_>,
+    prev_skip_next: usize,
+    skip_immunized: bool,
+    skip_match_check: bool,
+    prev_matched: &mut bool,
+) -> bool {
+    if !skip_match_check && skip_immunized && tokens[pos].immunized {
+        return false;
+    }
+    if !*prev_matched && prev_skip_next > 0 {
+        if let Some(pm) = prev_elem {
+            if pm.has_next_exc && pm.matcher.blocks_next(tokens, pos, Readings::All) {
+                *prev_matched = true;
+            }
+        }
+    }
+    if !*prev_matched
+        && prev_skip_next == 0
+        && pos + 1 < tokens.len()
+        && elem.has_next_exc
+        && elem.matcher.blocks_next(tokens, pos + 1, Readings::First)
+    {
+        *prev_matched = true;
+    }
+    if *prev_matched {
+        return false;
+    }
+    skip_match_check || elem.matcher.matches(tokens, pos, ctx)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors LT's AbstractPatternRulePerformer.skipMaxTokens parameters"
+)]
+fn skip_max_tokens(
+    tokens: &[Token],
+    elem: &Elem,
+    prev_elem: Option<&Elem>,
+    pos: usize,
+    ctx: &RefCtx<'_>,
+    prev_skip_next: usize,
+    rem_after: usize,
+    skip_immunized: bool,
+    prev_matched: &mut bool,
+) -> usize {
+    let mut max_skip = 0;
+    let limit = tokens.len().saturating_sub(rem_after);
+    for i in 1..elem.max {
+        if pos + i >= limit {
+            break;
+        }
+        if test_token(
+            tokens,
+            elem,
+            prev_elem,
+            pos + i,
+            ctx,
+            prev_skip_next,
+            skip_immunized,
+            false,
+            prev_matched,
+        ) {
+            max_skip += 1;
+        } else {
+            break;
+        }
+    }
+    max_skip
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "helper for match_elements_inner's min == 0 lookahead"
+)]
+fn next_optional_matches(
+    tail: &[Elem],
+    elem: &Elem,
+    tokens: &[Token],
+    pos: usize,
+    first_match_token: Option<usize>,
+    synth: Option<&dyn Synthesizer>,
+    prev_skip_next: usize,
+    skip_immunized: bool,
+    prev_matched: &mut bool,
+) -> bool {
+    for next_elem in tail {
+        let next_ctx = RefCtx {
+            first: if next_elem.has_ref {
+                first_match_token
+            } else {
+                None
+            },
+            synth,
+        };
+        if test_token(
+            tokens,
+            next_elem,
+            Some(elem),
+            pos,
+            &next_ctx,
+            prev_skip_next,
+            skip_immunized,
+            false,
+            prev_matched,
+        ) {
+            return true;
+        }
+        if next_elem.min > 0 {
+            break;
+        }
+    }
+    false
+}
+
+/// Iterative non-backtracking match of `elements` against `tokens[start..]`, mirroring LT 6.8's
+/// `AbstractPatternRulePerformer.matchFrom`.
 #[cfg_attr(not(test), allow(dead_code))]
 fn match_elements(
     elements: &[Elem],
-    ei: usize,
     tokens: &[Token],
-    ti: usize,
+    start: usize,
     scratch: &mut MatchScratch,
     synth: Option<&dyn Synthesizer>,
 ) -> Option<usize> {
-    match_elements_inner(elements, ei, tokens, ti, scratch, synth, false)
+    match_elements_inner(elements, tokens, start, scratch, synth, false)
 }
 
 fn match_elements_inner(
     elements: &[Elem],
-    ei: usize,
     tokens: &[Token],
-    ti: usize,
+    start: usize,
     scratch: &mut MatchScratch,
     synth: Option<&dyn Synthesizer>,
     skip_first_match: bool,
 ) -> Option<usize> {
-    #[cfg(test)]
-    {
-        scratch.steps += 1;
+    if elements.is_empty() {
+        return Some(start);
     }
-    if ei == elements.len() {
-        return Some(ti);
-    }
-    if scratch.known_failure(ei, ti) {
-        return None;
-    }
-    let elem = &elements[ei];
-    // LT's `firstMatchToken`: the first token any earlier element captured.
-    let ctx = RefCtx {
-        first: if elem.has_ref {
-            scratch.captures[..ei].iter().flatten().next().map(|c| c.0)
-        } else {
-            None
-        },
-        synth,
-    };
-    let remaining = tokens.len() - ti;
-    let max = elem.max.min(remaining);
-    // `scope="next"` exceptions are checked where LT v6.8 checks them
-    // (`AbstractPatternRulePerformer.testAllReadings`): when the previous element has no `skip`,
-    // against the token right after this one, also for the last element of a pattern; and when this
-    // element has a `skip`, against every token the skip passes over and the next element's
-    // candidate. An element without `skip` that follows one with `skip` is not checked at all.
-    let prev_skip = ei.checked_sub(1).map_or(0, |p| elements[p].skip);
+    let min_occur_correction = elements.iter().filter(|e| e.min == 0).count();
+    let mut skip_shift = 0usize;
+    let mut min_occur_skip = 0usize;
+    let mut prev_skip_next = 0usize;
+    let mut first_match_token: Option<usize> = None;
+    let mut last_match_token = 0usize;
 
-    // LT cannot end a match on an optional element that matched nothing: the element is tried at the
-    // next token and the attempt fails if it does not match there; only a later element that matches
-    // lets it be skipped (`AbstractPatternRulePerformer.matchFrom`, v6.8, lines 111-125 and 154).
-    // So the last element needs at least one token.
-    let min = if ei + 1 == elements.len() {
-        elem.min.max(1)
-    } else {
-        elem.min
-    };
-    let skip_here = skip_first_match && ei == 0;
-    for count in min..=max {
-        if count > 0
-            && !(ti..ti + count).all(|k| {
-                (skip_here && k == ti)
-                    || (!(scratch.skip_immunized && tokens[k].immunized)
-                        && elem.matcher.matches(tokens, k, &ctx))
-            })
-        {
-            break; // contiguous run broken — larger counts cannot match either
+    for ei in 0..elements.len() {
+        let prev_elem = ei.checked_sub(1).map(|p| &elements[p]);
+        let elem = &elements[ei];
+        let ctx = RefCtx {
+            first: if elem.has_ref {
+                first_match_token
+            } else {
+                None
+            },
+            synth,
+        };
+        let next_pos = (start + ei + skip_shift).checked_sub(min_occur_skip)?;
+        let rem_tokens = tokens.len().checked_sub(next_pos + 1)?;
+        prev_skip_next = prev_skip_next.min(rem_tokens);
+        let rem = elements.len() - ei;
+        let limit_b = (tokens.len() + min_occur_correction).checked_sub(rem)?;
+        let max_tok = (next_pos + prev_skip_next).min(limit_b);
+        if max_tok < next_pos {
+            return None;
         }
-        if count > 0
-            && elem.has_next_exc
-            && ti + 1 < tokens.len()
-            && prev_skip == 0
-            && elem.matcher.blocks_next(tokens, ti + 1, Readings::First)
-        {
-            break; // depends only on `ti`, so larger counts are blocked too
-        }
-        scratch.captures[ei] = (count > 0).then_some((ti, ti + count));
-        let base = ti + count;
-        let skip_end = (base + elem.skip).min(tokens.len());
-        for next in base..=skip_end {
-            if elem.skip > 0
-                && elem.has_next_exc
-                && next < tokens.len()
-                && elem.matcher.blocks_next(tokens, next, Readings::All)
+        let mut prev_matched = false;
+        let mut matched_elem = false;
+        for pos in next_pos..=max_tok {
+            #[cfg(test)]
             {
+                scratch.steps += 1;
+            }
+            let this_matched = test_token(
+                tokens,
+                elem,
+                prev_elem,
+                pos,
+                &ctx,
+                prev_skip_next,
+                scratch.skip_immunized,
+                skip_first_match && ei == 0 && pos == start,
+                &mut prev_matched,
+            );
+            if elem.min == 0
+                && next_optional_matches(
+                    &elements[ei + 1..],
+                    elem,
+                    tokens,
+                    pos,
+                    first_match_token,
+                    synth,
+                    prev_skip_next,
+                    scratch.skip_immunized,
+                    &mut prev_matched,
+                )
+            {
+                min_occur_skip += 1;
+                scratch.captures[ei] = None;
+                matched_elem = true;
                 break;
             }
-            if let Some(end) =
-                match_elements_inner(elements, ei + 1, tokens, next, scratch, synth, false)
-            {
-                return Some(end);
+            if this_matched {
+                let extra = skip_max_tokens(
+                    tokens,
+                    elem,
+                    prev_elem,
+                    pos,
+                    &ctx,
+                    prev_skip_next,
+                    elements.len() - ei - 1,
+                    scratch.skip_immunized,
+                    &mut prev_matched,
+                );
+                if 1 + extra < elem.min {
+                    continue;
+                }
+                last_match_token = pos + extra;
+                scratch.captures[ei] = Some((pos, last_match_token + 1));
+                skip_shift += last_match_token - next_pos;
+                prev_skip_next = elem.skip;
+                if first_match_token.is_none() {
+                    first_match_token = Some(pos);
+                }
+                matched_elem = true;
+                break;
             }
         }
+        if !matched_elem {
+            return None;
+        }
     }
-    scratch.captures[ei] = None;
-    scratch.mark_failure(ei, ti);
-    None
+    Some(last_match_token + 1)
 }
 
 #[derive(Clone, Copy)]
@@ -4375,13 +4506,14 @@ fn common_unify_mask_wide(
     common.iter().any(|&w| w != 0).then_some(common)
 }
 
-/// Whether any of `antipatterns` matches a token range overlapping `[start, end)` — the LT suppression
-/// rule, shared by the grammar matcher and the disambiguator.
+/// Whether any of `antipatterns` matches an unmarked/marked token range overlapping
+/// `rule_captures` — the LT suppression rule, shared by the grammar matcher and the disambiguator.
 fn antipatterns_suppress(
     antipatterns: &[CompiledAntiPattern],
     tokens: &[Token],
     start: usize,
     end: usize,
+    rule_captures: &[Option<(usize, usize)>],
     synth: Option<&dyn Synthesizer>,
     scratch: &mut MatchScratch,
 ) -> bool {
@@ -4389,9 +4521,8 @@ fn antipatterns_suppress(
     antipatterns.iter().any(|ap| {
         // Overlap requires the antipattern to start before the rule match ends, and to end after
         // it starts. A match from `from` ends by `from + reach` (every element at its longest run
-        // and skip, the bound `MatchScratch::reset` uses), so it must start after
-        // `start - reach`. Trying every position from the text's start instead made long texts
-        // quadratic (64 000 characters took 4.5 s, 2026-11-24).
+        // and skip), so it must start after `start - reach`. Trying every position from the text's
+        // start instead made long texts quadratic (64 000 characters took 4.5 s, 2026-11-24).
         let reach: usize = ap.elements.iter().map(|e| e.max + e.skip).sum();
         (start.saturating_sub(reach)..end).any(|from| {
             let stop = if ap.is_fixed_linear {
@@ -4405,33 +4536,52 @@ fn antipatterns_suppress(
                     &mut scratch.captures,
                 )
             } else {
-                scratch.reset(&ap.elements, tokens, from);
-                match_elements_inner(&ap.elements, 0, tokens, from, scratch, synth, false)
+                scratch.reset(ap.elements.len());
+                match_elements_inner(&ap.elements, tokens, from, scratch, synth, false)
             };
-            match stop {
-                Some(stop) if stop > from && start < stop => unifications_hold(
+            let Some(stop) = stop else {
+                return false;
+            };
+            let Some((ap_start, ap_end)) =
+                marker_token_range(ap.marker, &scratch.captures, from, stop)
+            else {
+                return false;
+            };
+            let overlaps = rule_captures
+                .iter()
+                .flatten()
+                .any(|&(cs, ce)| cs < ap_end && ap_start < ce);
+            overlaps
+                && unifications_hold(
                     &ap.unifications,
                     &ap.elements,
                     tokens,
                     &scratch.captures,
                     synth,
-                ),
-                _ => false,
-            }
+                )
         })
     })
 }
 
-/// Whether any of `rule`'s antipatterns suppresses its match `[start, end)`.
+/// Whether any of `rule`'s antipatterns suppresses its match `[start, end)` / `rule_captures`.
 fn suppressed(
     rule: &CompiledRule,
     tokens: &[Token],
     start: usize,
     end: usize,
+    rule_captures: &[Option<(usize, usize)>],
     synth: Option<&dyn Synthesizer>,
     scratch: &mut MatchScratch,
 ) -> bool {
-    antipatterns_suppress(&rule.antipatterns, tokens, start, end, synth, scratch)
+    antipatterns_suppress(
+        &rule.antipatterns,
+        tokens,
+        start,
+        end,
+        rule_captures,
+        synth,
+        scratch,
+    )
 }
 
 /// Build a diagnostic from a successful match, or `None` if the marker is empty or no suggestion
@@ -4565,7 +4715,7 @@ fn render(
         .iter()
         .map(|s| {
             s.as_ref().map_or_else(Vec::new, |s| {
-                render_suggestion(s, text, tokens, captures, synthesizer)
+                render_suggestion(s, text, tokens, captures, synthesizer, lexicon)
                     .into_iter()
                     .map(|r| case.apply(substitute(&r, subst)))
                     .collect()
@@ -4835,6 +4985,7 @@ fn render_suggestion(
     tokens: &[Token],
     captures: &[Option<(usize, usize)>],
     synthesizer: Option<&dyn Synthesizer>,
+    lexicon: Option<&dyn Lexicon>,
 ) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut skip_leading_space = false;
@@ -4864,6 +5015,7 @@ fn render_suggestion(
                 case,
                 regex,
                 text: fixed,
+                suppress_misspelled,
             } => {
                 let Some(surface) = captured_surface(*no, text, tokens, captures) else {
                     return Vec::new();
@@ -4874,6 +5026,11 @@ fn render_suggestion(
                     None => base.to_owned(),
                 };
                 let copy = apply_case(&transformed, *case, &surface);
+                if *suppress_misspelled
+                    && lexicon.is_some_and(|lex| lex.word_tags(&copy).is_empty())
+                {
+                    return Vec::new();
+                }
                 for o in &mut out {
                     o.push_str(&copy);
                 }
@@ -5215,6 +5372,19 @@ fn multiword_next_postag(tag: &str) -> String {
 
 fn is_boundary_tag(tag: &str) -> bool {
     tag == "SENT_START" || tag == "SENT_END"
+}
+
+fn add_disambig_tag(tags: &mut Vec<String>, pos: &str) {
+    if !is_boundary_tag(pos) && pos != "UNKNOWN" {
+        tags.retain(|t| t != "UNKNOWN");
+    }
+    crate::push_unique(tags, pos);
+}
+
+fn ensure_unknown_if_untagged(tags: &mut Vec<String>) {
+    if !tags.iter().any(|t| !is_boundary_tag(t)) {
+        crate::push_unique(tags, "UNKNOWN");
+    }
 }
 
 fn replace_tags_preserving_boundaries(tags: &mut Vec<String>, new_tags: &[String]) {
@@ -5602,8 +5772,8 @@ fn match_disambig_at(
             }
             did_first = true;
         }
-        scratch.reset(&rule.elements, tokens, ti);
-        match_elements_inner(&rule.elements, 0, tokens, ti, scratch, None, did_first)
+        scratch.reset(rule.elements.len());
+        match_elements_inner(&rule.elements, tokens, ti, scratch, None, did_first)
     };
     let end = matched?;
     let rejected = || {
@@ -5620,7 +5790,15 @@ fn match_disambig_at(
             &scratch.captures,
             None,
         )
-        || antipatterns_suppress(antipatterns, tokens, ti, end, None, anti_scratch)
+        || antipatterns_suppress(
+            antipatterns,
+            tokens,
+            ti,
+            end,
+            &[Some((ti, end))],
+            None,
+            anti_scratch,
+        )
         || rejected()
     {
         return None;
@@ -5755,7 +5933,7 @@ fn apply_disambig_hits(rule: &CompiledDisambig, hits: &[DisambigHit], tokens: &m
                 }
                 for (tok, r) in tokens[hit.start..hit.end].iter_mut().zip(readings) {
                     if let Some(pos) = &r.pos {
-                        crate::push_unique(&mut tok.tags, pos);
+                        add_disambig_tag(&mut tok.tags, pos);
                     }
                     if let Some(lemma) = &r.lemma {
                         crate::push_unique(&mut tok.lemmas, lemma);
@@ -5770,7 +5948,11 @@ fn apply_disambig_hits(rule: &CompiledDisambig, hits: &[DisambigHit], tokens: &m
                 }
                 for (tok, r) in tokens[hit.start..hit.end].iter_mut().zip(readings) {
                     if let Some(pos) = &r.pos {
+                        let before = tok.tags.len();
                         tok.tags.retain(|t| t != pos);
+                        if tok.tags.len() < before {
+                            ensure_unknown_if_untagged(&mut tok.tags);
+                        }
                     }
                     if let Some(lemma) = &r.lemma {
                         tok.lemmas.retain(|l| l != lemma);
@@ -5967,14 +6149,18 @@ fn apply_action(action: &CompiledAction, token: &mut Token) {
         }
         CompiledAction::Add { postags, lemmas } => {
             for p in postags {
-                crate::push_unique(&mut token.tags, p);
+                add_disambig_tag(&mut token.tags, p);
             }
             for l in lemmas {
                 crate::push_unique(&mut token.lemmas, l);
             }
         }
         CompiledAction::Remove { tags, lemmas } => {
+            let before = token.tags.len();
             token.tags.retain(|t| !tags.iter().any(|m| m.matches(t)));
+            if token.tags.len() < before {
+                ensure_unknown_if_untagged(&mut token.tags);
+            }
             if !lemmas.is_empty() {
                 token.lemmas.retain(|l| !lemmas.iter().any(|rm| rm == l));
             }
@@ -6867,6 +7053,7 @@ mod tests {
                     case: Case::StartUpper,
                     transform: None,
                     text: None,
+                    suppress_misspelled: false,
                 }],
             }],
             priority: 0,
@@ -7079,6 +7266,7 @@ mod tests {
             case: Case::Keep,
             transform: None,
             text: None,
+            suppress_misspelled: false,
         }
     }
 
@@ -7099,6 +7287,7 @@ mod tests {
                         case: Case::Keep,
                         transform: Some(("'".to_owned(), String::new())),
                         text: None,
+                        suppress_misspelled: false,
                     },
                 ],
             }],
@@ -7462,6 +7651,7 @@ mod tests {
                 case: Case::Lower,
                 transform: None,
                 text: None,
+                suppress_misspelled: false,
             }]),
         )]);
         assert_eq!(check(&converting, "Viele Erfolg"), "viele");
@@ -7577,18 +7767,17 @@ mod tests {
         let tokens = plain(&words).tokens;
         let mut scratch = MatchScratch::default();
         for start in 0..n {
-            scratch.reset(&elements, &tokens, start);
+            scratch.reset(elements.len());
             assert_eq!(
-                match_elements(&elements, 0, &tokens, start, &mut scratch, None),
+                match_elements(&elements, &tokens, start, &mut scratch, None),
                 None
             );
         }
         let reach: usize = elements.iter().map(|e| e.max + e.skip).sum();
         let bound = n * (elements.len() + 1) * (reach + 1) * (UNBOUNDED_CAP + 2);
-        // Without memoization this pattern takes on the order of n^4 / 24 (~3e8) calls here.
         assert!(
             scratch.steps <= bound as u64,
-            "{} calls, more than the memoized bound {bound}",
+            "{} calls, more than the bound {bound}",
             scratch.steps
         );
     }
@@ -7637,7 +7826,7 @@ mod tests {
     }
 
     /// A chunk test is checked only on tokens with chunk tags: exact, as a whole-tag regex, inverted
-    /// by `negate`, on an `<or>` by its first token only, and on later `<and>` members literally.
+    /// by `negate`, per-branch on `<or>`, and on later `<and>` members literally.
     #[test]
     fn chunk_constraints_follow_lt_on_chunked_tokens_and_are_skipped_without_chunks() {
         let chunk = |tag: &str, regexp: bool| {
@@ -7694,7 +7883,7 @@ mod tests {
             Construct::Token(tok(Some("it"), true, chunk("B-VP", false))),
             Some(&["B-VP"])
         ));
-        // <or>: only the first token's chunk counts.
+        // <or>: each branch checks its own chunk tag.
         let or = |first, second| {
             Construct::Or(vec![
                 tok(Some("its"), false, first),
@@ -7702,7 +7891,15 @@ mod tests {
             ])
         };
         assert!(fires(or(None, chunk("B-VP", false)), Some(&["O"])));
-        assert!(!fires(or(chunk("B-VP", false), None), Some(&["O"])));
+        assert!(fires(or(chunk("B-VP", false), None), Some(&["O"])));
+        assert!(!fires(
+            or(chunk("B-VP", false), chunk("I-VP", false)),
+            Some(&["O"])
+        ));
+        assert!(fires(
+            or(chunk("B-VP", false), chunk("I-VP", false)),
+            Some(&["I-VP"])
+        ));
         // <and>: a later member's chunk_re is compared as a literal string.
         let and = |second| {
             Construct::And(vec![
@@ -7956,6 +8153,7 @@ mod tests {
                     case: Case::Keep,
                     transform: Some(("s$".to_owned(), String::new())),
                     text: None,
+                    suppress_misspelled: false,
                 }],
             }],
             priority: 0,
@@ -7998,6 +8196,7 @@ mod tests {
                         case: Case::Keep,
                         transform: Some((pattern.to_owned(), replacement.to_owned())),
                         text: None,
+                        suppress_misspelled: false,
                     }],
                 }],
                 priority: 0,
@@ -8030,6 +8229,7 @@ mod tests {
                         case: Case::Keep,
                         transform: None,
                         text: None,
+                        suppress_misspelled: false,
                     },
                 ],
             }],
@@ -8066,6 +8266,7 @@ mod tests {
                         case: Case::Keep,
                         transform: None,
                         text: None,
+                        suppress_misspelled: false,
                     },
                 ],
             }],
@@ -8103,6 +8304,7 @@ mod tests {
                     case: Case::StartUpper,
                     transform: None,
                     text: None,
+                    suppress_misspelled: false,
                 }],
             }],
             priority: 0,
@@ -8203,6 +8405,7 @@ mod tests {
             case: Case::Keep,
             transform: None,
             text: None,
+            suppress_misspelled: false,
         };
         let skipped = |following| SugPart::Skipped { no: 1, following };
         let space = || SugPart::Text(" ".to_owned());
@@ -8250,6 +8453,7 @@ mod tests {
             case: Case::Keep,
             transform: None,
             text: None,
+            suppress_misspelled: false,
         };
         let text = |t: &str| SugPart::Text(t.to_owned());
         let mut rule = ref_rule(
@@ -8444,6 +8648,7 @@ mod tests {
                     case: Case::Keep,
                     transform: None,
                     text: None,
+                    suppress_misspelled: false,
                 }],
             }],
             priority: 0,
@@ -8493,28 +8698,20 @@ mod tests {
         let elements = compile_elements(&pattern).expect("compiles");
         let n = 60;
         let tokens = plain(&vec!["a"; n].join(" ")).tokens;
-        let steps = |no_memo: bool| {
-            let mut scratch = MatchScratch {
-                no_memo,
-                ..Default::default()
-            };
-            for start in 0..n {
-                scratch.reset(&elements, &tokens, start);
-                assert_eq!(
-                    match_elements(&elements, 0, &tokens, start, &mut scratch, None),
-                    None
-                );
-            }
-            scratch.steps
-        };
+        let mut scratch = MatchScratch::default();
+        for start in 0..n {
+            scratch.reset(elements.len());
+            assert_eq!(
+                match_elements(&elements, &tokens, start, &mut scratch, None),
+                None
+            );
+        }
         let reach: usize = elements.iter().map(|e| e.max + e.skip).sum();
-        let bound = n * (elements.len() + 1) * (reach + 1) * (UNBOUNDED_CAP + 2) * (n + 1);
-        let (memoized, plain_steps) = (steps(false), steps(true));
-        assert!(memoized <= bound as u64, "{memoized} calls, bound {bound}");
-        // Without remembering failures the work grows with the n^4 ways to place the skips.
+        let bound = n * (elements.len() + 1) * (reach + 1) * (UNBOUNDED_CAP + 2);
         assert!(
-            plain_steps > 10 * memoized,
-            "{plain_steps} unmemoized vs {memoized} memoized calls"
+            scratch.steps <= bound as u64,
+            "{} steps, bound {bound}",
+            scratch.steps
         );
     }
 
@@ -8578,6 +8775,7 @@ mod tests {
                         case: Case::Keep,
                         transform: None,
                         text: None,
+                        suppress_misspelled: false,
                     },
                     SugPart::Text(" ".to_owned()),
                     SugPart::Token {
@@ -8585,6 +8783,7 @@ mod tests {
                         case: Case::Keep,
                         transform: None,
                         text: None,
+                        suppress_misspelled: false,
                     },
                 ],
             }],
@@ -8709,6 +8908,7 @@ mod tests {
             case: Case::Keep,
             transform: None,
             text: None,
+            suppress_misspelled: false,
         }
     }
 
@@ -9670,6 +9870,7 @@ mod tests {
                     case: Case::Keep,
                     transform: None,
                     text: Some("zumindest".to_owned()),
+                    suppress_misspelled: false,
                 }],
             }],
             priority: 0,
@@ -9689,6 +9890,7 @@ mod tests {
                     case: Case::Preserve,
                     transform: None,
                     text: Some("hierzulande".to_owned()),
+                    suppress_misspelled: false,
                 }],
             }],
             priority: 0,
@@ -9702,5 +9904,282 @@ mod tests {
             replacements(&matcher, "Heutzutage", &plain("Heutzutage")),
             ["Hierzulande"]
         );
+    }
+
+    #[test]
+    fn or_checks_chunk_per_branch_and_first_exact_chunks_unions_all_branches() {
+        let chunk = |tag: &str| {
+            Some(Box::new(rlt_ir::ChunkPat {
+                tag: tag.to_owned(),
+                regexp: false,
+            }))
+        };
+        let tok_chunk = |word: &str, c| TokenPat {
+            text: Some(word.to_owned()),
+            chunk: c,
+            ..Default::default()
+        };
+        let partial_or = Elem {
+            matcher: Matcher::Or(vec![
+                compile_token(&tok_chunk("a", chunk("B-NP"))).expect("tok"),
+                compile_token(&tok_chunk("b", None)).expect("tok"),
+            ]),
+            min: 1,
+            max: 1,
+            skip: 0,
+            has_ref: false,
+            has_next_exc: false,
+        };
+        assert_eq!(first_exact_chunks(&partial_or), None);
+
+        let full_or = Elem {
+            matcher: Matcher::Or(vec![
+                compile_token(&tok_chunk("a", chunk("B-NP"))).expect("tok"),
+                compile_token(&tok_chunk("b", chunk("I-NP"))).expect("tok"),
+                compile_token(&tok_chunk("c", chunk("B-NP"))).expect("tok"),
+            ]),
+            min: 1,
+            max: 1,
+            skip: 0,
+            has_ref: false,
+            has_next_exc: false,
+        };
+        assert_eq!(
+            first_exact_chunks(&full_or),
+            Some(vec!["B-NP".into(), "I-NP".into()])
+        );
+    }
+
+    #[test]
+    fn antipattern_honors_marker_and_ignores_skipped_rule_tokens() {
+        let antipattern = vec![
+            lit("the"),
+            Construct::MarkerStart,
+            lit("dog"),
+            Construct::MarkerEnd,
+        ];
+        // Antipattern `<marker>` determines overlap, not unmarked surrounding tokens.
+        let on_unmarked = ref_rule(vec![lit("the")], vec![antipattern.clone()]);
+        assert_eq!(hits(&IrMatcher::new(&[on_unmarked]), "the dog"), 1);
+
+        let on_marked = ref_rule(vec![lit("dog")], vec![antipattern]);
+        assert_eq!(hits(&IrMatcher::new(&[on_marked]), "the dog"), 0);
+
+        // Rule skips middle token ("foo"); antipattern matches only "foo", so rule still fires.
+        let skip_rule = Rule {
+            id: "AP_SKIP".to_owned(),
+            pattern: vec![
+                Construct::Token(TokenPat {
+                    text: Some("start".to_owned()),
+                    skip: Some(-1),
+                    ..Default::default()
+                }),
+                lit("end"),
+            ],
+            antipatterns: vec![vec![lit("foo")]],
+            message: String::new(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Text("fixed".to_owned())],
+            }],
+            priority: 0,
+        };
+        let m2 = IrMatcher::new(&[skip_rule]);
+        assert_eq!(hits(&m2, "start foo end"), 1);
+        assert_eq!(hits(&m2, "start end"), 1);
+    }
+
+    #[test]
+    fn match_from_is_non_backtracking_and_blocks_min_zero_skip_with_next_exception() {
+        // Non-backtracking skip: `a(skip=-1) b c` on `a b x a b c`: LT commits `b` at pos 1 and fails
+        // on `x != c` without backtracking `skip`.
+        let skip_a = Construct::Token(TokenPat {
+            text: Some("a".to_owned()),
+            skip: Some(-1),
+            ..Default::default()
+        });
+        let matcher = IrMatcher::new(&[ref_rule(vec![skip_a, lit("b"), lit("c")], vec![])]);
+        assert_eq!(hits(&matcher, "a b x b c"), 0);
+        assert_eq!(hits(&matcher, "a x b c"), 1);
+
+        // BE_PART_AGREEMENT_2 shape: `[adv (min=0, scope="next" exc="good")] + [participle]`.
+        // On "is so good", `adv` matches "so" and has `scope="next"` triggered by "good" (`pos+1`),
+        // which sets `prev_matched` even before/alongside lookahead so skipping `adv` is blocked too.
+        let opt_adv = Construct::Token(TokenPat {
+            text: Some("so".to_owned()),
+            min: Some(0),
+            exceptions: vec![ExceptionPat {
+                text: Some("good".to_owned()),
+                scope: ExceptionScope::Next,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let rule = ref_rule(vec![lit("is"), opt_adv, lit("good")], vec![]);
+        let be_matcher = IrMatcher::new(&[rule]);
+        assert_eq!(hits(&be_matcher, "is so good"), 0);
+        assert_eq!(hits(&be_matcher, "is good"), 1);
+    }
+
+    #[test]
+    fn suppress_misspelled_drops_unknown_non_synth_token_candidates() {
+        struct KnownOnly(&'static [&'static str]);
+        impl crate::Lexicon for KnownOnly {
+            fn word_tags(&self, word: &str) -> Vec<String> {
+                if self.0.contains(&word) {
+                    vec!["NN".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn similar_words(&self, _word: &str) -> Option<Vec<String>> {
+                None
+            }
+        }
+
+        let rule = |suppress: bool| Rule {
+            id: "SUPP_TOK".to_owned(),
+            pattern: vec![
+                Construct::MarkerStart,
+                Construct::Token(TokenPat {
+                    regexp: true,
+                    text: Some("cats|blorps".to_owned()),
+                    ..Default::default()
+                }),
+                Construct::MarkerEnd,
+            ],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Token {
+                    no: 1,
+                    case: Case::Keep,
+                    transform: Some(("s$".to_owned(), String::new())),
+                    text: None,
+                    suppress_misspelled: suppress,
+                }],
+            }],
+            priority: 0,
+        };
+        let lex: Arc<dyn crate::Lexicon> = Arc::new(KnownOnly(&["cat"]));
+        let dropped = IrMatcher::new(&[rule(true)]).with_lexicon(Arc::clone(&lex));
+        assert_eq!(replacements(&dropped, "cats", &plain("cats")), ["cat"]);
+        assert_eq!(
+            replacements(&dropped, "blorps", &plain("blorps")),
+            [] as [String; 0]
+        );
+
+        let kept = IrMatcher::new(&[rule(false)]).with_lexicon(Arc::clone(&lex));
+        assert_eq!(replacements(&kept, "blorps", &plain("blorps")), ["blorp"]);
+
+        let re_rule = Rule {
+            id: "SUPP_RE".to_owned(),
+            pattern: vec![Construct::Regexp {
+                pattern: r"\b(cats|blorps)\b".to_owned(),
+                mark: None,
+                case_sensitive: false,
+            }],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Token {
+                    no: 1,
+                    case: Case::Keep,
+                    transform: Some(("s$".to_owned(), String::new())),
+                    text: None,
+                    suppress_misspelled: true,
+                }],
+            }],
+            priority: 0,
+        };
+        let re_matcher = IrMatcher::new(&[re_rule]).with_lexicon(lex);
+        assert_eq!(
+            re_matcher.grammar_diagnostics("cats", &Analysis { tokens: vec![] })[0]
+                .suggestions
+                .iter()
+                .map(|s| s.replacement.as_str())
+                .collect::<Vec<_>>(),
+            ["cat"]
+        );
+        assert_eq!(
+            re_matcher.grammar_diagnostics("blorps", &Analysis { tokens: vec![] }),
+            [] as [Diagnostic; 0]
+        );
+    }
+
+    #[test]
+    fn disambig_add_and_remove_maintain_unknown_tag() {
+        use rlt_ir::{DisambigRule, TagAction, WdReading};
+
+        let dis = Disambiguator::new(&[
+            DisambigRule {
+                id: "ADD_KNOWN".to_owned(),
+                pattern: vec![lit("foo")],
+                antipatterns: vec![],
+                action: TagAction::Add {
+                    postags: vec!["NN".to_owned()],
+                    lemmas: vec!["foo".to_owned()],
+                },
+            },
+            DisambigRule {
+                id: "REM_ALL".to_owned(),
+                pattern: vec![lit("bar")],
+                antipatterns: vec![],
+                action: TagAction::Remove {
+                    postags: vec!["VB".to_owned()],
+                    lemmas: vec![],
+                    postag_regexp: false,
+                },
+            },
+            DisambigRule {
+                id: "ADD_PER_TOK".to_owned(),
+                pattern: vec![lit("baz")],
+                antipatterns: vec![],
+                action: TagAction::AddPerToken {
+                    readings: vec![WdReading {
+                        pos: Some("JJ".to_owned()),
+                        lemma: Some("baz".to_owned()),
+                    }],
+                },
+            },
+            DisambigRule {
+                id: "REM_PER_TOK".to_owned(),
+                pattern: vec![lit("qux")],
+                antipatterns: vec![],
+                action: TagAction::RemovePerToken {
+                    readings: vec![WdReading {
+                        pos: Some("RB".to_owned()),
+                        lemma: None,
+                    }],
+                },
+            },
+        ]);
+
+        let mut tokens = vec![
+            Token {
+                text: "foo".to_owned(),
+                tags: vec!["UNKNOWN".to_owned(), "SENT_START".to_owned()],
+                ..Default::default()
+            },
+            Token {
+                text: "bar".to_owned(),
+                tags: vec!["VB".to_owned(), "SENT_END".to_owned()],
+                ..Default::default()
+            },
+            Token {
+                text: "baz".to_owned(),
+                tags: vec!["UNKNOWN".to_owned()],
+                ..Default::default()
+            },
+            Token {
+                text: "qux".to_owned(),
+                tags: vec!["RB".to_owned()],
+                ..Default::default()
+            },
+        ];
+        dis.disambiguate(&mut tokens);
+        assert_eq!(tokens[0].tags, ["SENT_START", "NN"]);
+        assert_eq!(tokens[1].tags, ["SENT_END", "UNKNOWN"]);
+        assert_eq!(tokens[2].tags, ["JJ"]);
+        assert_eq!(tokens[3].tags, ["UNKNOWN"]);
     }
 }

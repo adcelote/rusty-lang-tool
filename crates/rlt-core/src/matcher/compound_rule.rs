@@ -207,8 +207,8 @@ impl CompoundRule {
         let mut scratch = MatchScratch::default();
         for ap in &self.anti_patterns {
             for from in 0..sentence.len() {
-                scratch.reset(ap, sentence, from);
-                if let Some(stop) = match_elements(ap, 0, sentence, from, &mut scratch, None)
+                scratch.reset(ap.len());
+                if let Some(stop) = match_elements(ap, sentence, from, &mut scratch, None)
                     && stop > from
                 {
                     immune[from..stop].fill(true);
