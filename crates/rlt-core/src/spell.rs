@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-use crate::{Analysis, Diagnostic, Engine, Source, Suggestion, recase};
+use crate::{Analysis, Diagnostic, Engine, Source, Suggestion, capitalize_first};
 
 /// Whether `c` is a Unicode nonspacing mark (`Mn`) — a combining diacritic. Such marks are never an
 /// independently-spellable unit, so the spell layer treats them as transparent: they don't count
@@ -29,7 +29,8 @@ const MIN_LEN: usize = 3;
 /// Cap on suggestions offered per misspelling.
 const MAX_SUGGESTIONS: usize = 5;
 
-/// Produce [`Source::Spelling`] diagnostics for every word-like token the engine does not know.
+/// Produce [`Source::Spelling`] diagnostics for every word-like token rejected by
+/// [`Engine::is_spelled_correctly`].
 /// `alphabet` is the script's lower-case letters — both the membership set a token must fall within
 /// to be checkable and the pool edit candidates are drawn from. Operating on `char`s (not bytes)
 /// keeps multibyte scripts correct: no edit can split a code point or yield invalid UTF-8.
@@ -38,6 +39,7 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
     analysis: &Analysis,
     alphabet: &str,
     message: &str,
+    priority: i32,
 ) -> Vec<Diagnostic> {
     let alphabet: Vec<char> = alphabet.chars().collect();
     let ascii_ok = ascii_mask(&alphabet);
@@ -48,7 +50,7 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
         if token.immunized
             || token.ignore_spelling
             || !is_checkable_with_mask(&token.text, &alphabet, &ascii_ok)
-            || engine.is_known(&token.text)
+            || engine.is_spelled_correctly(&token.text)
         {
             continue;
         }
@@ -58,7 +60,7 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
             message: message.to_owned(),
             suggestions: suggestions(engine, &token.text, &alphabet),
             source: Source::Spelling,
-            priority: 0,
+            priority,
         });
     }
     diagnostics
@@ -116,28 +118,120 @@ pub fn fuzz_edits1(word: &str, alphabet: &str) -> usize {
     edits1(&word.to_lowercase(), &alphabet).len()
 }
 
-/// Edit-distance-1 corrections that the engine recognizes, re-cased to match `word`, ranked.
+fn capitalize_into(s: &str, out: &mut String) {
+    out.clear();
+    let mut chars = s.chars();
+    if let Some(c) = chars.next() {
+        for u in c.to_uppercase() {
+            out.push(u);
+        }
+        out.push_str(chars.as_str());
+    }
+}
+
+fn push_spelled<E: Engine>(out: &mut Vec<String>, engine: &E, word: &str, cand: &str) -> bool {
+    if out.len() < MAX_SUGGESTIONS
+        && cand != word
+        && !out.iter().any(|s| s == cand)
+        && engine.is_spelled_correctly(cand)
+    {
+        out.push(cand.to_owned());
+        return true;
+    }
+    false
+}
+
+fn push_digraph_variant<E: Engine>(
+    out: &mut Vec<String>,
+    engine: &E,
+    word: &str,
+    word_starts_upper: bool,
+    cand: &str,
+) {
+    let cap = capitalize_first(cand);
+    if word_starts_upper {
+        if !push_spelled(out, engine, word, &cap) {
+            push_spelled(out, engine, word, cand);
+        }
+    } else if !push_spelled(out, engine, word, cand) && cap != cand {
+        push_spelled(out, engine, word, &cap);
+    }
+}
+
+/// Edit-distance-0 (casing / German `ß`↔`ss`) and edit-distance-1 corrections that pass
+/// [`Engine::is_valid_suggestion`].
 fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Suggestion> {
     // Strip combining marks before generating edits so candidates are base-letter forms the lexicon
-    // knows (the engine's `is_known` normalizes the same way). No-op for mark-free en/de/ru words.
+    // knows (the engine's lookup normalizes the same way). No-op for mark-free en/de/ru words.
     let lower: String = word
         .to_lowercase()
         .chars()
         .filter(|c| !is_combining_mark(*c))
         .collect();
+    let word_starts_upper = word.chars().next().is_some_and(char::is_uppercase);
+
+    let mut out = Vec::new();
+    let cap_lower = capitalize_first(&lower);
+    if word_starts_upper {
+        if !push_spelled(&mut out, engine, word, &cap_lower) {
+            push_spelled(&mut out, engine, word, &lower);
+        }
+    } else if !push_spelled(&mut out, engine, word, &lower) && cap_lower != lower {
+        push_spelled(&mut out, engine, word, &cap_lower);
+    }
+
+    if lower.contains('ß') || lower.contains("ss") {
+        let mut buf = String::with_capacity(lower.len() + 1);
+        for (idx, _) in lower.match_indices('ß') {
+            buf.clear();
+            buf.push_str(&lower[..idx]);
+            buf.push_str("ss");
+            buf.push_str(&lower[idx + 'ß'.len_utf8()..]);
+            push_digraph_variant(&mut out, engine, word, word_starts_upper, &buf);
+        }
+        for (idx, _) in lower.match_indices("ss") {
+            buf.clear();
+            buf.push_str(&lower[..idx]);
+            buf.push('ß');
+            buf.push_str(&lower[idx + 2..]);
+            push_digraph_variant(&mut out, engine, word, word_starts_upper, &buf);
+        }
+    }
+
     let mut known = BTreeSet::new();
+    let mut cap_buf = String::with_capacity(lower.len() + 8);
     for_each_edit1(&lower, alphabet, |cand| {
-        if !known.contains(cand) && engine.is_known(cand) {
+        if word_starts_upper {
+            capitalize_into(cand, &mut cap_buf);
+            if !known.contains(cap_buf.as_str())
+                && (engine.is_valid_suggestion(&cap_buf) || engine.is_valid_suggestion(cand))
+            {
+                known.insert(cap_buf.clone());
+            }
+        } else if !known.contains(cand) && engine.is_valid_suggestion(cand) {
             known.insert(cand.to_owned());
+        } else {
+            capitalize_into(cand, &mut cap_buf);
+            if cap_buf != cand
+                && !known.contains(cap_buf.as_str())
+                && engine.is_valid_suggestion(&cap_buf)
+            {
+                known.insert(cap_buf.clone());
+            }
         }
     });
 
-    known
-        .into_iter()
+    for cand in known {
+        if out.len() >= MAX_SUGGESTIONS {
+            break;
+        }
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out.into_iter()
         .take(MAX_SUGGESTIONS)
-        .map(|cand| Suggestion {
-            replacement: recase(word, &cand),
-        })
+        .map(|replacement| Suggestion { replacement })
         .collect()
 }
 
@@ -248,7 +342,7 @@ mod tests {
             tokens: vec![token("recieve")],
         };
 
-        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled");
+        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled", 0);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].source, Source::Spelling);
         assert!(
@@ -270,7 +364,7 @@ mod tests {
                 ..token("Sambal")
             }],
         };
-        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled");
+        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled", 0);
         assert_eq!(diags, []);
     }
 
@@ -282,7 +376,7 @@ mod tests {
         let analysis = Analysis {
             tokens: vec![token("the"), token("message")],
         };
-        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled");
+        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled", 0);
         assert_eq!(diags, [], "expected no diagnostics, got {diags:?}");
     }
 
@@ -294,7 +388,7 @@ mod tests {
         let analysis = Analysis {
             tokens: vec![token("42"), token("a"), token("x1y")],
         };
-        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled");
+        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled", 0);
         assert_eq!(diags, [], "expected no diagnostics, got {diags:?}");
     }
 
@@ -310,6 +404,7 @@ mod tests {
             },
             ASCII_ALPHABET,
             "misspelled",
+            0,
         );
         assert!(
             diags[0]
@@ -349,6 +444,7 @@ mod tests {
             },
             RU_ALPHABET,
             "misspelled",
+            0,
         );
         assert_eq!(diags.len(), 1, "expected one Cyrillic misspelling");
         assert!(
@@ -374,6 +470,7 @@ mod tests {
             },
             RU_ALPHABET,
             "misspelled",
+            0,
         );
         assert_eq!(diags, [], "expected no diagnostics, got {diags:?}");
         let diags = spelling_diagnostics(
@@ -383,6 +480,7 @@ mod tests {
             },
             RU_ALPHABET,
             "misspelled",
+            0,
         );
         assert!(
             diags[0]
@@ -446,7 +544,103 @@ mod tests {
         let analysis = Analysis {
             tokens: vec![ignored, token("recieve")],
         };
-        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled");
+        let diags = spelling_diagnostics(&engine, &analysis, ASCII_ALPHABET, "misspelled", 0);
         assert_eq!(diags.len(), 1);
+    }
+
+    struct CaseSensitiveSpellerEngine {
+        known: &'static [&'static str],
+        spelled_ok: &'static [&'static str],
+    }
+
+    impl Engine for CaseSensitiveSpellerEngine {
+        fn analyze(&self, _text: &str) -> Analysis {
+            Analysis::default()
+        }
+        fn is_known(&self, word: &str) -> bool {
+            self.known.contains(&word)
+        }
+        fn is_spelled_correctly(&self, word: &str) -> bool {
+            self.spelled_ok.contains(&word)
+        }
+        fn is_valid_suggestion(&self, candidate: &str) -> bool {
+            self.known.contains(&candidate) && self.spelled_ok.contains(&candidate)
+        }
+    }
+
+    #[test]
+    fn case_sensitive_speller_suggests_casing_umlauts_and_blocks_prohibited() {
+        let engine = CaseSensitiveSpellerEngine {
+            known: &[
+                "Haus", "müssen", "dass", "daß", "the", "The", "Straße", "Fluss",
+            ],
+            spelled_ok: &["Haus", "müssen", "dass", "the", "The", "Straße", "Fluss"],
+        };
+        let de_alpha = "abcdefghijklmnopqrstuvwxyzäöüß";
+        // Lowercase noun -> edit-0 capitalization "Haus".
+        let diags = spelling_diagnostics(
+            &engine,
+            &Analysis {
+                tokens: vec![token("haus")],
+            },
+            de_alpha,
+            "Tippfehler",
+            -3,
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].priority, -3);
+        assert_eq!(diags[0].suggestions[0].replacement, "Haus");
+
+        // Mixed-case lowercase word -> prefers "the" over "The".
+        let diags = spelling_diagnostics(
+            &engine,
+            &Analysis {
+                tokens: vec![token("tHe")],
+            },
+            ASCII_ALPHABET,
+            "misspelled",
+            -10,
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].suggestions[0].replacement, "the");
+
+        // Lowercase typo on capitalized noun -> suggests "Haus".
+        let diags = spelling_diagnostics(
+            &engine,
+            &Analysis {
+                tokens: vec![token("hauss")],
+            },
+            de_alpha,
+            "Tippfehler",
+            -3,
+        );
+        assert_eq!(diags[0].suggestions[0].replacement, "Haus");
+
+        // Umlaut + ß<->ss digraph suggestions, while prohibiting `daß` even though `known`.
+        let diags = spelling_diagnostics(
+            &engine,
+            &Analysis {
+                tokens: vec![
+                    token("müßen"),
+                    token("daß"),
+                    token("Strasse"),
+                    token("fluß"),
+                ],
+            },
+            de_alpha,
+            "Tippfehler",
+            -3,
+        );
+        assert_eq!(diags.len(), 4);
+        assert_eq!(diags[0].suggestions[0].replacement, "müssen");
+        let dass_sugs: Vec<&str> = diags[1]
+            .suggestions
+            .iter()
+            .map(|s| s.replacement.as_str())
+            .collect();
+        assert!(dass_sugs.contains(&"dass"));
+        assert!(!dass_sugs.contains(&"daß"));
+        assert_eq!(diags[2].suggestions[0].replacement, "Straße");
+        assert_eq!(diags[3].suggestions[0].replacement, "Fluss");
     }
 }

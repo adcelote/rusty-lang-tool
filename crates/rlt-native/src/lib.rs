@@ -57,9 +57,20 @@ pub enum NativeError {
     /// The compound rule's lists or anti-patterns are malformed.
     #[error("loading the compound rule: {0}")]
     CompoundRule(String),
+    /// The spelling artifact (`spell.rkyv`) is malformed.
+    #[error("loading spelling artifact: {0}")]
+    Spelling(#[from] rlt_spell::SpellError),
     /// An artifact file could not be read.
     #[error("reading artifact: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Load LT's compiled spelling oracle (`spell.rkyv`) from raw bytes.
+///
+/// # Errors
+/// Returns [`NativeError::Spelling`] if the bytes are invalid or unsupported.
+pub fn load_spelling(bytes: &[u8]) -> Result<Arc<rlt_spell::LtSpelling>, NativeError> {
+    Ok(Arc::new(rlt_spell::LtSpelling::from_bytes(bytes)?))
 }
 
 /// The native analysis engine: sentence segmentation + tokenization + FST POS tagging + (optional)
@@ -72,6 +83,8 @@ pub struct NativeEngine {
     disambiguator: Option<Disambiguator>,
     /// LanguageTool's chunker (English), run after tagging and before disambiguation.
     chunker: Option<Arc<EnglishChunker>>,
+    /// LanguageTool's optional spelling oracle (`spell.rkyv`) for L1 spellchecking.
+    spelling: Option<Arc<rlt_spell::LtSpelling>>,
     /// The structural tagset this language's grammar anchors on (Penn vs STTS).
     tagset: &'static TagSet,
     /// Elision clitics that split off a leading apostrophe-word (French/Italian); empty otherwise.
@@ -98,6 +111,7 @@ impl NativeEngine {
             },
             disambiguator: None,
             chunker: None,
+            spelling: None,
             tagset: &rlt_lang::EN.tagset,
             elision: &[],
             sentence_start_lowercase: false,
@@ -150,6 +164,26 @@ impl NativeEngine {
         self
     }
 
+    /// Attach LanguageTool's spelling artifact (`spell.rkyv`) to answer L1 spellchecking directly.
+    #[must_use]
+    pub fn with_spelling(mut self, spelling: Arc<rlt_spell::LtSpelling>) -> Self {
+        self.spelling = Some(spelling);
+        self
+    }
+
+    /// Detach any loaded `spell.rkyv` so L1 falls back to the tagger lexicon (`is_known`).
+    #[must_use]
+    pub fn without_spelling(mut self) -> Self {
+        self.spelling = None;
+        self
+    }
+
+    /// The attached L1 spelling oracle, if `spell.rkyv` was loaded.
+    #[must_use]
+    pub fn spelling(&self) -> Option<&Arc<rlt_spell::LtSpelling>> {
+        self.spelling.as_ref()
+    }
+
     /// `cfg`'s chunker artifact (`resources/<code>/chunker.rkyv`, built by `cargo xtask
     /// build-chunker`) when it exists; only English has one.
     #[must_use]
@@ -159,6 +193,13 @@ impl NativeEngine {
             cfg.resource_dir()
         )))
         .filter(|p| p.exists())
+    }
+
+    /// `cfg`'s optional spelling artifact (`resources/<code>/spell.rkyv`, built by
+    /// `cargo xtask build-spell --lang <code>`) when it exists.
+    #[must_use]
+    pub fn default_spelling_path(cfg: &LangConfig) -> Option<PathBuf> {
+        Some(PathBuf::from(cfg.spell_path())).filter(|p| p.exists())
     }
 
     /// The language's compound splitter over this engine's dictionary, for the synthesizer's compound
@@ -227,6 +268,7 @@ impl NativeEngine {
             },
             disambiguator: None,
             chunker: None,
+            spelling: None,
             tagset: &cfg.tagset,
             elision: cfg.elision,
             sentence_start_lowercase: cfg.sentence_start_lowercase,
@@ -237,8 +279,9 @@ impl NativeEngine {
 
     /// Load from files on disk — the native path. `disambig` (the `disambig.rkyv` artifact) is
     /// optional; without it the engine emits raw, un-disambiguated lexicon tags. So is `chunker`
-    /// (`chunker.rkyv`, see [`default_chunker_path`](Self::default_chunker_path)); without it
-    /// tokens carry no chunk tags.
+    /// (`chunker.rkyv`, see [`default_chunker_path`](Self::default_chunker_path)) and `spelling`
+    /// (`spell.rkyv`, see [`default_spelling_path`](Self::default_spelling_path)); without
+    /// `spelling`, L1 falls back to the tagger lexicon.
     ///
     /// # Errors
     /// Returns [`NativeError`] if a file is missing or an artifact is malformed.
@@ -248,6 +291,7 @@ impl NativeEngine {
         tagger: &Path,
         disambig: Option<&Path>,
         chunker: Option<&Path>,
+        spelling: Option<&Path>,
     ) -> Result<Self, NativeError> {
         let mut engine = Self::from_bytes(
             cfg,
@@ -278,11 +322,15 @@ impl NativeEngine {
         if let Some(path) = chunker {
             engine.chunker = Some(Arc::new(EnglishChunker::from_bytes(&std::fs::read(path)?)?));
         }
+        if let Some(path) = spelling {
+            engine = engine.with_spelling(load_spelling(&std::fs::read(path)?)?);
+        }
         Ok(engine)
     }
 
     /// Load `cfg`'s artifacts from their default paths (`segment.srx`, `resources/<code>/tagger.rkyv`,
-    /// and `disambig.rkyv` and `chunker.rkyv` when they exist) — the engine the CLI and the oracle tasks check with.
+    /// and `disambig.rkyv`, `chunker.rkyv`, and `spell.rkyv` when they exist) — the engine the CLI
+    /// and the oracle tasks check with.
     ///
     /// # Errors
     /// Returns [`NativeError`] if a file is missing or an artifact is malformed.
@@ -294,6 +342,7 @@ impl NativeEngine {
             Path::new(&cfg.tagger_path()),
             disambig.exists().then_some(disambig.as_path()),
             Self::default_chunker_path(cfg).as_deref(),
+            Self::default_spelling_path(cfg).as_deref(),
         )
     }
 }
@@ -389,6 +438,22 @@ impl Engine for NativeEngine {
     fn is_known(&self, word: &str) -> bool {
         self.words.is_known(word)
     }
+
+    fn is_spelled_correctly(&self, word: &str) -> bool {
+        match &self.spelling {
+            Some(spelling) => !spelling.is_misspelled(word),
+            None => self.words.is_known(word),
+        }
+    }
+
+    fn is_valid_suggestion(&self, candidate: &str) -> bool {
+        match &self.spelling {
+            // Fast FST pre-filter avoids running Hunspell/Morfologik on hundreds of garbage edit-1
+            // candidates while guaranteeing every offered suggestion passes LT's speller.
+            Some(spelling) => self.words.is_known(candidate) && !spelling.is_misspelled(candidate),
+            None => self.words.is_known(candidate),
+        }
+    }
 }
 
 /// The POS dictionary as a morfologik automaton, from its `.dict` bytes and `.info` text.
@@ -433,8 +498,9 @@ impl Segmenter {
     }
 }
 
-/// The language's rule for compounds written apart (LT's `DE_COMPOUNDS`, `EN_COMPOUNDS`) over its
-/// compound lists `lists` (the `compound-rule.txt` artifact), or `None` for a language without one.
+/// The language's rule for compounds written apart (LT's `DE_COMPOUNDS`, `EN_COMPOUNDS`,
+/// `ES_COMPOUNDS`) over its compound lists `lists` (the `compound-rule.txt` artifact), or
+/// `None` for a language without one.
 ///
 /// # Errors
 /// Returns [`NativeError::CompoundRule`] if a list line or an anti-pattern is malformed.

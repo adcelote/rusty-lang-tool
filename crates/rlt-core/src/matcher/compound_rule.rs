@@ -1,4 +1,5 @@
-//! LanguageTool's rule for compounds written as separate words (`DE_COMPOUNDS`, `EN_COMPOUNDS`).
+//! LanguageTool's rule for compounds written as separate words (`DE_COMPOUNDS`, `EN_COMPOUNDS`,
+//! `ES_COMPOUNDS`).
 //!
 //! Ported from LT v6.8: `AbstractCompoundRule.match` and its helpers
 //! (`languagetool-core/src/main/java/org/languagetool/rules/AbstractCompoundRule.java:107-289`),
@@ -321,7 +322,7 @@ impl CompoundRule {
                 msg = Some(&self.spec.with_or_without_hyphen);
             }
             let original = text.get(head.start..last.end).unwrap_or_default();
-            let replacement = filter_replacements(replacement, original, lexicon);
+            let replacement = filter_replacements(replacement, original, lexicon, &self.spec.lang);
             if replacement.is_empty() {
                 return None;
             }
@@ -415,18 +416,26 @@ fn merge_compound(s: &str, uncapitalize_mid_words: bool) -> String {
 }
 
 /// `filterReplacements` (lines 207-216): runs of dashes become one; a replacement is kept if it
-/// changes the text and the speller accepts it (any, without spelling data, as LT's default
-/// `isMisspelled`).
+/// changes the text and the rule's `isMisspelled` accepts it. LT's Spanish `CompoundRule`
+/// overrides `isMisspelled` to ask `!SpanishTagger.tag(word).isTagged()` instead of the speller;
+/// the default asks `Lexicon::is_misspelled` (accepting all when no spelling data is loaded).
 fn filter_replacements(
     replacements: Vec<String>,
     original: &str,
     lexicon: Option<&Arc<dyn Lexicon>>,
+    lang: &str,
 ) -> Vec<String> {
     replacements
         .into_iter()
         .map(|r| collapse_dashes(&r))
         .filter(|r| r != original)
-        .filter(|r| !lexicon.and_then(|l| l.is_misspelled(r)).unwrap_or(false))
+        .filter(|r| {
+            if lang == "es" {
+                !lexicon.is_some_and(|l| l.word_tags(r).is_empty())
+            } else {
+                !lexicon.and_then(|l| l.is_misspelled(r)).unwrap_or(false)
+            }
+        })
         .collect()
 }
 
@@ -665,5 +674,88 @@ mod tests {
         );
         assert_eq!(to_id("X_Ärger", "de"), "X_AERGER");
         assert_eq!(sentence_ranges(&tokens("a b")).len(), 1);
+    }
+
+    struct EsTagLexicon;
+
+    impl Lexicon for EsTagLexicon {
+        fn word_tags(&self, word: &str) -> Vec<String> {
+            match word {
+                "Guinea-Conakri" | "sudoeste" => vec!["NC00000".to_owned()],
+                _ => Vec::new(),
+            }
+        }
+        fn is_known(&self, word: &str) -> bool {
+            !self.word_tags(word).is_empty()
+        }
+        fn is_known_phrase(&self, _phrase: &str) -> bool {
+            false
+        }
+        fn readings(&self, _word: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn spell_alphabet(&self) -> &'static str {
+            "abcdefghijklmnopqrstuvwxyzáéíóúüñ"
+        }
+        fn similar_words(&self, _word: &str) -> Option<Vec<String>> {
+            None
+        }
+        fn is_misspelled(&self, _word: &str) -> Option<bool> {
+            // Even when speller is silent/permissive, ES_COMPOUNDS must require `word_tags`.
+            Some(false)
+        }
+    }
+
+    #[test]
+    fn es_compounds_uses_tagger_tags_not_speller() {
+        let r = CompoundRule::new(
+            CompoundRuleSpec {
+                id: "ES_COMPOUNDS".to_owned(),
+                lang: "es".to_owned(),
+                with_hyphen: "hyphen".to_owned(),
+                without_hyphen: "joined".to_owned(),
+                with_or_without_hyphen: "either".to_owned(),
+                sub_rule_specific_ids: true,
+                anti_patterns: Vec::new(),
+                priority: Arc::new(|_| 50),
+            },
+            "Guinea-Conakri*\nsud-oeste\nsur-oeste\n",
+        )
+        .unwrap();
+        let lex: Arc<dyn Lexicon> = Arc::new(EsTagLexicon);
+        let run = |text: &str| {
+            r.diagnostics(text, &tokens(text), Some(&lex))
+                .into_iter()
+                .map(|d| {
+                    (
+                        d.code,
+                        d.suggestions
+                            .into_iter()
+                            .map(|s| s.replacement)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run("En Guinea Conakri hoy"),
+            vec![(
+                "ES_COMPOUNDS_GUINEA_CONAKRI".to_owned(),
+                vec!["Guinea-Conakri".to_owned()]
+            )]
+        );
+        // `sud-oeste` is untagged, so only `sudoeste` passes `SpanishTagger.tag().isTagged()`.
+        assert_eq!(
+            run("hacia el sud oeste"),
+            vec![(
+                "ES_COMPOUNDS_SUD_OESTE".to_owned(),
+                vec!["sudoeste".to_owned()]
+            )]
+        );
+        // Neither `sur-oeste` nor `suroeste` is tagged in `EsTagLexicon`.
+        assert_eq!(
+            run("hacia el sur oeste"),
+            Vec::<(String, Vec<String>)>::new()
+        );
     }
 }

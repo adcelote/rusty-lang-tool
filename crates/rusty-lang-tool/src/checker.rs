@@ -305,6 +305,7 @@ fn read_resources(
         } else {
             Vec::new()
         },
+        spell: read(lang.join("spell.rkyv"), false)?,
     };
     let total = [
         &bytes.tagger,
@@ -313,6 +314,7 @@ fn read_resources(
         &bytes.confusion,
         &bytes.synth,
         &bytes.compound_rule,
+        &bytes.spell,
     ]
     .iter()
     .map(|b| b.len() as u64)

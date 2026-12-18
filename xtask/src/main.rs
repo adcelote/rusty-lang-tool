@@ -25,6 +25,7 @@
 mod bench;
 mod chunker;
 mod coverage;
+mod eval_real;
 mod fuzz_seeds;
 mod metrics;
 mod priorities;
@@ -121,8 +122,8 @@ enum Task {
         #[arg(long, default_value = "en")]
         lang: String,
     },
-    /// Write the compound lists of `--lang`'s compound rule (`DE_COMPOUNDS`, `EN_COMPOUNDS`) to
-    /// its artifact.
+    /// Write the compound lists of `--lang`'s compound rule (`DE_COMPOUNDS`, `EN_COMPOUNDS`,
+    /// `ES_COMPOUNDS`) to its artifact.
     BuildCompoundRule {
         /// Language ISO code.
         #[arg(long)]
@@ -347,6 +348,10 @@ enum Task {
         #[arg(long)]
         record: bool,
     },
+    /// Compare our full native cascade (L1+L2+optional L3) against full LanguageTool 6.8 on
+    /// real-world text corpora or GEC benchmarks (plain text, JSONL, TSV, M2), writing
+    /// `target/eval-real/<lang>/`.
+    EvalReal(eval_real::Options),
     /// Point the docs at the benchmark run and coverage snapshot they report (`metrics/docs.json`)
     /// and print the pin. Each takes a run id (`<date>-<commit>`) or `latest`; omitted ones keep
     /// their current value.
@@ -421,6 +426,7 @@ fn main() -> Result<()> {
         Task::WebManifest { out, langs } => web_manifest(&out, &langs),
         Task::AuditRules { lang } => audit_rules(lang_cfg(&lang)?),
         Task::Coverage { lang, record } => coverage::run(lang_cfg(&lang)?, &lt_version(), record),
+        Task::EvalReal(opts) => eval_real::run(lang_cfg(&opts.lang)?, &lt_version(), &opts),
         Task::DocsMetrics { bench, coverage } => {
             metrics::pin(bench.as_deref(), coverage.as_deref())
         }
@@ -1893,7 +1899,7 @@ fn web_manifest(out: &Path, langs: &[String]) -> Result<()> {
             // Word-form synthesis for `<match postag>` suggestions (de). Only for languages that
             // configure it, so a stale file left in `resources/<code>/` is never shipped.
             ("synth.rkyv", false, cfg.synth_path()),
-            // The compound rule's lists (DE_COMPOUNDS, EN_COMPOUNDS), likewise only where ported.
+            // The compound rule's lists (DE_COMPOUNDS, EN_COMPOUNDS, ES_COMPOUNDS), likewise only where ported.
             ("compound-rule.txt", false, cfg.compound_rule_path()),
         ] {
             if (name == "synth.rkyv" && cfg.synth.is_none())
@@ -2510,6 +2516,7 @@ fn build_confusion_from_counts(
         cfg,
         Path::new(cfg.segment_srx_path()),
         &std::path::PathBuf::from(cfg.tagger_path()),
+        None,
         None,
         None,
     )

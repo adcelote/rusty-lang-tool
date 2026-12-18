@@ -57,11 +57,12 @@ pub struct Manifest {
 
 /// The files a language needs, and the ones it may ship.
 pub(crate) const REQUIRED_FILES: [&str; 2] = ["tagger.rkyv", "grammar.rkyv"];
-pub(crate) const OPTIONAL_FILES: [&str; 4] = [
+pub(crate) const OPTIONAL_FILES: [&str; 5] = [
     "disambig.rkyv",
     "confusion.rkyv",
     "synth.rkyv",
     "compound-rule.txt",
+    "spell.rkyv",
 ];
 pub(crate) const SEGMENT_SRX: &str = "segment.srx";
 

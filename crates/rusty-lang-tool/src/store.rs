@@ -317,6 +317,7 @@ impl Store {
             confusion: next(),
             synth: next(),
             compound_rule: next(),
+            spell: next(),
         })
     }
 }

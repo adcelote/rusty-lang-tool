@@ -10,6 +10,7 @@
 //! - `AdvancedSynthesizerFilter` (`de`, `es`)
 //! - `ConfusionCheckFilter` (`es`)
 //! - `FindSuggestionsFilter` (`es`)
+//! - `PostponedAdjectiveConcordanceFilter` (`es`)
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -76,6 +77,9 @@ pub(crate) enum PostFilter {
         remove_suggestions_re: Option<Arc<Regex>>,
         suppress_match: bool,
         is_diacritics: bool,
+    },
+    PostponedAdjectiveConcordance {
+        add_comma: bool,
     },
 }
 
@@ -166,6 +170,14 @@ impl PostFilter {
             "org.languagetool.rules.es.FindSuggestionsFilter" => {
                 Self::compile_find_suggestions(args)
             }
+            "org.languagetool.rules.es.PostponedAdjectiveConcordanceFilter" => {
+                if !synthesis {
+                    return None;
+                }
+                Some(Self::PostponedAdjectiveConcordance {
+                    add_comma: arg("addComma").is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                })
+            }
             _ => None,
         }
     }
@@ -211,6 +223,7 @@ impl PostFilter {
                 | Self::NumberInWord { .. }
                 | Self::AdvancedSynthesizer { .. }
                 | Self::FindSuggestions { .. }
+                | Self::PostponedAdjectiveConcordance { .. }
         )
     }
 
@@ -220,6 +233,7 @@ impl PostFilter {
             class,
             "org.languagetool.rules.es.AdvancedSynthesizerFilter"
                 | "org.languagetool.rules.de.AdvancedSynthesizerFilter"
+                | "org.languagetool.rules.es.PostponedAdjectiveConcordanceFilter"
         )
     }
 
@@ -273,6 +287,9 @@ impl PostFilter {
                 *suppress_match,
                 *is_diacritics,
             ),
+            Self::PostponedAdjectiveConcordance { add_comma } => {
+                eval_postponed_adj_concordance(ctx, *add_comma)
+            }
         }
     }
 }
@@ -1185,6 +1202,613 @@ fn format_find_suggestions(
     out
 }
 
+const PAF_MAX_LEVELS: usize = 4;
+const SEEN_MS: u8 = 1 << 0;
+const SEEN_FS: u8 = 1 << 1;
+const SEEN_MP: u8 = 1 << 2;
+const SEEN_FP: u8 = 1 << 3;
+
+struct PafPatterns {
+    nom: Arc<Regex>,
+    nom_ms: Arc<Regex>,
+    nom_fs: Arc<Regex>,
+    nom_mp: Arc<Regex>,
+    nom_mn: Arc<Regex>,
+    nom_fp: Arc<Regex>,
+    nom_cs: Arc<Regex>,
+    nom_cp: Arc<Regex>,
+    nom_det: Arc<Regex>,
+    gn_any: Arc<Regex>,
+    gn_dis_ms: Arc<Regex>,
+    gn_dis_fs: Arc<Regex>,
+    gn_dis_mp: Arc<Regex>,
+    gn_dis_fp: Arc<Regex>,
+    gn_dis_cs: Arc<Regex>,
+    gn_dis_cp: Arc<Regex>,
+    det: Arc<Regex>,
+    det_cs: Arc<Regex>,
+    det_ms: Arc<Regex>,
+    det_fs: Arc<Regex>,
+    det_mp: Arc<Regex>,
+    det_fp: Arc<Regex>,
+    gn_ms: Arc<Regex>,
+    gn_fs: Arc<Regex>,
+    gn_mp: Arc<Regex>,
+    gn_fp: Arc<Regex>,
+    gn_cp: Arc<Regex>,
+    gn_cs: Arc<Regex>,
+    adjectiu: Arc<Regex>,
+    adjectiu_ms: Arc<Regex>,
+    adjectiu_fs: Arc<Regex>,
+    adjectiu_mp: Arc<Regex>,
+    adjectiu_fp: Arc<Regex>,
+    adjectiu_cp: Arc<Regex>,
+    adjectiu_cs: Arc<Regex>,
+    adjectiu_s: Arc<Regex>,
+    adjectiu_p: Arc<Regex>,
+    adverbi: Arc<Regex>,
+    conjuncio: Arc<Regex>,
+    puntuacio: Arc<Regex>,
+    loc_adv: Arc<Regex>,
+    adverbis_acceptats: Arc<Regex>,
+    coordinacio_ioni: Arc<Regex>,
+    keep_count: Arc<Regex>,
+    keep_count2: Arc<Regex>,
+    stop_count: Arc<Regex>,
+    preposicions: Arc<Regex>,
+    preposicio_canvi_nivell: Arc<Regex>,
+    verb: Arc<Regex>,
+    gv: Arc<Regex>,
+    synth_cp: Arc<Regex>,
+    synth_cs: Arc<Regex>,
+    synth_p: Arc<Regex>,
+    synth_ms: Arc<Regex>,
+    synth_fs: Arc<Regex>,
+    synth_mp: Arc<Regex>,
+    synth_fp: Arc<Regex>,
+}
+
+fn paf_patterns() -> &'static PafPatterns {
+    static PATS: OnceLock<PafPatterns> = OnceLock::new();
+    PATS.get_or_init(|| {
+        let c = |pat: &str| compile_full(pat).expect("valid static PAF regex");
+        PafPatterns {
+            nom: c("N.*"),
+            nom_ms: c("N.MS.*|PI0MS000"),
+            nom_fs: c("N.FS.*|PI0FS000"),
+            nom_mp: c("N.MP.*"),
+            nom_mn: c("N.MN.*"),
+            nom_fp: c("N.FP.*"),
+            nom_cs: c("N.CS.*"),
+            nom_cp: c("N.CP.*"),
+            nom_det: c("N.*|D[NDA0I].*|PI0[MF]S000"),
+            gn_any: c("_GN_.*"),
+            gn_dis_ms: c("_GN_MS"),
+            gn_dis_fs: c("_GN_FS"),
+            gn_dis_mp: c("_GN_MP"),
+            gn_dis_fp: c("_GN_FP"),
+            gn_dis_cs: c("_GN_[MF]S"),
+            gn_dis_cp: c("_GN_[MF]P"),
+            det: c("D[NDA0IP].*"),
+            det_cs: c("D[NDA0IP]0CS0"),
+            det_ms: c("D[NDA0IP]0MS0"),
+            det_fs: c("D[NDA0IP]0FS0"),
+            det_mp: c("D[NDA0IP]0MP0"),
+            det_fp: c("D[NDA0IP]0FP0"),
+            gn_ms: c("N.[MC][SN].*|A..[MC][SN].*|V.P..SM.?|PX.MS.*|D[NDA0I]0MS0|PI0MS000"),
+            gn_fs: c("N.[FC][SN].*|A..[FC][SN].*|V.P..SF.?|PX.FS.*|D[NDA0I]0FS0|PI0FS000"),
+            gn_mp: c("N.[MC][PN].*|A..[MC][PN].*|V.P..PM.?|PX.MP.*|D[NDA0I]0MP0"),
+            gn_fp: c("N.[FC][PN].*|A..[FC][PN].*|V.P..PF.?|PX.FP.*|D[NDA0I]0FP0"),
+            gn_cp: c("N.[FMC][PN].*|A..[FMC][PN].*|D[NDA0I]0[FM]P0"),
+            gn_cs: c("N.[FMC][SN].*|A..[FMC][SN].*|D[NDA0I]0[FM]S0|PI0[MFC]S000"),
+            adjectiu: c("AQ.*|V.P.*|PX.*|.*LOC_ADJ.*"),
+            adjectiu_ms: c("A..[MC][SN].*|V.P..SM.?|PX.MS.*"),
+            adjectiu_fs: c("A..[FC][SN].*|V.P..SF.?|PX.FS.*"),
+            adjectiu_mp: c("A..[MC][PN].*|V.P..PM.?|PX.MP.*"),
+            adjectiu_fp: c("A..[FC][PN].*|V.P..PF.?|PX.FP.*"),
+            adjectiu_cp: c("A..C[PN].*"),
+            adjectiu_cs: c("A..C[SN].*"),
+            adjectiu_s: c("A...[SN].*|V.P..S..?|PX..S.*"),
+            adjectiu_p: c("A...[PN].*|V.P..P..?|PX..P.*"),
+            adverbi: c("R.|.*LOC_ADV.*"),
+            conjuncio: c("C.|.*LOC_CONJ.*"),
+            puntuacio: c("_PUNCT"),
+            loc_adv: c(".*LOC_ADV.*"),
+            adverbis_acceptats: c("RG_before"),
+            coordinacio_ioni: c("y|e|o|u|ni"),
+            keep_count: c("A.*|N.*|D[NAIDP].*|SPS.*|SP:DA|.*LOC_ADV.*|V.P.*|_PUNCT.*|.*LOC_ADJ.*|PX.*|PI0.S000|UNKNOWN|V.N.{4}"),
+            keep_count2: c(",|y|e|o|ni|u"),
+            stop_count: c(";|lo"),
+            preposicions: c("SP.*"),
+            preposicio_canvi_nivell: c("de|del|en|sobre|a|entre|por|con|sin|contra|para"),
+            verb: c("V.[^P].*|_GV_"),
+            gv: c("_GV_"),
+            synth_cp: c("A..CP."),
+            synth_cs: c("A..CS."),
+            synth_p: c("A...P.|V.P..P.|PX..P.*"),
+            synth_ms: c("A..MS.|V.P..SM|PX.MS.*"),
+            synth_fs: c("A..FS.|V.P..SF|PX.FS.*"),
+            synth_mp: c("A..MP.|V.P..PM|PX.MP.*"),
+            synth_fp: c("A..FP.|V.P..PF|PX.FP.*"),
+        }
+    })
+}
+
+fn paf_match_postag(tok: &Token, re: &Regex) -> bool {
+    if tok.tags.is_empty() {
+        re.is_match("UNKNOWN")
+    } else {
+        tok.tags.iter().any(|t| re.is_match(t))
+    }
+}
+
+#[derive(Default)]
+struct PafApparitions {
+    adverb: bool,
+    conjunction: bool,
+    punctuation: bool,
+}
+
+impl PafApparitions {
+    fn reset(&mut self) {
+        self.adverb = false;
+        self.conjunction = false;
+        self.punctuation = false;
+    }
+
+    fn keep_counting(&self, tok: &Token, p: &PafPatterns) -> bool {
+        let seen = u8::from(self.adverb) + u8::from(self.conjunction) + u8::from(self.punctuation);
+        if seen >= 2 || (self.punctuation && paf_match_postag(tok, &p.puntuacio)) {
+            return false;
+        }
+        (paf_match_postag(tok, &p.keep_count)
+            || p.keep_count2.is_match(&tok.text)
+            || paf_match_postag(tok, &p.adverbis_acceptats))
+            && !p.stop_count.is_match(&tok.text)
+            && (!paf_match_postag(tok, &p.gv) || paf_match_postag(tok, &p.gn_any))
+    }
+
+    fn update(&mut self, tok: &Token, p: &PafPatterns) {
+        if paf_match_postag(tok, &p.nom) || paf_match_postag(tok, &p.adjectiu) {
+            self.reset();
+            return;
+        }
+        self.adverb |= paf_match_postag(tok, &p.adverbi);
+        self.conjunction |= paf_match_postag(tok, &p.conjuncio);
+        self.punctuation |= paf_match_postag(tok, &p.puntuacio) || tok.text == ",";
+    }
+}
+
+#[derive(Default)]
+struct PafCounts {
+    nom: [i32; PAF_MAX_LEVELS],
+    ms: [i32; PAF_MAX_LEVELS],
+    fs: [i32; PAF_MAX_LEVELS],
+    mp: [i32; PAF_MAX_LEVELS],
+    mn: [i32; PAF_MAX_LEVELS],
+    fp: [i32; PAF_MAX_LEVELS],
+    cs: [i32; PAF_MAX_LEVELS],
+    cp: [i32; PAF_MAX_LEVELS],
+    dms: [i32; PAF_MAX_LEVELS],
+    dfs: [i32; PAF_MAX_LEVELS],
+    dmp: [i32; PAF_MAX_LEVELS],
+    dfp: [i32; PAF_MAX_LEVELS],
+    gn: [i32; PAF_MAX_LEVELS],
+    det: [i32; PAF_MAX_LEVELS],
+    level: usize,
+    seen_mask: u8,
+}
+
+struct PafLevelVerdict {
+    is_plural: bool,
+    more_than_one_noun: bool,
+    level: usize,
+}
+
+fn paf_record_nominal(
+    c: &mut PafCounts,
+    sent: &[Token],
+    idx: usize,
+    prev_is_noun: &mut bool,
+    p: &PafPatterns,
+) {
+    let t = &sent[idx];
+    let lvl = c.level;
+    if !*prev_is_noun {
+        if paf_match_postag(t, &p.nom)
+            || (idx > 1
+                && !paf_match_postag(t, &p.nom)
+                && paf_match_postag(t, &p.adjectiu)
+                && paf_match_postag(&sent[idx - 1], &p.det))
+        {
+            if paf_match_postag(t, &p.gn_dis_ms) {
+                c.ms[lvl] += 1;
+                c.seen_mask |= SEEN_MS;
+            }
+            if paf_match_postag(t, &p.gn_dis_fs) {
+                c.fs[lvl] += 1;
+                c.seen_mask |= SEEN_FS;
+            }
+            if paf_match_postag(t, &p.gn_dis_mp) {
+                c.mp[lvl] += 1;
+                c.seen_mask |= SEEN_MP;
+            }
+            if paf_match_postag(t, &p.gn_dis_fp) {
+                c.fp[lvl] += 1;
+                c.seen_mask |= SEEN_FP;
+            }
+        }
+        if !paf_match_postag(t, &p.gn_any) {
+            if paf_match_postag(t, &p.nom_ms) {
+                c.ms[lvl] += 1;
+                c.seen_mask |= SEEN_MS;
+            } else if paf_match_postag(t, &p.nom_fs) {
+                c.fs[lvl] += 1;
+                c.seen_mask |= SEEN_FS;
+            } else if paf_match_postag(t, &p.nom_mp) {
+                c.mp[lvl] += 1;
+                c.seen_mask |= SEEN_MP;
+            } else if paf_match_postag(t, &p.nom_mn) {
+                c.mn[lvl] += 1;
+                c.seen_mask |= SEEN_MS | SEEN_MP;
+            } else if paf_match_postag(t, &p.nom_fp) {
+                c.fp[lvl] += 1;
+                c.seen_mask |= SEEN_FP;
+            } else if paf_match_postag(t, &p.nom_cs) {
+                c.cs[lvl] += 1;
+                c.seen_mask |= SEEN_MS | SEEN_FS;
+            } else if paf_match_postag(t, &p.nom_cp) {
+                c.cp[lvl] += 1;
+                c.seen_mask |= SEEN_MP | SEEN_FP;
+            }
+        }
+    }
+    if paf_match_postag(t, &p.nom) {
+        c.nom[lvl] += 1;
+        *prev_is_noun = true;
+    } else {
+        *prev_is_noun = false;
+    }
+}
+
+fn paf_scan_backward(sent: &[Token], pos: usize, p: &PafPatterns) -> PafCounts {
+    let mut c = PafCounts::default();
+    let mut prev_is_noun = false;
+    let mut app = PafApparitions::default();
+    let mut i = 1usize;
+
+    while pos > i && app.keep_counting(&sent[pos - i], p) && c.level < PAF_MAX_LEVELS {
+        let idx = pos - i;
+        let t = &sent[idx];
+        let lvl = c.level;
+        paf_record_nominal(&mut c, sent, idx, &mut prev_is_noun, p);
+        if paf_match_postag(t, &p.det_cs) {
+            if paf_match_postag(&sent[idx + 1], &p.nom_ms) {
+                c.dms[lvl] += 1;
+                c.seen_mask |= SEEN_MS;
+            }
+            if paf_match_postag(&sent[idx + 1], &p.nom_fs) {
+                c.dfs[lvl] += 1;
+                c.seen_mask |= SEEN_FS;
+            }
+        }
+        if !paf_match_postag(t, &p.adverbi) {
+            if paf_match_postag(t, &p.det_ms) {
+                c.dms[lvl] += 1;
+                c.seen_mask |= SEEN_MS;
+            }
+            if paf_match_postag(t, &p.det_fs) {
+                c.dfs[lvl] += 1;
+                c.seen_mask |= SEEN_FS;
+            }
+            if paf_match_postag(t, &p.det_mp) {
+                c.dmp[lvl] += 1;
+                c.seen_mask |= SEEN_MP;
+            }
+            if paf_match_postag(t, &p.det_fp) {
+                c.dfp[lvl] += 1;
+                c.seen_mask |= SEEN_FP;
+            }
+        }
+        if p.preposicio_canvi_nivell.is_match(&t.text)
+            && !p.coordinacio_ioni.is_match(&sent[idx - 1].text)
+            && !paf_match_postag(&sent[idx + 1], &p.adverbi)
+        {
+            c.level += 1;
+        }
+        if c.level > 0 && p.coordinacio_ioni.is_match(&t.text) {
+            for j in 1..4usize {
+                if idx <= j {
+                    break;
+                }
+                let tj = &sent[idx - j];
+                if !(paf_match_postag(tj, &p.keep_count)
+                    || p.keep_count2.is_match(&tj.text)
+                    || paf_match_postag(tj, &p.adverbis_acceptats))
+                    || p.stop_count.is_match(&tj.text)
+                {
+                    break;
+                }
+                if paf_match_postag(tj, &p.preposicions) {
+                    i += j;
+                    break;
+                }
+            }
+        }
+        app.update(&sent[pos - i], p);
+        i += 1;
+    }
+    c
+}
+
+fn paf_analyze_levels(
+    c: &mut PafCounts,
+    sent: &[Token],
+    pos: usize,
+    p: &PafPatterns,
+) -> Option<PafLevelVerdict> {
+    let level = (c.level + 1).min(PAF_MAX_LEVELS);
+    c.level = level;
+    let adj_tok = &sent[pos];
+    let target_masc_pl = paf_match_postag(adj_tok, &p.adjectiu_mp);
+    let target_fem_pl = paf_match_postag(adj_tok, &p.adjectiu_fp);
+
+    let mut total_gn = 0;
+    let mut total_det = 0;
+    let mut is_plural = true;
+    let mut more_than_one_noun = false;
+
+    for k in 0..level {
+        c.gn[k] = c.ms[k] + c.fs[k] + c.mp[k] + c.fp[k] + c.cs[k] + c.cp[k] + c.mn[k];
+        c.det[k] = c.dms[k] + c.dfs[k] + c.dmp[k] + c.dfp[k];
+        total_gn += c.gn[k];
+        total_det += c.det[k];
+
+        if target_masc_pl
+            && (c.gn[k] > 1 || c.det[k] > 1)
+            && (c.ms[k] + c.mn[k] + c.mp[k] + c.cs[k] + c.cp[k] + c.dms[k] + c.dmp[k]) > 0
+            && (c.fs[k] + c.fp[k]) <= c.nom[k]
+        {
+            return None;
+        }
+        if target_fem_pl && (c.gn[k] > 1 || c.det[k] > 1) {
+            let masc = c.ms[k] + c.mp[k] + c.mn[k] + c.dms[k] + c.dmp[k];
+            if masc == 0 || (c.nom[k] > 0 && (c.fs[k] + c.fp[k]) >= c.nom[k]) {
+                return None;
+            }
+        }
+        if c.gn[k] + c.det[k] > 0 {
+            is_plural = is_plural && c.det[k] > 1;
+            more_than_one_noun = more_than_one_noun || c.gn[k] > 1;
+        }
+    }
+
+    is_plural =
+        is_plural || (pos > 2 && (c.mp[0] + c.fp[0] + c.cp[0] > 0) && sent[pos - 2].text == ",");
+    if total_gn == 0 && total_det == 0 {
+        return None;
+    }
+    Some(PafLevelVerdict {
+        is_plural,
+        more_than_one_noun,
+        level,
+    })
+}
+
+fn paf_select_patterns(
+    adj_tok: &Token,
+    p: &'static PafPatterns,
+) -> Option<(&'static Regex, &'static Regex, &'static Regex)> {
+    if paf_match_postag(adj_tok, &p.adjectiu_cs) {
+        Some((&p.gn_cs, &p.gn_dis_cs, &p.adjectiu_s))
+    } else if paf_match_postag(adj_tok, &p.adjectiu_cp) {
+        Some((&p.gn_cp, &p.gn_dis_cp, &p.adjectiu_p))
+    } else if paf_match_postag(adj_tok, &p.adjectiu_ms) {
+        Some((&p.gn_ms, &p.gn_dis_ms, &p.adjectiu_ms))
+    } else if paf_match_postag(adj_tok, &p.adjectiu_fs) {
+        Some((&p.gn_fs, &p.gn_dis_fs, &p.adjectiu_fs))
+    } else if paf_match_postag(adj_tok, &p.adjectiu_mp) {
+        Some((&p.gn_mp, &p.gn_dis_mp, &p.adjectiu_mp))
+    } else if paf_match_postag(adj_tok, &p.adjectiu_fp) {
+        Some((&p.gn_fp, &p.gn_dis_fp, &p.adjectiu_fp))
+    } else {
+        None
+    }
+}
+
+fn paf_passes_context_guards(
+    sent: &[Token],
+    pos: usize,
+    pats: (&Regex, &Regex, &Regex),
+    verdict: &PafLevelVerdict,
+    p: &PafPatterns,
+) -> bool {
+    let (pat_gn, pat_gn_dis, pat_adj) = pats;
+
+    // Pass 4: reject if nearest nominal/determiner agrees with the postponed adjective.
+    let mut i = 1usize;
+    let mut keep_going = true;
+    while pos > i && keep_going {
+        let t = &sent[pos - i];
+        if paf_match_postag(t, &p.nom_det) && paf_match_postag(t, pat_gn_dis) {
+            return false;
+        }
+        if !paf_match_postag(t, &p.gn_any) && paf_match_postag(t, pat_gn) {
+            return false;
+        }
+        keep_going = !paf_match_postag(t, &p.nom_det);
+        i += 1;
+    }
+
+    // Pass 5: immediate predecessor must be a disagreeing noun/adjective or pre-adverbial modifier.
+    let prev1 = &sent[pos - 1];
+    let immediate_ok = (paf_match_postag(prev1, &p.nom) && !paf_match_postag(prev1, pat_gn))
+        || (paf_match_postag(prev1, &p.adjectiu) && !paf_match_postag(prev1, pat_gn_dis))
+        || (paf_match_postag(prev1, &p.adjectiu) && !paf_match_postag(prev1, pat_adj))
+        || (pos > 2
+            && paf_match_postag(prev1, &p.adverbis_acceptats)
+            && !paf_match_postag(&sent[pos - 2], &p.verb)
+            && !paf_match_postag(&sent[pos - 2], &p.preposicions))
+        || (pos > 3
+            && paf_match_postag(prev1, &p.loc_adv)
+            && paf_match_postag(&sent[pos - 2], &p.loc_adv)
+            && !paf_match_postag(&sent[pos - 3], &p.verb)
+            && !paf_match_postag(&sent[pos - 3], &p.preposicions));
+    if !immediate_ok {
+        return false;
+    }
+
+    // Pass 6: distant agreement check unless coordinated plural targets a singular adjective.
+    if !(verdict.is_plural && paf_match_postag(&sent[pos], &p.adjectiu_s)) {
+        let mut i = 1usize;
+        let mut app = PafApparitions::default();
+        while pos > i && app.keep_counting(&sent[pos - i], p) && (verdict.level > 1 || i < 4) {
+            let t = &sent[pos - i];
+            if !paf_match_postag(t, &p.gn_any)
+                && paf_match_postag(t, &p.nom_det)
+                && paf_match_postag(t, pat_gn)
+            {
+                return false;
+            }
+            if paf_match_postag(t, pat_gn_dis) {
+                return false;
+            }
+            app.update(t, p);
+            i += 1;
+        }
+    }
+    true
+}
+
+fn paf_resolve_lemma_for_tag(
+    tok: &Token,
+    tag_re: &Regex,
+    lexicon: Option<&dyn Lexicon>,
+) -> Option<String> {
+    if !paf_match_postag(tok, tag_re) {
+        return None;
+    }
+    if tok.lemmas.len() == 1 {
+        return Some(tok.lemmas[0].clone());
+    }
+    if let Some(lexicon) = lexicon {
+        let readings = lexicon.readings(&tok.text);
+        if let Some((lemma, _)) = readings
+            .iter()
+            .find(|(l, t)| tok.lemmas.contains(l) && tag_re.is_match(t))
+            .or_else(|| readings.iter().find(|(_, t)| tag_re.is_match(t)))
+        {
+            return Some(lemma.clone());
+        }
+    }
+    tok.lemmas.first().cloned()
+}
+
+fn paf_synthesize(
+    adj_tok: &Token,
+    lexicon: Option<&dyn Lexicon>,
+    synth: &dyn Synthesizer,
+    counts: &PafCounts,
+    verdict: &PafLevelVerdict,
+    p: &PafPatterns,
+) -> Vec<String> {
+    let mut raw = Vec::new();
+    if let Some(lemma) = paf_resolve_lemma_for_tag(adj_tok, &p.adjectiu_cs, lexicon) {
+        raw.extend(synth.synthesize_matching(&lemma, &p.synth_cp));
+    }
+    if raw.is_empty() {
+        if let Some(lemma) = paf_resolve_lemma_for_tag(adj_tok, &p.adjectiu_cp, lexicon) {
+            raw.extend(synth.synthesize_matching(&lemma, &p.synth_cs));
+        }
+    }
+    if raw.is_empty() && verdict.is_plural {
+        if let Some(lemma) = paf_resolve_lemma_for_tag(adj_tok, &p.adjectiu_p, lexicon) {
+            raw.extend(synth.synthesize_matching(&lemma, &p.synth_p));
+        }
+    }
+    if raw.is_empty() {
+        if let Some(lemma) = paf_resolve_lemma_for_tag(adj_tok, &p.adjectiu, lexicon) {
+            let has = |bit: u8| counts.seen_mask & bit != 0;
+            if has(SEEN_MS) && !verdict.is_plural {
+                raw.extend(synth.synthesize_matching(&lemma, &p.synth_ms));
+            }
+            if has(SEEN_FS) && !verdict.is_plural {
+                raw.extend(synth.synthesize_matching(&lemma, &p.synth_fs));
+            }
+            if has(SEEN_MP) {
+                raw.extend(synth.synthesize_matching(&lemma, &p.synth_mp));
+            }
+            if has(SEEN_FP) {
+                raw.extend(synth.synthesize_matching(&lemma, &p.synth_fp));
+            }
+            if has(SEEN_MS) && (verdict.is_plural || verdict.more_than_one_noun) {
+                raw.extend(synth.synthesize_matching(&lemma, &p.synth_mp));
+            }
+            if has(SEEN_FS) && !has(SEEN_MS) && (verdict.is_plural || verdict.more_than_one_noun) {
+                raw.extend(synth.synthesize_matching(&lemma, &p.synth_fp));
+            }
+        }
+    }
+    let lower_tok = adj_tok.text.to_lowercase();
+    raw.retain(|s| s != &lower_tok);
+    raw
+}
+
+fn eval_postponed_adj_concordance(ctx: PostFilterCtx<'_>, add_comma: bool) -> PostVerdict {
+    let Some(synthesizer) = ctx.synthesizer else {
+        return PostVerdict::Reject;
+    };
+    let sent = &ctx.tokens[ctx.sentence_start..ctx.sentence_end];
+    let pos = ctx.match_start.saturating_sub(ctx.sentence_start);
+    if pos == 0 || pos >= sent.len() {
+        return PostVerdict::Reject;
+    }
+
+    let p = paf_patterns();
+    let mut counts = paf_scan_backward(sent, pos, p);
+    let Some(verdict) = paf_analyze_levels(&mut counts, sent, pos, p) else {
+        return PostVerdict::Reject;
+    };
+    let Some(pats) = paf_select_patterns(&sent[pos], p) else {
+        return PostVerdict::Reject;
+    };
+    if !paf_passes_context_guards(sent, pos, pats, &verdict, p) {
+        return PostVerdict::Reject;
+    }
+
+    let raw = paf_synthesize(&sent[pos], ctx.lexicon, synthesizer, &counts, &verdict, p);
+    if raw.is_empty() {
+        return PostVerdict::Reject;
+    }
+
+    let mut suggestions = Vec::new();
+    let mut span = ctx.span;
+    if add_comma {
+        push_unique(&mut suggestions, &format!(", {}", sent[pos].text));
+        for s in raw {
+            push_unique(&mut suggestions, &format!(" {s}"));
+        }
+        if let Some((prev, _)) = ctx
+            .text
+            .get(..span.start)
+            .and_then(|head| head.char_indices().next_back())
+        {
+            span.start = prev;
+        }
+    } else {
+        for s in raw {
+            push_unique(&mut suggestions, &s);
+        }
+    }
+
+    PostVerdict::Keep {
+        span,
+        message: ctx.message,
+        suggestions,
+        allow_empty_suggestions: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1907,5 +2531,173 @@ mod tests {
             resolve_position("marker+1", &pat_toks, Span { start: 0, end: 6 }),
             Some(2)
         );
+    }
+
+    fn paf_fixture() -> (FakeSynth, PostFilter, PostFilter) {
+        let synth = FakeSynth {
+            forms: vec![
+                ("blanco", "AQ0MS0", "blanco"),
+                ("blanco", "AQ0FS0", "blanca"),
+                ("blanco", "AQ0MP0", "blancos"),
+                ("blanco", "AQ0FP0", "blancas"),
+                ("montar", "VMP00PF", "montadas"),
+                ("montar", "VMP00PM", "montados"),
+                ("maestro", "AQ0MS0", "maestro"),
+                ("maestro", "AQ0FS0", "maestra"),
+                ("increíble", "AQ0CS0", "increíble"),
+                ("increíble", "AQ0CP0", "increíbles"),
+                ("posible", "AQ0CS0", "posible"),
+                ("posible", "AQ0CP0", "posibles"),
+            ],
+        };
+        let paf = PostFilter::compile(
+            "org.languagetool.rules.es.PostponedAdjectiveConcordanceFilter",
+            &[("key".to_owned(), "value".to_owned())],
+            true,
+        )
+        .expect("compile PAF");
+        let paf_comma = PostFilter::compile(
+            "org.languagetool.rules.es.PostponedAdjectiveConcordanceFilter",
+            &[("addComma".to_owned(), "true".to_owned())],
+            true,
+        )
+        .expect("compile PAF addComma");
+        assert!(paf.supplies_suggestions());
+        assert!(PostFilter::requires_synthesizer(
+            "org.languagetool.rules.es.PostponedAdjectiveConcordanceFilter"
+        ));
+        assert!(
+            PostFilter::compile(
+                "org.languagetool.rules.es.PostponedAdjectiveConcordanceFilter",
+                &[],
+                false,
+            )
+            .is_none()
+        );
+        (synth, paf, paf_comma)
+    }
+
+    fn eval_paf(
+        filter: &PostFilter,
+        synth: &FakeSynth,
+        text: &str,
+        toks: &[Token],
+        idx: usize,
+    ) -> PostVerdict {
+        filter.evaluate(PostFilterCtx {
+            text,
+            tokens: toks,
+            sentence_start: 0,
+            sentence_end: toks.len(),
+            match_start: idx,
+            match_end: idx + 1,
+            lasts: &[Some(idx)],
+            span: toks[idx].span,
+            message: "Revise la concordancia.".to_owned(),
+            suggestions: Vec::new(),
+            synthesizer: Some(synth),
+            lexicon: None,
+        })
+    }
+
+    #[test]
+    fn postponed_adjective_concordance_multilevel_and_plural() {
+        let (synth, paf, _) = paf_fixture();
+
+        // 1. Multi-level prepositional phrase: "La casa del pueblo blancas."
+        let s1 = "La casa del pueblo blancas.";
+        let t1 = vec![
+            sent_start(0),
+            tok("La", 0, &["DA0FS0"], &["el"]),
+            tok("casa", 3, &["NCFS000"], &["casa"]),
+            tok("del", 8, &["SP:DA"], &["de"]),
+            tok("pueblo", 12, &["NCMS000"], &["pueblo"]),
+            tok("blancas", 19, &["AQ0FP0"], &["blanco"]),
+            tok(".", 26, &["_PUNCT"], &["."]),
+        ];
+        match eval_paf(&paf, &synth, s1, &t1, 5) {
+            PostVerdict::Keep { suggestions, .. } => {
+                assert_eq!(suggestions, vec!["blanco", "blanca"]);
+            }
+            PostVerdict::Reject => panic!("expected blanco/blanca"),
+        }
+
+        // 2. Coordinated feminine nouns + masculine plural participle -> montadas; montadas -> Reject.
+        let s2 = "con la bobina y la placa electrónica montados";
+        let mut t2 = vec![
+            sent_start(0),
+            tok("con", 0, &["SPS00"], &["con"]),
+            tok("la", 4, &["DA0FS0"], &["el"]),
+            tok("bobina", 7, &["NCFS000"], &["bobina"]),
+            tok("y", 14, &["CC"], &["y"]),
+            tok("la", 16, &["DA0FS0"], &["el"]),
+            tok("placa", 19, &["NCFS000"], &["placa"]),
+            tok("electrónica", 25, &["AQ0FS0"], &["electrónico"]),
+            tok("montados", 37, &["VMP00PM"], &["montar"]),
+        ];
+        match eval_paf(&paf, &synth, s2, &t2, 8) {
+            PostVerdict::Keep { suggestions, .. } => assert_eq!(suggestions, vec!["montadas"]),
+            PostVerdict::Reject => panic!("expected montadas"),
+        }
+        t2[8] = tok("montadas", 37, &["VMP00PF"], &["montar"]);
+        assert!(matches!(
+            eval_paf(
+                &paf,
+                &synth,
+                "con la bobina y la placa electrónica montadas",
+                &t2,
+                8
+            ),
+            PostVerdict::Reject
+        ));
+    }
+
+    #[test]
+    fn postponed_adjective_concordance_comma_and_invariant() {
+        let (synth, paf, paf_comma) = paf_fixture();
+
+        // 3. addComma:true shifts span back by 1 char and offers comma + agreed form.
+        let s3 = "Disculpe el retraso maestra.";
+        let t3 = vec![
+            sent_start(0),
+            tok("Disculpe", 0, &["VMSP3S0"], &["disculpar"]),
+            tok("el", 9, &["DA0MS0"], &["el"]),
+            tok("retraso", 12, &["NCMS000"], &["retraso"]),
+            tok("maestra", 20, &["AQ0FS0"], &["maestro"]),
+            tok(".", 27, &["_PUNCT"], &["."]),
+        ];
+        match eval_paf(&paf_comma, &synth, s3, &t3, 4) {
+            PostVerdict::Keep {
+                span, suggestions, ..
+            } => {
+                assert_eq!(span, Span { start: 19, end: 27 });
+                assert_eq!(suggestions, vec![", maestra", " maestro"]);
+            }
+            PostVerdict::Reject => panic!("expected addComma match"),
+        }
+
+        // 4. Invariant gender adjectives (CS <-> CP).
+        let s4 = "una rapidez increíbles";
+        let t4 = vec![
+            sent_start(0),
+            tok("una", 0, &["DI0FS0"], &["uno"]),
+            tok("rapidez", 4, &["NCFS000"], &["rapidez"]),
+            tok("increíbles", 12, &["AQ0CP0"], &["increíble"]),
+        ];
+        match eval_paf(&paf, &synth, s4, &t4, 3) {
+            PostVerdict::Keep { suggestions, .. } => assert_eq!(suggestions, vec!["increíble"]),
+            PostVerdict::Reject => panic!("expected increíble"),
+        }
+        let s5 = "las maneras posible";
+        let t5 = vec![
+            sent_start(0),
+            tok("las", 0, &["DA0FP0"], &["el"]),
+            tok("maneras", 4, &["NCFP000"], &["manera"]),
+            tok("posible", 12, &["AQ0CS0"], &["posible"]),
+        ];
+        match eval_paf(&paf, &synth, s5, &t5, 3) {
+            PostVerdict::Keep { suggestions, .. } => assert_eq!(suggestions, vec!["posibles"]),
+            PostVerdict::Reject => panic!("expected posibles"),
+        }
     }
 }
