@@ -118,6 +118,7 @@ enum LtKind {
 enum RltKind {
     Spelling,
     Compound,
+    Java,
     XmlGrammar,
     Statistical,
     Neural,
@@ -128,6 +129,7 @@ impl RltKind {
         match self {
             Self::Spelling => "spelling",
             Self::Compound => "compound",
+            Self::Java => "java",
             Self::XmlGrammar => "xml",
             Self::Statistical => "statistical",
             Self::Neural => "neural",
@@ -179,6 +181,7 @@ struct LatencyStats {
 struct RltCounts {
     spelling: usize,
     xml: usize,
+    java: usize,
     compound: usize,
     statistical: usize,
     neural: usize,
@@ -234,6 +237,9 @@ struct EvalReport {
     l1_spelling_suggestions: Option<SuggestionParity>,
     l2_xml_exact: Option<SpanParity>,
     l2_xml_overlap: Option<SpanParity>,
+    l2_java_exact: Option<SpanParity>,
+    l2_java_overlap: Option<SpanParity>,
+    l2_java_suggestions: Option<SuggestionParity>,
     all_span_overlap: Option<SpanParity>,
     all_suggestions: Option<SuggestionParity>,
     top_missed_lt_rules: Vec<RuleMiss>,
@@ -712,6 +718,35 @@ fn classify_lt(rule: &str, java: bool) -> LtKind {
     }
 }
 
+fn is_ported_java_rule(code: &str) -> bool {
+    matches!(
+        code,
+        "UPPERCASE_SENTENCE_START"
+            | "ENGLISH_WORD_REPEAT_RULE"
+            | "GERMAN_WORD_REPEAT_RULE"
+            | "SPANISH_WORD_REPEAT_RULE"
+            | "ENGLISH_WORD_REPEAT_BEGINNING_RULE"
+            | "GERMAN_WORD_REPEAT_BEGINNING_RULE"
+            | "SPANISH_WORD_REPEAT_BEGINNING_RULE"
+            | "COMMA_PARENTHESIS_WHITESPACE"
+            | "DOUBLE_PUNCTUATION"
+            | "DE_DOUBLE_PUNCTUATION"
+            | "EN_UNPAIRED_BRACKETS"
+            | "EN_UNPAIRED_QUOTES"
+            | "UNPAIRED_BRACKETS"
+            | "DE_UNPAIRED_QUOTES"
+            | "ES_UNPAIRED_BRACKETS"
+            | "DE_SIMPLE_REPLACE"
+            | "EN_SIMPLE_REPLACE"
+            | "ES_SIMPLE_REPLACE_SIMPLE"
+            | "EN_A_VS_AN"
+            | "ES_QUESTION_MARK"
+            | "DE_AGREEMENT"
+            | "DE_VERBAGREEMENT"
+            | "DE_CASE"
+    )
+}
+
 fn classify_rlt(d: &Diagnostic) -> RltKind {
     match d.source {
         Source::Spelling => RltKind::Spelling,
@@ -721,6 +756,8 @@ fn classify_rlt(d: &Diagnostic) -> RltKind {
                 || d.code.starts_with("ES_COMPOUNDS")
             {
                 RltKind::Compound
+            } else if is_ported_java_rule(&d.code) {
+                RltKind::Java
             } else {
                 RltKind::XmlGrammar
             }
@@ -805,6 +842,7 @@ fn compute_report(
     let mut rlt_counts = RltCounts {
         spelling: 0,
         xml: 0,
+        java: 0,
         compound: 0,
         statistical: 0,
         neural: 0,
@@ -816,6 +854,7 @@ fn compute_report(
             match classify_rlt(d) {
                 RltKind::Spelling => rlt_counts.spelling += 1,
                 RltKind::XmlGrammar => rlt_counts.xml += 1,
+                RltKind::Java => rlt_counts.java += 1,
                 RltKind::Compound => rlt_counts.compound += 1,
                 RltKind::Statistical => rlt_counts.statistical += 1,
                 RltKind::Neural => rlt_counts.neural += 1,
@@ -833,6 +872,9 @@ fn compute_report(
     let mut l1_sugs = SugTally::default();
     let mut l2_exact_tally = (0usize, 0usize, 0usize);
     let mut l2_over_tally = (0usize, 0usize, 0usize);
+    let mut l2_java_exact_tally = (0usize, 0usize, 0usize);
+    let mut l2_java_over_tally = (0usize, 0usize, 0usize);
+    let mut l2_java_sugs = SugTally::default();
     let mut all_tally = (0usize, 0usize, 0usize);
     let mut all_sugs = SugTally::default();
     let mut missed_lt: HashMap<(String, bool), usize> = HashMap::new();
@@ -907,6 +949,37 @@ fn compute_report(
             l2_over_tally.0 += xml_ov.len();
             l2_over_tally.1 += r_xml.len() - xml_ov.len();
             l2_over_tally.2 += l_xml.len() - xml_ov.len();
+
+            // L2 Java exact (span + rule) and overlap (span only) vs LT java_other
+            let r_java: Vec<&Diagnostic> = rlt_diags
+                .iter()
+                .filter(|d| matches!(classify_rlt(d), RltKind::Java | RltKind::Compound))
+                .collect();
+            let l_java: Vec<&LtSpanMatch<'_>> = lt_items
+                .iter()
+                .filter(|m| m.kind == LtKind::JavaOther)
+                .collect();
+            let r_java_spans: Vec<(usize, usize)> =
+                r_java.iter().map(|d| (d.span.start, d.span.end)).collect();
+            let l_java_spans: Vec<(usize, usize)> =
+                l_java.iter().map(|m| (m.start, m.end)).collect();
+            let java_ex = match_pairs(
+                &r_java_spans,
+                &l_java_spans,
+                |ri, li| r_java[ri].code == l_java[li].m.rule,
+                true,
+            );
+            l2_java_exact_tally.0 += java_ex.len();
+            l2_java_exact_tally.1 += r_java.len() - java_ex.len();
+            l2_java_exact_tally.2 += l_java.len() - java_ex.len();
+
+            let java_ov = match_pairs(&r_java_spans, &l_java_spans, |_, _| true, false);
+            l2_java_over_tally.0 += java_ov.len();
+            l2_java_over_tally.1 += r_java.len() - java_ov.len();
+            l2_java_over_tally.2 += l_java.len() - java_ov.len();
+            for (ri, li) in java_ov {
+                l2_java_sugs.record(r_java[ri], l_java[li].m);
+            }
 
             // All layers span overlap
             let r_all_spans: Vec<(usize, usize)> = rlt_diags
@@ -986,6 +1059,9 @@ fn compute_report(
         l1_spelling_suggestions: lt_rows.map(|_| l1_sugs.finish()),
         l2_xml_exact: lt_rows.map(|_| parity_from_tally(l2_exact_tally)),
         l2_xml_overlap: lt_rows.map(|_| parity_from_tally(l2_over_tally)),
+        l2_java_exact: lt_rows.map(|_| parity_from_tally(l2_java_exact_tally)),
+        l2_java_overlap: lt_rows.map(|_| parity_from_tally(l2_java_over_tally)),
+        l2_java_suggestions: lt_rows.map(|_| l2_java_sugs.finish()),
         all_span_overlap: lt_rows.map(|_| parity_from_tally(all_tally)),
         all_suggestions: lt_rows.map(|_| all_sugs.finish()),
         top_missed_lt_rules,
@@ -1315,8 +1391,14 @@ fn format_summary(r: &EvalReport) -> String {
     );
     let _ = writeln!(
         out,
-        "RLT matches: {} total (L1 spell {}, L2 XML {}, L2 compound {}, L3 stat {}, L4 {})",
-        r.rlt.total, r.rlt.spelling, r.rlt.xml, r.rlt.compound, r.rlt.statistical, r.rlt.neural
+        "RLT matches: {} total (L1 spell {}, L2 XML {}, L2 Java {}, L2 compound {}, L3 stat {}, L4 {})",
+        r.rlt.total,
+        r.rlt.spelling,
+        r.rlt.xml,
+        r.rlt.java,
+        r.rlt.compound,
+        r.rlt.statistical,
+        r.rlt.neural
     );
     if let Some(lt) = &r.lt {
         let _ = writeln!(
@@ -1351,6 +1433,27 @@ fn format_summary(r: &EvalReport) -> String {
             out,
             "L2 XML overlap (span):    TP {:4} | RLT-only {:4} | LT-only {:4} | P {:5.1}% R {:5.1}% F1 {:5.1}%",
             p.tp, p.rlt_only, p.lt_only, p.precision_pct, p.recall_pct, p.f1_pct
+        );
+    }
+    if let Some(p) = &r.l2_java_exact {
+        let _ = writeln!(
+            out,
+            "L2 Java exact (span+id):  TP {:4} | RLT-only {:4} | LT-only {:4} | P {:5.1}% R {:5.1}% F1 {:5.1}%",
+            p.tp, p.rlt_only, p.lt_only, p.precision_pct, p.recall_pct, p.f1_pct
+        );
+    }
+    if let Some(p) = &r.l2_java_overlap {
+        let _ = writeln!(
+            out,
+            "L2 Java overlap (span):   TP {:4} | RLT-only {:4} | LT-only {:4} | P {:5.1}% R {:5.1}% F1 {:5.1}%",
+            p.tp, p.rlt_only, p.lt_only, p.precision_pct, p.recall_pct, p.f1_pct
+        );
+    }
+    if let Some(s) = &r.l2_java_suggestions {
+        let _ = writeln!(
+            out,
+            "L2 Java suggestions ({}): top1-exact {:5.1}%, top1-in-LT {:5.1}%, any-in-LT {:5.1}%",
+            s.agreed_with_lt_repl, s.top1_exact_pct, s.top1_in_lt_pct, s.any_in_lt_pct
         );
     }
     if let Some(p) = &r.all_span_overlap {

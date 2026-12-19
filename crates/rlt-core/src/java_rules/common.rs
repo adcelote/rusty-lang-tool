@@ -1302,3 +1302,71 @@ pub(crate) fn simple_replace(
         }
     }
 }
+
+/// LT 6.8 `WordRepeatBeginningRule` (`ENGLISH_WORD_REPEAT_BEGINNING_RULE`,
+/// `GERMAN_WORD_REPEAT_BEGINNING_RULE`, `SPANISH_WORD_REPEAT_BEGINNING_RULE`):
+/// flags 3 consecutive sentences starting with the exact same content/pronoun word.
+pub(crate) fn word_repeat_beginning(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    let (rule_id, msg, is_en_the) = match ctx.lang {
+        "en" => (
+            "ENGLISH_WORD_REPEAT_BEGINNING_RULE",
+            "Three successive sentences begin with the same word. Consider rewording the sentence or use a thesaurus to find a synonym.",
+            true,
+        ),
+        "de" => (
+            "GERMAN_WORD_REPEAT_BEGINNING_RULE",
+            "Drei aufeinanderfolgende Sätze beginnen mit demselben Wort. Formulieren Sie den Satz um oder nutzen Sie ein Synonym.",
+            false,
+        ),
+        "es" => (
+            "SPANISH_WORD_REPEAT_BEGINNING_RULE",
+            "Tres oraciones seguidas empiezan con la misma palabra.",
+            false,
+        ),
+        _ => return,
+    };
+
+    let mut last_word = String::new();
+    let mut prev_word = String::new();
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let Some(first) = sent
+            .iter()
+            .find(|t| !is_sent_start(t) && !t.text.chars().all(|c| !c.is_alphabetic()))
+        else {
+            last_word.clear();
+            prev_word.clear();
+            continue;
+        };
+        let word = first.text.as_str();
+        let lower: String = fold_case(word).collect();
+        let skip = matches!(
+            lower.as_str(),
+            "the"
+                | "a"
+                | "an"
+                | "der"
+                | "die"
+                | "das"
+                | "ein"
+                | "eine"
+                | "el"
+                | "la"
+                | "los"
+                | "las"
+                | "un"
+                | "una"
+        ) || (is_en_the && lower == "it");
+        let is_repeat = !skip
+            && !first.immunized
+            && word.chars().count() >= 2
+            && lower == prev_word
+            && lower == last_word;
+        // Require a minimum of 3 sentences and do not flag very short fragments
+        if is_repeat && sent.len() >= 4 {
+            ctx.push(out, first.span, rule_id, "STYLE", msg, Vec::new());
+        }
+        last_word = std::mem::take(&mut prev_word);
+        prev_word = lower;
+    }
+}
