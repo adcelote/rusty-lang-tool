@@ -559,7 +559,7 @@ fn de_l3_confusion_precision_recall() {
     ]) {
         return;
     }
-    let engine = rlt_native::NativeEngine::from_paths(cfg, &srx, &tagger, None, None)
+    let engine = rlt_native::NativeEngine::from_paths(cfg, &srx, &tagger, None, None, None)
         .expect("load native de engine");
     let model =
         rlt_ir::deserialize_confusion(&std::fs::read(&model_path).expect("read de confusion"))
@@ -636,7 +636,7 @@ fn fr_l3_confusion_precision_recall() {
     ]) {
         return;
     }
-    let engine = rlt_native::NativeEngine::from_paths(cfg, &srx, &tagger, None, None)
+    let engine = rlt_native::NativeEngine::from_paths(cfg, &srx, &tagger, None, None, None)
         .expect("load native fr engine");
     let model =
         rlt_ir::deserialize_confusion(&std::fs::read(&model_path).expect("read fr confusion"))
@@ -712,7 +712,7 @@ fn es_l3_confusion_precision_recall() {
     ]) {
         return;
     }
-    let engine = rlt_native::NativeEngine::from_paths(cfg, &srx, &tagger, None, None)
+    let engine = rlt_native::NativeEngine::from_paths(cfg, &srx, &tagger, None, None, None)
         .expect("load native es engine");
     let model =
         rlt_ir::deserialize_confusion(&std::fs::read(&model_path).expect("read es confusion"))

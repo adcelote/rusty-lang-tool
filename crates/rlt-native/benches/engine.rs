@@ -56,6 +56,7 @@ fn load_native() -> Option<NativeEngine> {
         &root("resources/en/tagger.rkyv"),
         disambig.exists().then_some(disambig.as_path()),
         chunker.exists().then_some(chunker.as_path()),
+        None,
     )
     .ok()
 }

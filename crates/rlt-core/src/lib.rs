@@ -233,9 +233,21 @@ pub trait Engine {
     fn analyze(&self, text: &str) -> Analysis;
 
     /// Whether `word` is in the engine's lexicon (any inflected form / casing). This is the L1
-    /// spelling membership oracle and the validity filter for correction candidates. The future
-    /// custom engine answers it from its own FSA dictionary.
+    /// spelling membership oracle and the validity filter for correction candidates when no separate
+    /// spelling artifact is loaded.
     fn is_known(&self, word: &str) -> bool;
+
+    /// Whether `word` passes L1 spell checking. Defaults to [`Self::is_known`]; engines with a
+    /// dedicated spelling artifact (`spell.rkyv`) answer from it instead.
+    fn is_spelled_correctly(&self, word: &str) -> bool {
+        self.is_known(word)
+    }
+
+    /// Whether `candidate` is an acceptable L1 spelling suggestion. Defaults to
+    /// [`Self::is_spelled_correctly`].
+    fn is_valid_suggestion(&self, candidate: &str) -> bool {
+        self.is_spelled_correctly(candidate)
+    }
 }
 
 /// L2 — rule-based grammar/style checking seam.
@@ -261,6 +273,9 @@ pub struct Checker<B: Engine + GrammarChecker> {
     /// The L1 spelling-diagnostic message, in the checked language (LanguageTool's localized
     /// `spelling` string). Defaults to English; the CLI/wasm pass the language's variant.
     spell_message: &'static str,
+    /// Priority of L1 spelling diagnostics during overlap resolution (`0` by default; callers
+    /// pass [`rlt_lang::LangConfig::spell_priority`]).
+    spell_priority: i32,
 }
 
 /// English default for the L1 spelling message when no language-specific one is supplied (the nlprule
@@ -275,6 +290,7 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             backend,
             alphabet: spell::ASCII_ALPHABET,
             spell_message: DEFAULT_SPELL_MESSAGE,
+            spell_priority: 0,
         }
     }
 
@@ -285,13 +301,21 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             backend,
             alphabet,
             spell_message,
+            spell_priority: 0,
         }
+    }
+
+    /// Set the priority attached to L1 spelling diagnostics (e.g., `cfg.spell_priority()`).
+    #[must_use]
+    pub fn with_spell_priority(mut self, priority: i32) -> Self {
+        self.spell_priority = priority;
+        self
     }
 
     /// Run the full cascade (L1 spelling + L2 grammar) over `text` and return its diagnostics,
     /// ordered by start position, with the overlapping ones LanguageTool would drop removed
-    /// ([`overlap::clean_overlapping`]). L1 spelling diagnostics take part with priority 0; LT's
-    /// German speller has -3 (`GERMAN_SPELLER_RULE`, `German.java:444`).
+    /// ([`overlap::clean_overlapping`]). L1 spelling diagnostics take part with `self.spell_priority`
+    /// (`0` by default, or LT's per-language speller priority via [`Self::with_spell_priority`]).
     #[must_use]
     pub fn check(&self, text: &str) -> Vec<Diagnostic> {
         let analysis = self.backend.analyze(text);
@@ -300,6 +324,7 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             &analysis,
             self.alphabet,
             self.spell_message,
+            self.spell_priority,
         );
         diagnostics.extend(self.backend.grammar_diagnostics(text, &analysis));
         strip_noop_suggestions(text, &mut diagnostics);
@@ -352,6 +377,12 @@ impl<E: Engine, G: GrammarChecker> Engine for Composite<E, G> {
     fn is_known(&self, word: &str) -> bool {
         self.engine.is_known(word)
     }
+    fn is_spelled_correctly(&self, word: &str) -> bool {
+        self.engine.is_spelled_correctly(word)
+    }
+    fn is_valid_suggestion(&self, candidate: &str) -> bool {
+        self.engine.is_valid_suggestion(candidate)
+    }
 }
 
 impl<E: Engine, G: GrammarChecker> GrammarChecker for Composite<E, G> {
@@ -395,6 +426,12 @@ impl<B: Engine + GrammarChecker, G: GrammarChecker> Engine for WithGrammar<B, G>
     }
     fn is_known(&self, word: &str) -> bool {
         self.inner.is_known(word)
+    }
+    fn is_spelled_correctly(&self, word: &str) -> bool {
+        self.inner.is_spelled_correctly(word)
+    }
+    fn is_valid_suggestion(&self, candidate: &str) -> bool {
+        self.inner.is_valid_suggestion(candidate)
     }
 }
 

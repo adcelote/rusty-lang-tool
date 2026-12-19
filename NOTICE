@@ -6,12 +6,40 @@ LICENSE-MIT). The notices below cover bundled or derived third-party material wh
 terms differ. See LICENSES.md for the full discussion.
 
 -------------------------------------------------------------------------------
-LanguageTool (rules, confusion sets, morphology)  —  LGPL-2.1
+LanguageTool (rules, confusion sets, morphology, compounds)  —  LGPL-2.1
 -------------------------------------------------------------------------------
-The L2 rule corpus and L3 confusion sets are derived from LanguageTool
-(https://github.com/languagetool-org/languagetool), LGPL-2.1. Build artifacts
-derived from this data (resources/en.rkyv, resources/confusion.rkyv) are LGPL-2.1
-and are not committed; they are produced on demand.
+The L2 rule corpus, compound rule lists (`compound-rule.txt`), L3 confusion sets,
+`english-pos-dict` (`org.languagetool:english-pos-dict:0.6`), and `spanish-pos-dict`
+(`org.softcatala:spanish-pos-dict:2.5`, Jaume Ortolà) are derived from LanguageTool
+(https://github.com/languagetool-org/languagetool), LGPL-2.1. Build artifacts derived
+from this data (`grammar.rkyv`, `disambig.rkyv`, `confusion.rkyv`, `compound-rule.txt`,
+and `en`/`es` `tagger.rkyv`, `synth.rkyv`, `spell.rkyv`) are LGPL-2.1 and are not
+committed; they are produced on demand.
+
+-------------------------------------------------------------------------------
+German POS dictionary (`german-pos-dict`)  —  CC-BY-SA 4.0
+-------------------------------------------------------------------------------
+The German morphology and synthesis dictionary (`de.danielnaber:german-pos-dict:1.2.4`,
+based on Morphy) used to build `resources/de/tagger.rkyv` and `resources/de/synth.rkyv`
+is licensed under Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0,
+https://creativecommons.org/licenses/by-sa/4.0/). Attribution: Daniel Naber / Morphy.
+
+-------------------------------------------------------------------------------
+Hunspell 1.7.1 port (`crates/rlt-spell/src/hunspell`)  —  MPL-1.1 / GPL-2.0+ / LGPL-2.1+
+-------------------------------------------------------------------------------
+The module `crates/rlt-spell/src/hunspell/` is a derived Rust port of Hunspell 1.7.1
+(https://github.com/hunspell/hunspell) and carries the same tri-license:
+MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later.
+
+-------------------------------------------------------------------------------
+Optional German speller dictionary (`de_DE_frami`)  —  GPL-2.0 OR GPL-3.0
+-------------------------------------------------------------------------------
+The optional runtime artifact `resources/de/spell.rkyv` contains LanguageTool's
+`de_DE_frami` Hunspell dictionary (based on `igerman98` by Björn Jacke with
+extensions by Franz Michael Baumann, GPL-2.0 OR GPL-3.0, plus public-domain wordlists
+from Jan Schreiber's `germandict`). It is not committed and is loaded strictly at
+runtime when present. Distributing `resources/de/spell.rkyv` is subject to
+GPL-2.0 or GPL-3.0 terms.
 
 -------------------------------------------------------------------------------
 L4 edit-tagger model  —  NON-COMMERCIAL

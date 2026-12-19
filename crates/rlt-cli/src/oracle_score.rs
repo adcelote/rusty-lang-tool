@@ -136,6 +136,7 @@ pub fn score_ir_native(
         tagger,
         disambig,
         chunker.as_deref(),
+        None,
     )
     .map_err(|e| anyhow!("loading native engine: {e}"))?;
     let synthesizer = load_synthesizer(cfg, engine.compound_splitter())?;
@@ -221,14 +222,18 @@ pub fn load_lexicon(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(anyhow!("reading {path}: {e}")),
     };
-    let spell = cfg.spell_path();
-    let spelling = match std::fs::read(&spell) {
-        Ok(bytes) => Some(Arc::new(
-            rlt_spell::LtSpelling::from_bytes(&bytes)
-                .map_err(|e| anyhow!("loading {spell}: {e}"))?,
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(anyhow!("reading {spell}: {e}")),
+    let spelling = if let Some(existing) = engine.spelling() {
+        Some(Arc::clone(existing))
+    } else {
+        let spell = cfg.spell_path();
+        match std::fs::read(&spell) {
+            Ok(bytes) => Some(Arc::new(
+                rlt_spell::LtSpelling::from_bytes(&bytes)
+                    .map_err(|e| anyhow!("loading {spell}: {e}"))?,
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(anyhow!("reading {spell}: {e}")),
+        }
     };
     Ok(Arc::new(engine.lexicon(pos_dict, spelling)))
 }

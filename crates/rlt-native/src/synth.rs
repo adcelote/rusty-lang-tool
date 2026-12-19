@@ -515,6 +515,7 @@ mod tests {
                 std::path::Path::new(&format!("{root}{}", cfg.tagger_path())),
                 None,
                 None,
+                None,
             ),
         ) else {
             eprintln!("skip: German artifacts not present (cargo xtask build-lang --lang de)");

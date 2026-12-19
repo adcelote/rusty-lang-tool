@@ -16,7 +16,7 @@ use rlt_cli::coverage::{self, Cause, CauseCount, CoverageReport, LtSentence};
 use rlt_convert::Example;
 
 const PROBE_DIR: &str = "tools/lt-probe";
-const PROBE_SRC: &str = "tools/lt-probe/LtProbe.java";
+pub(crate) const PROBE_SRC: &str = "tools/lt-probe/LtProbe.java";
 const RUNTIME_DIR: &str = "tools/lt-runtime";
 /// Rules listed per cause in the printed summary (the JSON report has all of them).
 const TOP_RULES: usize = 5;
@@ -171,7 +171,7 @@ fn probe(
 
 /// Run the probe with `input` on stdin, writing its output to `out` (via a temporary file, so an
 /// interrupted run never leaves a partial cache behind).
-fn run_probe(runtime: &Path, code: &str, input: &str, out: &Path) -> Result<()> {
+pub(crate) fn run_probe(runtime: &Path, code: &str, input: &str, out: &Path) -> Result<()> {
     let partial = out.with_extension("jsonl.partial");
     let mut child = Command::new("java")
         .arg("-Xmx4g")

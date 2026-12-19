@@ -32,6 +32,7 @@ fn load(code: &str) -> Option<NativeEngine> {
         &Path::new(RES).join(format!("{code}/tagger.rkyv")),
         disambig.exists().then_some(disambig.as_path()),
         chunker.exists().then_some(chunker.as_path()),
+        None,
     )
     .ok()
 }

@@ -94,14 +94,13 @@ impl RltChecker {
         disambig: &[u8],
     ) -> Result<RltChecker, JsValue> {
         console_error_panic_hook::set_once();
-        let (alphabet, spell_msg) = lang_spell(lang)?;
+        let (alphabet, spell_msg, spell_prio) = lang_spell(lang)?;
         let engine = load_native_engine(lang, segment_srx, tagger, disambig)?;
         Ok(Self {
-            inner: Box::new(Checker::with_spell(
-                Composite::new(engine, NoGrammar),
-                alphabet,
-                spell_msg,
-            )),
+            inner: Box::new(
+                Checker::with_spell(Composite::new(engine, NoGrammar), alphabet, spell_msg)
+                    .with_spell_priority(spell_prio),
+            ),
         })
     }
 
@@ -125,7 +124,7 @@ impl RltChecker {
         compound_rule: &str,
     ) -> Result<RltChecker, JsValue> {
         console_error_panic_hook::set_once();
-        let (alphabet, spell_msg) = lang_spell(lang)?;
+        let (alphabet, spell_msg, spell_prio) = lang_spell(lang)?;
         let engine = load_native_engine(lang, segment_srx, tagger, disambig)?;
         let ir = load_ir(
             lang,
@@ -136,11 +135,10 @@ impl RltChecker {
         )?
         .with_lexicon(Arc::new(engine.lexicon(None, None)));
         Ok(Self {
-            inner: Box::new(Checker::with_spell(
-                Composite::new(engine, ir),
-                alphabet,
-                spell_msg,
-            )),
+            inner: Box::new(
+                Checker::with_spell(Composite::new(engine, ir), alphabet, spell_msg)
+                    .with_spell_priority(spell_prio),
+            ),
         })
     }
 
@@ -166,7 +164,7 @@ impl RltChecker {
         confusion_blob: &[u8],
     ) -> Result<RltChecker, JsValue> {
         console_error_panic_hook::set_once();
-        let (alphabet, spell_msg) = lang_spell(lang)?;
+        let (alphabet, spell_msg, spell_prio) = lang_spell(lang)?;
         let engine = load_native_engine(lang, segment_srx, tagger, disambig)?;
         let ir = load_ir(
             lang,
@@ -179,11 +177,14 @@ impl RltChecker {
         let confusion = ConfusionChecker::from_rkyv_bytes(confusion_blob)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self {
-            inner: Box::new(Checker::with_spell(
-                WithConfusion::new(Composite::new(engine, ir), confusion),
-                alphabet,
-                spell_msg,
-            )),
+            inner: Box::new(
+                Checker::with_spell(
+                    WithConfusion::new(Composite::new(engine, ir), confusion),
+                    alphabet,
+                    spell_msg,
+                )
+                .with_spell_priority(spell_prio),
+            ),
         })
     }
 
@@ -210,7 +211,7 @@ impl RltChecker {
         l4_verb: &[u8],
     ) -> Result<RltChecker, JsValue> {
         console_error_panic_hook::set_once();
-        let (alphabet, spell_msg) = lang_spell(lang)?;
+        let (alphabet, spell_msg, spell_prio) = lang_spell(lang)?;
         let engine = load_native_engine(lang, segment_srx, tagger, disambig)?;
         let ir = load_ir(
             lang,
@@ -223,11 +224,14 @@ impl RltChecker {
         let l4 = Tagger::from_bytes(l4_model, l4_tokenizer, l4_labels, l4_meta, l4_verb)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self {
-            inner: Box::new(Checker::with_spell(
-                WithGrammar::new(Composite::new(engine, ir), l4),
-                alphabet,
-                spell_msg,
-            )),
+            inner: Box::new(
+                Checker::with_spell(
+                    WithGrammar::new(Composite::new(engine, ir), l4),
+                    alphabet,
+                    spell_msg,
+                )
+                .with_spell_priority(spell_prio),
+            ),
         })
     }
 
@@ -249,11 +253,12 @@ fn load_engine(tokenizer_bin: &[u8], rules_bin: &[u8]) -> Result<VendoredEngine,
         .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
-/// The language's L1 spell-check alphabet (Cyrillic for ru, ASCII for en/de) and its localized
-/// spelling-diagnostic message (LanguageTool's `spelling` string, so a German hit reads German).
-fn lang_spell(lang: &str) -> Result<(&'static str, &'static str), JsValue> {
+/// The language's L1 spell-check alphabet (Cyrillic for ru, ASCII for en/de), its localized
+/// spelling-diagnostic message (LanguageTool's `spelling` string, so a German hit reads German),
+/// and its overlap resolution priority.
+fn lang_spell(lang: &str) -> Result<(&'static str, &'static str, i32), JsValue> {
     rlt_lang::config(lang)
-        .map(|c| (c.spell.alphabet, c.spell.message))
+        .map(|c| (c.spell.alphabet, c.spell.message, c.spell_priority()))
         .ok_or_else(|| JsValue::from_str(&format!("unknown language {lang:?}")))
 }
 

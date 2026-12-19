@@ -159,8 +159,8 @@ pub struct IrMatcher {
     /// Word lookups for the rules whose filter tags or spells words outside the sentence (see
     /// [`crate::lexicon`]).
     lexicon: Option<Arc<dyn Lexicon>>,
-    /// The language's rule for compounds written apart (`DE_COMPOUNDS`, `EN_COMPOUNDS`), if
-    /// attached.
+    /// The language's rule for compounds written apart (`DE_COMPOUNDS`, `EN_COMPOUNDS`,
+    /// `ES_COMPOUNDS`), if attached.
     compound_rule: Option<Arc<compound_rule::CompoundRule>>,
 }
 
