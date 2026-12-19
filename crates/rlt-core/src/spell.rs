@@ -6,7 +6,7 @@
 //! engine's dictionary validates candidates. The future custom engine answers `is_known` from its
 //! own FSA, so this layer is unchanged by the swap.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
@@ -158,8 +158,163 @@ fn push_digraph_variant<E: Engine>(
     }
 }
 
-/// Edit-distance-0 (casing / German `ß`↔`ss`) and edit-distance-1 corrections that pass
-/// [`Engine::is_valid_suggestion`].
+/// Base-letter fold for Latin diacritics so `u↔ü`, `a↔ä`, `o↔ö`, `e↔é`, `n↔ñ`, `c↔ç`, etc.
+/// receive the lowest edit cost instead of competing against arbitrary letter substitutions.
+fn base_latin(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ñ' => 'n',
+        'ç' => 'c',
+        _ => c,
+    }
+}
+
+/// Edit-cost tier for replacing `orig` with `cand` (lower is better).
+fn replace_cost(orig: char, cand: char) -> u8 {
+    if base_latin(orig) == base_latin(cand) {
+        return 1; // diacritic / umlaut difference (`naturlich` -> `natürlich`)
+    }
+    let is_vowel = |c: char| matches!(base_latin(c), 'a' | 'e' | 'i' | 'o' | 'u');
+    if (is_vowel(orig) && is_vowel(cand))
+        || matches!(
+            (orig, cand),
+            ('b', 'p')
+                | ('p', 'b')
+                | ('d', 't')
+                | ('t', 'd')
+                | ('g' | 'c', 'k')
+                | ('k', 'g' | 'c')
+                | ('f', 'v' | 'w')
+                | ('v' | 'w', 'f')
+                | ('s' | 'c', 'z')
+                | ('z', 's' | 'c')
+                | ('m', 'n')
+                | ('n', 'm')
+                | ('i', 'y')
+                | ('y', 'i')
+        )
+    {
+        return 3;
+    }
+    4
+}
+
+fn record_candidate<E: Engine>(
+    engine: &E,
+    best: &mut HashMap<String, (u8, u8, usize)>,
+    cand: &str,
+    cost: u8,
+    word_starts_upper: bool,
+    word_char_len: usize,
+    orig: &str,
+) {
+    if cand == orig {
+        return;
+    }
+    let cand_starts_upper = cand.chars().next().is_some_and(char::is_uppercase);
+    let case_mismatch = u8::from(cand_starts_upper != word_starts_upper);
+    // Prefer words present in the core lexicon (`tagger.rkyv`) over obscure dynamically-built
+    // Hunspell compounds (e.g. `praxisorientiert` over `Praxisorientart`, `Absolventen` over
+    // `Abholenten`, `weiblichen` over `Weblachen`).
+    let not_in_lex = if let Some((l, r)) = cand.split_once(' ') {
+        u8::from(!engine.is_known(l) || !engine.is_known(r))
+    } else {
+        u8::from(!engine.is_known(cand))
+    };
+    let score = cost
+        .saturating_add(not_in_lex * 3)
+        .saturating_add(case_mismatch * 2);
+    let len_diff = cand.chars().count().abs_diff(word_char_len);
+    let key = (score, case_mismatch, len_diff);
+    if let Some(prev) = best.get_mut(cand) {
+        if key < *prev {
+            *prev = key;
+        }
+    } else {
+        best.insert(cand.to_owned(), key);
+    }
+}
+
+/// Generate split-word suggestions (`left right`) when both parts are valid words.
+fn collect_split_candidates<E: Engine>(
+    engine: &E,
+    word: &str,
+    lower: &str,
+    word_starts_upper: bool,
+    word_is_all_upper: bool,
+    word_char_len: usize,
+    best: &mut HashMap<String, (u8, u8, usize)>,
+) {
+    if word_char_len < 5 {
+        return;
+    }
+    let orig_bounds: Vec<(usize, char)> = word.char_indices().collect();
+    let lower_bounds: Vec<(usize, char)> = lower.char_indices().collect();
+    let same_len = orig_bounds.len() == lower_bounds.len();
+
+    for i in 2..=word_char_len.saturating_sub(2) {
+        let mut pushed_exact = false;
+        let min_part = i.min(word_char_len - i);
+        if same_len {
+            let split = orig_bounds[i].0;
+            let (left, right) = (&word[..split], &word[split..]);
+            let is_camel = orig_bounds[i - 1].1.is_lowercase() && orig_bounds[i].1.is_uppercase();
+            if is_camel && engine.is_valid_suggestion(left) && engine.is_valid_suggestion(right) {
+                let mut joined = String::with_capacity(word.len() + 1);
+                joined.push_str(left);
+                joined.push(' ');
+                joined.push_str(right);
+                record_candidate(
+                    engine,
+                    best,
+                    &joined,
+                    1,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+                pushed_exact = true;
+            }
+        }
+        if !pushed_exact && !word_is_all_upper && i < lower_bounds.len() {
+            let split = lower_bounds[i].0;
+            let (left, right) = (&lower[..split], &lower[split..]);
+            let left_ok = engine.is_valid_suggestion(left);
+            let right_ok = engine.is_valid_suggestion(right);
+            if left_ok && right_ok {
+                // Keep non-camel splits behind genuine 1-edit single-word corrections
+                // (`Tomlike` -> `Toylike` before `Tom like`), while still splitting
+                // run-together words with no close single-word hit (`glaubebei`, `nichtwas`).
+                let cost = if min_part >= 3 { 4 } else { 5 };
+                let mut joined = String::with_capacity(lower.len() + 1);
+                if word_starts_upper {
+                    joined.push_str(&capitalize_first(left));
+                } else {
+                    joined.push_str(left);
+                }
+                joined.push(' ');
+                joined.push_str(right);
+                record_candidate(
+                    engine,
+                    best,
+                    &joined,
+                    cost,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+            }
+        }
+    }
+}
+
+/// Edit-distance-0 (casing / German `ß`↔`ss`) and weighted edit-distance-1 / split-word
+/// corrections that pass [`Engine::is_valid_suggestion`].
 fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Suggestion> {
     // Strip combining marks before generating edits so candidates are base-letter forms the lexicon
     // knows (the engine's lookup normalizes the same way). No-op for mark-free en/de/ru words.
@@ -169,6 +324,9 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         .filter(|c| !is_combining_mark(*c))
         .collect();
     let word_starts_upper = word.chars().next().is_some_and(char::is_uppercase);
+    let word_is_all_upper =
+        word.chars().count() >= 2 && word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+    let word_char_len = lower.chars().count();
 
     let mut out = Vec::new();
     let cap_lower = capitalize_first(&lower);
@@ -198,30 +356,61 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         }
     }
 
-    let mut known = BTreeSet::new();
-    let mut cap_buf = String::with_capacity(lower.len() + 8);
-    for_each_edit1(&lower, alphabet, |cand| {
-        if word_starts_upper {
-            capitalize_into(cand, &mut cap_buf);
-            if !known.contains(cap_buf.as_str())
-                && (engine.is_valid_suggestion(&cap_buf) || engine.is_valid_suggestion(cand))
-            {
-                known.insert(cap_buf.clone());
-            }
-        } else if !known.contains(cand) && engine.is_valid_suggestion(cand) {
-            known.insert(cand.to_owned());
-        } else {
-            capitalize_into(cand, &mut cap_buf);
-            if cap_buf != cand
-                && !known.contains(cap_buf.as_str())
-                && engine.is_valid_suggestion(&cap_buf)
-            {
-                known.insert(cap_buf.clone());
-            }
-        }
+    let mut best: HashMap<String, (u8, u8, usize)> = HashMap::new();
+    collect_edit1_candidates(
+        engine,
+        word,
+        &lower,
+        alphabet,
+        word_starts_upper,
+        word_is_all_upper,
+        word_char_len,
+        &mut best,
+    );
+
+    collect_digraph_candidates(
+        engine,
+        word,
+        &lower,
+        word_starts_upper,
+        word_char_len,
+        &mut best,
+    );
+
+    collect_split_candidates(
+        engine,
+        word,
+        &lower,
+        word_starts_upper,
+        word_is_all_upper,
+        word_char_len,
+        &mut best,
+    );
+
+    if out.is_empty() && best.is_empty() && (5..=16).contains(&word_char_len) {
+        collect_edit2_fallback(
+            engine,
+            word,
+            &lower,
+            alphabet,
+            word_starts_upper,
+            word_char_len,
+            &mut best,
+        );
+    }
+
+    let mut ranked: Vec<(u8, u8, usize, String)> = best
+        .into_iter()
+        .map(|(cand, (cost, case_mismatch, len_diff))| (cost, case_mismatch, len_diff, cand))
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
 
-    for cand in known {
+    for (_, _, _, cand) in ranked {
         if out.len() >= MAX_SUGGESTIONS {
             break;
         }
@@ -235,9 +424,230 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_edit1_candidates<E: Engine>(
+    engine: &E,
+    word: &str,
+    lower: &str,
+    alphabet: &[char],
+    word_starts_upper: bool,
+    word_is_all_upper: bool,
+    word_char_len: usize,
+    best: &mut HashMap<String, (u8, u8, usize)>,
+) {
+    let mut cap_buf = String::with_capacity(lower.len() + 8);
+    for_each_edit1_scored(lower, alphabet, |cand, cost| {
+        if word_is_all_upper {
+            let upper = cand.to_uppercase();
+            if engine.is_valid_suggestion(&upper) {
+                record_candidate(
+                    engine,
+                    best,
+                    &upper,
+                    cost,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+                return;
+            }
+        }
+        if word_starts_upper {
+            capitalize_into(cand, &mut cap_buf);
+            if engine.is_valid_suggestion(&cap_buf) {
+                record_candidate(
+                    engine,
+                    best,
+                    &cap_buf,
+                    cost,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+            } else if engine.is_valid_suggestion(cand) {
+                record_candidate(
+                    engine,
+                    best,
+                    cand,
+                    cost,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+            }
+        } else if engine.is_valid_suggestion(cand) {
+            record_candidate(
+                engine,
+                best,
+                cand,
+                cost,
+                word_starts_upper,
+                word_char_len,
+                word,
+            );
+        } else {
+            capitalize_into(cand, &mut cap_buf);
+            if cap_buf != cand && engine.is_valid_suggestion(&cap_buf) {
+                record_candidate(
+                    engine,
+                    best,
+                    &cap_buf,
+                    cost,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+            }
+        }
+    });
+}
+
+/// High-frequency phonetic digraph rewrites (`f↔ph`, e.g. `periferal` -> `peripheral`).
+fn collect_digraph_candidates<E: Engine>(
+    engine: &E,
+    word: &str,
+    lower: &str,
+    word_starts_upper: bool,
+    word_char_len: usize,
+    best: &mut HashMap<String, (u8, u8, usize)>,
+) {
+    let mut buf = String::with_capacity(lower.len() + 2);
+    for (from, to) in [("ph", "f"), ("f", "ph")] {
+        for (idx, _) in lower.match_indices(from) {
+            buf.clear();
+            buf.push_str(&lower[..idx]);
+            buf.push_str(to);
+            buf.push_str(&lower[idx + from.len()..]);
+            let cand = if word_starts_upper {
+                capitalize_first(&buf)
+            } else {
+                buf.clone()
+            };
+            if engine.is_valid_suggestion(&cand) {
+                record_candidate(
+                    engine,
+                    best,
+                    &cand,
+                    2,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+            }
+        }
+    }
+}
+
+/// Targeted edit-distance-2 fallback, run **only** when edit-0, edit-1, digraphs, and splits
+/// yielded zero candidates. Hop 1 restricts to deletes, transposes, double-letter inserts,
+/// vowel/diacritic swaps, and keeps FST probes lean; hop 2 checks `engine.is_known` (core lexicon
+/// only) to avoid Hunspell compound expansion overhead and keep precision high.
+fn collect_edit2_fallback<E: Engine>(
+    engine: &E,
+    word: &str,
+    lower: &str,
+    alphabet: &[char],
+    word_starts_upper: bool,
+    word_char_len: usize,
+    best: &mut HashMap<String, (u8, u8, usize)>,
+) {
+    let bounds: Vec<(usize, usize, char)> = lower
+        .char_indices()
+        .map(|(s, c)| (s, s + c.len_utf8(), c))
+        .collect();
+    let n = bounds.len();
+    let mut hop1 = BTreeSet::new();
+    let mut buf = String::with_capacity(lower.len() + 2);
+    // Deletes
+    for &(s, e, _) in &bounds {
+        buf.clear();
+        buf.push_str(&lower[..s]);
+        buf.push_str(&lower[e..]);
+        hop1.insert(buf.clone());
+    }
+    // Transposes
+    for i in 0..n.saturating_sub(1) {
+        let (s1, _, c1) = bounds[i];
+        let (_, e2, c2) = bounds[i + 1];
+        buf.clear();
+        buf.push_str(&lower[..s1]);
+        buf.push(c2);
+        buf.push(c1);
+        buf.push_str(&lower[e2..]);
+        hop1.insert(buf.clone());
+    }
+    // Targeted vowel / diacritic swaps and double-letter inserts (covers `elagent`, `enormas`,
+    // `vacinnation`, `tyrrany`, `disparingly` without blowing up hop-1 on 12-16 char words).
+    if word_char_len <= 11 {
+        for &(s, e, orig) in &bounds {
+            let is_orig_vowel = matches!(base_latin(orig), 'a' | 'e' | 'i' | 'o' | 'u');
+            if !is_orig_vowel {
+                continue;
+            }
+            for &c in alphabet {
+                if c == orig {
+                    continue;
+                }
+                if base_latin(c) == base_latin(orig) || matches!(c, 'a' | 'e' | 'i' | 'o' | 'u') {
+                    buf.clear();
+                    buf.push_str(&lower[..s]);
+                    buf.push(c);
+                    buf.push_str(&lower[e..]);
+                    hop1.insert(buf.clone());
+                }
+            }
+        }
+        // Double-letter inserts (e.g. missing doubled consonant)
+        for &(at, _, ch) in &bounds {
+            buf.clear();
+            buf.push_str(&lower[..at]);
+            buf.push(ch);
+            buf.push_str(&lower[at..]);
+            hop1.insert(buf.clone());
+        }
+    }
+
+    // For hop 2, skip inserting letters that inflate a word far beyond its target length,
+    // and avoid doubling FST probes with `capitalize_into` unless the input was already capitalized.
+    let mut cap_buf = String::with_capacity(lower.len() + 4);
+    for mid in &hop1 {
+        let mid_is_short_enough = mid.chars().count() <= word_char_len;
+        for_each_edit1_scored(mid, alphabet, |cand, cost| {
+            if !mid_is_short_enough && cand.len() > mid.len() {
+                return;
+            }
+            if word_starts_upper {
+                capitalize_into(cand, &mut cap_buf);
+                if engine.is_known(&cap_buf) && engine.is_valid_suggestion(&cap_buf) {
+                    record_candidate(
+                        engine,
+                        best,
+                        &cap_buf,
+                        cost.saturating_add(4),
+                        word_starts_upper,
+                        word_char_len,
+                        word,
+                    );
+                }
+            } else if engine.is_known(cand) && engine.is_valid_suggestion(cand) {
+                record_candidate(
+                    engine,
+                    best,
+                    cand,
+                    cost.saturating_add(4),
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+            }
+        });
+    }
+}
+
 /// Yield every string one edit (delete / transpose / replace / insert from `alphabet`) away from
-/// `word`, reusing a single buffer to avoid per-candidate allocations.
-fn for_each_edit1(word: &str, alphabet: &[char], mut f: impl FnMut(&str)) {
+/// `word` along with its weighted edit cost, reusing a single buffer to avoid per-candidate
+/// allocations.
+fn for_each_edit1_scored(word: &str, alphabet: &[char], mut f: impl FnMut(&str, u8)) {
     let bounds: Vec<(usize, usize, char)> = word
         .char_indices()
         .map(|(s, c)| (s, s + c.len_utf8(), c))
@@ -245,12 +655,14 @@ fn for_each_edit1(word: &str, alphabet: &[char], mut f: impl FnMut(&str)) {
     let n = bounds.len();
     let mut buf = String::with_capacity(word.len() + 4);
 
-    // Deletes
-    for &(s, e, _) in &bounds {
+    // Deletes (double-letter collapse is cheaper than arbitrary deletion)
+    for (i, &(s, e, ch)) in bounds.iter().enumerate() {
+        let is_dup = (i > 0 && bounds[i - 1].2 == ch) || (i + 1 < n && bounds[i + 1].2 == ch);
+        let cost = if is_dup { 2 } else { 3 };
         buf.clear();
         buf.push_str(&word[..s]);
         buf.push_str(&word[e..]);
-        f(&buf);
+        f(&buf, cost);
     }
     // Transposes
     for i in 0..n.saturating_sub(1) {
@@ -261,35 +673,47 @@ fn for_each_edit1(word: &str, alphabet: &[char], mut f: impl FnMut(&str)) {
         buf.push(c2);
         buf.push(c1);
         buf.push_str(&word[e2..]);
-        f(&buf);
+        f(&buf, 2);
     }
-    // Replaces
+    // Replaces (diacritic folds cost 1, phonetic/vowel swaps 3, others 4)
     for &(s, e, orig) in &bounds {
         for &c in alphabet {
             if c == orig {
                 continue;
             }
+            let cost = replace_cost(orig, c);
             buf.clear();
             buf.push_str(&word[..s]);
             buf.push(c);
             buf.push_str(&word[e..]);
-            f(&buf);
+            f(&buf, cost);
         }
     }
-    // Inserts
-    for at in bounds
-        .iter()
-        .map(|&(s, _, _)| s)
-        .chain(std::iter::once(word.len()))
-    {
+    // Inserts (doubling an adjacent letter costs 2, others 4)
+    for (i, &(at, _, ch)) in bounds.iter().enumerate() {
+        let prev_ch = (i > 0).then(|| bounds[i - 1].2);
         for &c in alphabet {
+            let cost = if c == ch || prev_ch == Some(c) { 2 } else { 4 };
             buf.clear();
             buf.push_str(&word[..at]);
             buf.push(c);
             buf.push_str(&word[at..]);
-            f(&buf);
+            f(&buf, cost);
         }
     }
+    if let Some(&(_, _, last_ch)) = bounds.last() {
+        for &c in alphabet {
+            let cost = if c == last_ch { 2 } else { 4 };
+            buf.clear();
+            buf.push_str(word);
+            buf.push(c);
+            f(&buf, cost);
+        }
+    }
+}
+
+fn for_each_edit1(word: &str, alphabet: &[char], mut f: impl FnMut(&str)) {
+    for_each_edit1_scored(word, alphabet, |cand, _| f(cand));
 }
 
 /// All strings one edit (delete / transpose / replace / insert from `alphabet`) away from `word`.
@@ -642,5 +1066,81 @@ mod tests {
         assert!(!dass_sugs.contains(&"daß"));
         assert_eq!(diags[2].suggestions[0].replacement, "Straße");
         assert_eq!(diags[3].suggestions[0].replacement, "Fluss");
+    }
+
+    #[test]
+    fn weighted_ranking_splits_and_all_caps() {
+        let words = &[
+            "natürlich",
+            "Naturlicht",
+            "Naturloch",
+            "glaube",
+            "bei",
+            "Tom",
+            "nicht",
+            "was",
+            "CAPO",
+            "Capo",
+            "Toylike",
+            "Tom",
+            "like",
+        ];
+        let engine = CaseSensitiveSpellerEngine {
+            known: words,
+            spelled_ok: words,
+        };
+        let de_alpha = "abcdefghijklmnopqrstuvwxyzäöüß";
+
+        let diags = spelling_diagnostics(
+            &engine,
+            &Analysis {
+                tokens: vec![
+                    token("naturlich"),
+                    token("glaubebei"),
+                    token("glaubeTom"),
+                    token("nichtwas"),
+                    token("CAPCO"),
+                    token("Tomlike"),
+                ],
+            },
+            de_alpha,
+            "Tippfehler",
+            -3,
+        );
+        assert_eq!(diags.len(), 6);
+        assert_eq!(diags[0].suggestions[0].replacement, "natürlich");
+        assert_eq!(diags[1].suggestions[0].replacement, "glaube bei");
+        assert_eq!(diags[2].suggestions[0].replacement, "glaube Tom");
+        assert_eq!(diags[3].suggestions[0].replacement, "nicht was");
+        assert_eq!(diags[4].suggestions[0].replacement, "CAPO");
+        assert_eq!(diags[5].suggestions[0].replacement, "Toylike");
+    }
+
+    #[test]
+    fn digraph_and_edit2_fallback() {
+        let words = &["peripheral", "vaccination", "elegant", "tyranny"];
+        let engine = CaseSensitiveSpellerEngine {
+            known: words,
+            spelled_ok: words,
+        };
+        let diags = spelling_diagnostics(
+            &engine,
+            &Analysis {
+                tokens: vec![
+                    token("periferal"),
+                    token("vacinnation"),
+                    token("elagent"),
+                    token("tyrrany"),
+                ],
+            },
+            ASCII_ALPHABET,
+            "misspelled",
+            -10,
+        );
+        assert_eq!(diags.len(), 4);
+        assert_eq!(diags[0].suggestions[0].replacement, "peripheral");
+        assert_eq!(diags[1].suggestions[0].replacement, "vaccination");
+        assert_eq!(diags[2].suggestions[0].replacement, "elegant");
+        assert_eq!(diags[3].suggestions[0].replacement, "tyranny");
     }
 }

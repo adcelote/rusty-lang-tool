@@ -123,6 +123,7 @@ impl JavaRules {
         // Shared Paket C rules
         common::uppercase_sentence_start(&ctx, &mut out);
         common::word_repeat(&ctx, &mut out);
+        common::word_repeat_beginning(&ctx, &mut out);
         common::comma_whitespace(&ctx, &mut out);
         common::double_punctuation(&ctx, &mut out);
         common::unpaired_brackets(&ctx, &mut out);
