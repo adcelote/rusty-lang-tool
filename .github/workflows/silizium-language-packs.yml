@@ -1,6 +1,6 @@
 # Build Silizium language packs from this fork and open a catalog PR.
 # Needs secret SILIZIUM_RLT_PACKS_TOKEN: contents+PRs on adcelote/Silizium,
-# contents on adcelote/typos-language-packs (both private).
+# contents on adcelote/kasten-language-packs (both private).
 name: Silizium language packs
 
 on:
@@ -117,7 +117,7 @@ jobs:
           GH_TOKEN: ${{ secrets.SILIZIUM_RLT_PACKS_TOKEN }}
         run: |
           TAG="language-packs-${VERSION}"
-          REPO="adcelote/typos-language-packs"
+          REPO="adcelote/kasten-language-packs"
           FILES=$(ls silizium/notes-app/build/rlt/*.tlang)
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --repo "$REPO" --clobber
@@ -151,4 +151,4 @@ jobs:
           git push -u origin "$BRANCH"
           gh pr create --repo adcelote/Silizium --base "$WEEK" --head "$BRANCH" \
             --title "rlt-Pakete ${VERSION}" \
-            --body "Katalog und WASM-Glue für den rlt-Stand ${VERSION}. Pakete liegen im Release language-packs-${VERSION} von adcelote/typos-language-packs."
+            --body "Katalog und WASM-Glue für den rlt-Stand ${VERSION}. Pakete liegen im Release language-packs-${VERSION} von adcelote/kasten-language-packs."
