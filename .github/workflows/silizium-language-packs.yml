@@ -1,6 +1,8 @@
 # Build Silizium language packs from this fork and open a catalog PR.
 # Needs secret SILIZIUM_RLT_PACKS_TOKEN: contents+PRs on adcelote/Silizium,
-# contents on adcelote/kasten-language-packs (both private).
+# contents on adcelote/typos-language-packs (both private).
+# Glue, loader and pack allowlist change in the same commit as the catalog,
+# so an installed pack from the previous stand keeps loading until that PR merges.
 name: Silizium language packs
 
 on:
@@ -80,18 +82,26 @@ jobs:
         run: |
           VERSION=$(date -u +%Y-%m-%d)
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if ! grep -q pack-files.json silizium/notes-app/scripts/build-rlt-packages.py; then
+            echo "The week branch pack script still expects the previous file list."
+            exit 1
+          fi
           python3 silizium/notes-app/scripts/build-rlt-packages.py \
             --rlt "$GITHUB_WORKSPACE" \
             --version "$VERSION" \
             --langs de en \
             --out "$GITHUB_WORKSPACE/silizium/notes-app/build/rlt"
 
-      - name: Copy WASM glue into Silizium
+      - name: Copy WASM glue and switch the loader
         run: |
           python3 - << 'PY'
           from pathlib import Path
+          import json
+          import shutil
+
+          root = Path("silizium")
           src = Path("crates/rlt-wasm/pkg")
-          dst = Path("silizium/notes-app/src/lib/writing/rlt")
+          dst = root / "notes-app/src/lib/writing/rlt"
           js = (src / "rlt_wasm.js").read_text()
           js = js.replace(
               "        module_or_path = new URL('rlt_wasm_bg.wasm', import.meta.url);",
@@ -101,8 +111,6 @@ jobs:
           if not js.startswith("// Generated"):
               js = header + js
           (dst / "rlt_wasm.js").write_text(js)
-          dts = (src / "rlt_wasm.d.ts").read_text()
-          # Silizium only types the constructor the loader calls.
           (dst / "rlt_wasm.d.ts").write_text(
               "export class RltChecker {\n"
               "  static with_native_full(lang: string, segmentSrx: string, tagger: Uint8Array, disambig: Uint8Array, ir: Uint8Array, synth: Uint8Array, compoundRule: string, spell: Uint8Array): RltChecker;\n"
@@ -110,6 +118,86 @@ jobs:
               "}\n"
               "export default function init(input: { module_or_path: WebAssembly.Module }): Promise<unknown>;\n"
           )
+          shutil.copyfile("pack-files.json", dst / "pack-files.json")
+
+          loader = root / "notes-app/src/lib/writing/rltPack.ts"
+          text = loader.read_text()
+          old_import = 'import { invoke } from "@tauri-apps/api/core";\n'
+          new_import = 'import { invoke } from "@tauri-apps/api/core";\nimport packFiles from "./rlt/pack-files.json";\n'
+          if "pack-files.json" not in text:
+              if old_import not in text:
+                  raise SystemExit("rltPack.ts: invoke import not found")
+              text = text.replace(old_import, new_import, 1)
+          old_files = 'const PACK_FILES = ["segment.srx", "tagger.rkyv", "disambig.rkyv", "grammar.rkyv", "speller.fst", "synth.fst"] as const;'
+          new_files = "const PACK_FILES = packFiles.language;"
+          if old_files in text:
+              text = text.replace(old_files, new_files, 1)
+          elif new_files not in text:
+              raise SystemExit("rltPack.ts: PACK_FILES not found")
+          old_load = '''        const [wasm, srx, tagger, disambig, grammar, speller, synth] = await Promise.all([
+          packFile(base, "rlt-runtime", "rlt_wasm_bg.wasm", null),
+          ...PACK_FILES.map((name) => packFile(base, `rlt-${lang}`, name, lang)),
+        ]);
+        await glue.default({ module_or_path: await WebAssembly.compile(wasm as BufferSource) });
+        const checker = glue.RltChecker.with_native_full(lang, new TextDecoder().decode(srx), tagger, disambig, grammar, speller, synth);'''
+          new_load = '''        const [wasm, ...langFiles] = await Promise.all([
+          packFile(base, "rlt-runtime", "rlt_wasm_bg.wasm", null),
+          ...PACK_FILES.map((name) => packFile(base, `rlt-${lang}`, name, lang)),
+        ]);
+        const file = (name: string) => langFiles[PACK_FILES.indexOf(name)];
+        const text = (name: string) => new TextDecoder().decode(file(name));
+        await glue.default({ module_or_path: await WebAssembly.compile(wasm as BufferSource) });
+        const checker = glue.RltChecker.with_native_full(
+          lang, text("segment.srx"), file("tagger.rkyv"), file("disambig.rkyv"), file("grammar.rkyv"),
+          file("synth.rkyv"), text("compound-rule.txt"), file("spell.rkyv"),
+        );'''
+          if old_load in text:
+              text = text.replace(old_load, new_load, 1)
+          elif 'file("spell.rkyv")' not in text:
+              raise SystemExit("rltPack.ts: loader call not found")
+          loader.write_text(text)
+
+          pack_rs = root / "notes-app/src-tauri/src/rlt_pack.rs"
+          rs = pack_rs.read_text()
+          rs = rs.replace(
+              'const FILES: [&str; 6] = ["segment.srx", "tagger.rkyv", "disambig.rkyv", "grammar.rkyv", "speller.fst", "synth.fst"];',
+              'const FILES: [&str; 7] = ["segment.srx", "tagger.rkyv", "disambig.rkyv", "grammar.rkyv", "synth.rkyv", "compound-rule.txt", "spell.rkyv"];',
+          )
+          rs = rs.replace('assert!(allowed("rlt-de", "speller.fst"));', 'assert!(allowed("rlt-de", "spell.rkyv"));\n        assert!(allowed("rlt-de", "compound-rule.txt"));\n        assert!(!allowed("rlt-de", "speller.fst"));')
+          rs = rs.replace('assert!(!allowed("rlt-runtime", "speller.fst"));', 'assert!(!allowed("rlt-runtime", "spell.rkyv"));')
+          rs = rs.replace('assert!(!allowed("dictionary", "speller.fst"));', 'assert!(!allowed("dictionary", "spell.rkyv"));')
+          rs = rs.replace(
+              '("rlt-de", "speller.fst"), ("rlt-en", "speller.fst")',
+              '("rlt-de", "spell.rkyv"), ("rlt-en", "spell.rkyv")',
+          )
+          if "spell.rkyv" not in rs or "speller.fst" in rs.split("fn allowed", 1)[0]:
+              raise SystemExit("rlt_pack.rs: allowlist was not switched")
+          pack_rs.write_text(rs)
+
+          spec = root / "notes-app/e2e-native/rlt-paketdateien.spec.ts"
+          spec.write_text(
+              'import { test, expect, openTestVault } from "./fixture";\n\n'
+              "// Sprachpaket rlt: die App liest nur die Dateinamen der neuen Paketliste (spell.rkyv statt speller.fst).\n"
+              "// Ohne installiertes Paket bleibt der Leseversuch ein Fehler; unbekannte Namen werden immer abgelehnt.\n\n"
+              'test("rlt-Paketdateien: neue Namen erlaubt, alte Wörterbuchdatei abgelehnt", async ({ app, invoke, tempDir }) => {\n'
+              "  await openTestVault(app, invoke, tempDir);\n"
+              '  await expect(invoke("rlt_pack_read", { id: "rlt-de", name: "speller.fst" })).rejects.toThrow(/Unbekannte Paketdatei/);\n'
+              '  await expect(invoke("rlt_pack_read", { id: "rlt-runtime", name: "spell.rkyv" })).rejects.toThrow(/Unbekannte Paketdatei/);\n'
+              '  const status = await invoke<Array<{ id: string; installed: boolean }>>("language_package_status");\n'
+              '  const de = status.find((entry) => entry.id === "rlt-de");\n'
+              "  expect(de).toBeTruthy();\n"
+              "  if (de?.installed) {\n"
+              '    const spell = await invoke<ArrayBuffer | number[]>("rlt_pack_read", { id: "rlt-de", name: "spell.rkyv" });\n'
+              "    const bytes = spell instanceof ArrayBuffer ? spell.byteLength : spell.length;\n"
+              "    expect(bytes).toBeGreaterThan(0);\n"
+              "  } else {\n"
+              '    await expect(invoke("rlt_pack_read", { id: "rlt-de", name: "spell.rkyv" })).rejects.toThrow();\n'
+              "  }\n"
+              "});\n"
+          )
+          files = json.loads(Path("pack-files.json").read_text())
+          if "spell.rkyv" not in files["language"]:
+              raise SystemExit("pack-files.json: spell.rkyv missing")
           PY
 
       - name: Publish packs
@@ -117,7 +205,7 @@ jobs:
           GH_TOKEN: ${{ secrets.SILIZIUM_RLT_PACKS_TOKEN }}
         run: |
           TAG="language-packs-${VERSION}"
-          REPO="adcelote/kasten-language-packs"
+          REPO="adcelote/typos-language-packs"
           FILES=$(ls silizium/notes-app/build/rlt/*.tlang)
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --repo "$REPO" --clobber
@@ -137,9 +225,13 @@ jobs:
           git checkout -b "$BRANCH"
           git add notes-app/src-tauri/language-packages/catalog.json \
             notes-app/src/lib/writing/rlt/rlt_wasm.js \
-            notes-app/src/lib/writing/rlt/rlt_wasm.d.ts
+            notes-app/src/lib/writing/rlt/rlt_wasm.d.ts \
+            notes-app/src/lib/writing/rlt/pack-files.json \
+            notes-app/src/lib/writing/rltPack.ts \
+            notes-app/src-tauri/src/rlt_pack.rs \
+            notes-app/e2e-native/rlt-paketdateien.spec.ts
           if git diff --cached --quiet; then
-            echo "Catalog and glue already match this build."
+            echo "Catalog, glue and loader already match this build."
             exit 0
           fi
           git commit -m "$(cat <<EOF
@@ -151,4 +243,4 @@ jobs:
           git push -u origin "$BRANCH"
           gh pr create --repo adcelote/Silizium --base "$WEEK" --head "$BRANCH" \
             --title "rlt-Pakete ${VERSION}" \
-            --body "Katalog und WASM-Glue für den rlt-Stand ${VERSION}. Pakete liegen im Release language-packs-${VERSION} von adcelote/kasten-language-packs."
+            --body "Katalog, WASM-Glue, Loader und Paketdateien für den rlt-Stand ${VERSION}. Pakete liegen im Release language-packs-${VERSION} von adcelote/typos-language-packs. Glue und Paketversion wechseln in diesem Commit gemeinsam."
