@@ -337,6 +337,7 @@ impl CompoundRule {
                     end: last.end,
                 },
                 priority: (self.spec.priority)(&id),
+                details: None,
                 code: id,
                 message: msg.cloned().unwrap_or_default(),
                 suggestions: replacement

@@ -191,6 +191,7 @@ mod tests {
             }],
             source: Source::Grammar,
             priority,
+            details: None,
         }
     }
 

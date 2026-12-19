@@ -142,6 +142,51 @@ impl RltChecker {
         })
     }
 
+    /// Like [`with_native`](Self::with_native) plus LanguageTool's spelling artifact `spell.rkyv`
+    /// (empty buffer: same as [`with_native`]). The speller answers L1 and the grammar filters that
+    /// ask whether a word is spelled correctly; frequency and replacement pairs live in that artifact.
+    ///
+    /// # Errors
+    /// Returns a JS error if any artifact buffer is invalid.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "wasm-bindgen flattens the artifact tuple"
+    )]
+    pub fn with_native_full(
+        lang: &str,
+        segment_srx: &str,
+        tagger: &[u8],
+        disambig: &[u8],
+        ir_blob: &[u8],
+        synth: &[u8],
+        compound_rule: &str,
+        spell: &[u8],
+    ) -> Result<RltChecker, JsValue> {
+        console_error_panic_hook::set_once();
+        let (alphabet, spell_msg, spell_prio) = lang_spell(lang)?;
+        let mut engine = load_native_engine(lang, segment_srx, tagger, disambig)?;
+        if !spell.is_empty() {
+            let spelling =
+                rlt_native::load_spelling(spell).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            engine = engine.with_spelling(spelling);
+        }
+        let lexicon = engine.lexicon(None, engine.spelling().cloned());
+        let ir = load_ir(
+            lang,
+            ir_blob,
+            synth,
+            compound_rule,
+            engine.compound_splitter(),
+        )?
+        .with_lexicon(Arc::new(lexicon));
+        Ok(Self {
+            inner: Box::new(
+                Checker::with_spell(Composite::new(engine, ir), alphabet, spell_msg)
+                    .with_spell_priority(spell_prio),
+            ),
+        })
+    }
+
     /// Like [`with_native`](Self::with_native) but also runs the **L3 confusion layer** — real-word
     /// error detection (their/there, affect/effect) from the `confusion.rkyv` artifact. Stacks on top
     /// of L1+L2 via `WithConfusion`; needs no input beyond the confusion blob (it reads the POS tags the

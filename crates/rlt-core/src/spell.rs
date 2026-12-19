@@ -61,6 +61,7 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
             suggestions: suggestions(engine, &token.text, &alphabet),
             source: Source::Spelling,
             priority,
+            details: None,
         });
     }
     diagnostics

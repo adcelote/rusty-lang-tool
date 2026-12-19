@@ -737,7 +737,7 @@ fn ranked<C>(by_cause: BTreeMap<C, BTreeMap<String, usize>>) -> Vec<CauseCount<C
 
 #[cfg(test)]
 mod tests {
-    use rlt_ir::{SugPart, Suggestion, TokenPat};
+    use rlt_ir::{RuleDetails, SugPart, Suggestion, TokenPat};
 
     use super::*;
 
@@ -786,6 +786,7 @@ mod tests {
                 parts: vec![SugPart::Text(fix.to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         }
     }
 

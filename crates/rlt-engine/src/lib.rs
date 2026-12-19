@@ -136,6 +136,7 @@ impl GrammarChecker for VendoredEngine {
                     .collect(),
                 source: Source::Grammar,
                 priority: 0,
+                details: None,
             })
             .collect()
     }

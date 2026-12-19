@@ -32,7 +32,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use rlt_ir::{
     BackRef, BackRefSynth, Case, ChunkPat, Construct, ExceptionPat, ExceptionScope, RefToken, Rule,
-    SugPart, Suggestion, TokenPat, UnifyFeatureDef,
+    RuleDetails, SugPart, Suggestion, TokenPat, UnifyFeatureDef,
 };
 use xsd_parser_types::quick_xml::{DeserializeSync, SliceReader, XmlReader};
 
@@ -412,7 +412,7 @@ pub fn extract_examples(grammar_path: &Path) -> Result<Vec<Example>> {
                         full_id: format!("{}[1]", r.id.as_deref().unwrap_or("<anon>")),
                     };
                     collect_examples(r, None, &owner, &mut out);
-                    rule_index += lower_rule(r, None, &[], &phrases, &unifications).len();
+                    rule_index += lower_rule(r, None, &[], None, &phrases, &unifications).len();
                 }
                 rules::CategoryElementTypeContent::Rulegroup(g)
                     if group_enabled(g.default.as_ref()) =>
@@ -429,8 +429,15 @@ pub fn extract_examples(grammar_path: &Path) -> Result<Vec<Example>> {
                             full_id: format!("{}[{}]", g.id, n + 1),
                         };
                         collect_examples(r, Some(&g.id), &owner, &mut out);
-                        rule_index +=
-                            lower_rule(r, Some(&g.id), &[], &phrases, &unifications).len();
+                        rule_index += lower_rule(
+                            r,
+                            Some(&g.id),
+                            &[],
+                            g.url.as_deref(),
+                            &phrases,
+                            &unifications,
+                        )
+                        .len();
                     }
                 }
                 // Disabled rules/groups don't fire by default — exclude their examples too.
@@ -533,7 +540,7 @@ fn lower_document(doc: &rules::RulesElementType) -> Vec<Rule> {
                 rules::CategoryElementTypeContent::Rule(r) if rule_enabled(r.default.as_ref()) => {
                     let is_picky = picky(cat.tags.as_ref()) || picky(r.tags.as_ref());
                     out.extend(
-                        lower_rule(r, None, &[], &phrases, &unifications)
+                        lower_rule(r, None, &[], None, &phrases, &unifications)
                             .into_iter()
                             .map(|rule| prioritized(rule, cat, is_picky)),
                     );
@@ -555,9 +562,16 @@ fn lower_document(doc: &rules::RulesElementType) -> Vec<Rule> {
                                 let is_picky = picky(cat.tags.as_ref())
                                     || picky(g.tags.as_ref())
                                     || picky(r.tags.as_ref());
-                                lower_rule(r, Some(&g.id), &group_aps, &phrases, &unifications)
-                                    .into_iter()
-                                    .map(move |rule| prioritized(rule, cat, is_picky))
+                                lower_rule(
+                                    r,
+                                    Some(&g.id),
+                                    &group_aps,
+                                    g.url.as_deref(),
+                                    &phrases,
+                                    &unifications,
+                                )
+                                .into_iter()
+                                .map(move |rule| prioritized(rule, cat, is_picky))
                             }),
                     );
                 }
@@ -749,12 +763,48 @@ fn group_enabled(default: Option<&rules::RulegroupDefaultType>) -> bool {
     )
 }
 
+/// The first corrected `<example>` as (wrong sentence, corrected sentence), marker tags removed.
+///
+/// The XML reader trims whitespace at the edges of the `<marker>` text, so `Spiel<marker> weil</marker>`
+/// arrives as `Spiel` + `weil`; a space is put back where two word characters would otherwise touch.
+fn example_pair(ex: &rules::ExampleElementType) -> Option<(String, String)> {
+    let fix = ex
+        .correction
+        .as_deref()?
+        .split('|')
+        .next()?
+        .trim()
+        .to_owned();
+    if fix.is_empty() {
+        return None;
+    }
+    let glue = |a: &str, b: &str| {
+        a.chars().last().is_some_and(char::is_alphanumeric)
+            && b.chars().next().is_some_and(char::is_alphanumeric)
+    };
+    let before = ex.text_before.as_ref().map_or("", |t| t.0.as_str());
+    let [rules::ExampleElementTypeContent::Marker(m)] = ex.content.as_slice() else {
+        return None;
+    };
+    let marked = m.value.content.trim();
+    let after = m.text_after.as_ref().map_or("", |t| t.0.as_str());
+    let sp1 = if glue(before, marked) { " " } else { "" };
+    let sp2 = if glue(marked, after) { " " } else { "" };
+    let sp1f = if glue(before, &fix) { " " } else { "" };
+    let sp2f = if glue(&fix, after) { " " } else { "" };
+    Some((
+        format!("{before}{sp1}{marked}{sp2}{after}"),
+        format!("{before}{sp1f}{fix}{sp2f}{after}"),
+    ))
+}
+
 /// Lower one `<rule>`; anonymous rules inside a `<rulegroup>` inherit the group id and its
 /// `group_antipatterns`. Emits one `Rule` per expanded `<includephrases>` alternative.
 fn lower_rule(
     r: &rules::RuleElementType,
     group_id: Option<&str>,
     group_antipatterns: &[Vec<Construct>],
+    group_url: Option<&str>,
     phrases: &Phrases,
     unifications: &Unifications,
 ) -> Vec<Rule> {
@@ -767,10 +817,26 @@ fn lower_rule(
     let mut message = String::new();
     let mut suggestions = Vec::new();
     let mut antipatterns: Vec<Vec<Construct>> = group_antipatterns.to_vec();
+    let mut details = RuleDetails {
+        url: group_url.map(str::to_owned),
+        ..RuleDetails::default()
+    };
     // `<message suppress_misspelled>` also covers the `<suggestion>`s that follow it in the rule.
     let mut rule_suppress = false;
     for c in &r.content {
         match c {
+            rules::RuleElementTypeContent::Url(u) => {
+                let u = u.trim();
+                if !u.is_empty() {
+                    details.url = Some(u.to_owned());
+                }
+            }
+            rules::RuleElementTypeContent::Example(ex) if details.example_wrong.is_none() => {
+                if let Some((wrong, right)) = example_pair(ex) {
+                    details.example_wrong = Some(wrong);
+                    details.example_right = Some(right);
+                }
+            }
             rules::RuleElementTypeContent::Pattern(p) => {
                 let case_sensitive = p.case_sensitive.as_ref().is_some_and(is_yes);
                 lower_pattern(
@@ -826,6 +892,7 @@ fn lower_rule(
             message: message.clone(),
             suggestions: suggestions.clone(),
             priority: 0,
+            details: details.clone(),
         })
         .collect()
 }
@@ -1885,6 +1952,40 @@ mod tests {
         let rules = super::lower_document(&doc);
         std::fs::remove_dir_all(&dir).ok();
         rules
+    }
+
+    /// Rule `<url>` and the first corrected `<example>` land on `Rule::details` for the finding's "why".
+    #[test]
+    fn rule_url_and_first_example_become_details() {
+        let rules = lower_rules(
+            "details",
+            r#"<rule id="URL_EX" name="url">
+                 <pattern><token>foo</token></pattern>
+                 <message>bar</message>
+                 <url>https://example.test/rule</url>
+                 <example correction="bar">a <marker>foo</marker> b</example>
+               </rule>
+               <rulegroup id="G" name="g">
+                 <url>https://example.test/group</url>
+                 <rule>
+                   <pattern><token>baz</token></pattern>
+                   <message>qux</message>
+                   <example correction="qux">c <marker>baz</marker></example>
+                 </rule>
+               </rulegroup>"#,
+        );
+        assert_eq!(
+            rules[0].details.url.as_deref(),
+            Some("https://example.test/rule")
+        );
+        assert_eq!(rules[0].details.example_wrong.as_deref(), Some("a foo b"));
+        assert_eq!(rules[0].details.example_right.as_deref(), Some("a bar b"));
+        assert_eq!(
+            rules[1].details.url.as_deref(),
+            Some("https://example.test/group")
+        );
+        assert_eq!(rules[1].details.example_wrong.as_deref(), Some("c baz"));
+        assert_eq!(rules[1].details.example_right.as_deref(), Some("c qux"));
     }
 
     /// A `<match no>` inside a token lowers to a back-reference whose text holds the `\N` placeholder

@@ -1,0 +1,13 @@
+{
+  "runtime": ["rlt_wasm_bg.wasm"],
+  "shared": ["segment.srx"],
+  "language": [
+    "segment.srx",
+    "tagger.rkyv",
+    "disambig.rkyv",
+    "grammar.rkyv",
+    "synth.rkyv",
+    "compound-rule.txt",
+    "spell.rkyv"
+  ]
+}

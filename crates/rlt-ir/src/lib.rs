@@ -43,6 +43,31 @@ pub struct Rule {
     /// `rlt_lang::PICKY_OFFSET` for a `picky` rule: of two overlapping matches, the one with the
     /// higher priority is reported (`CleanOverlappingFilter`).
     pub priority: i32,
+    /// Explanatory material LT ships with the rule (link, example), shown as the finding's "why".
+    pub details: RuleDetails,
+}
+
+/// Explanation material from the rule's `<url>` and its first corrected `<example>`.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Archive,
+    Serialize,
+    Deserialize,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub struct RuleDetails {
+    /// `<url>` of the rule (or of its enclosing `<rulegroup>`): further reading.
+    pub url: Option<String>,
+    /// The first erroneous `<example>` sentence with a correction (marker tags removed).
+    pub example_wrong: Option<String>,
+    /// That sentence with the marked part replaced by the first correction.
+    pub example_right: Option<String>,
 }
 
 /// Opens an inline `<suggestion>` in a [`Rule::message`]: `START k FALLBACK SEP text END`, where
@@ -1118,6 +1143,7 @@ mod tests {
                 parts: vec![SugPart::Text("color".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         }];
 
         let bytes = serialize_rules(&rules).expect("serialize");
@@ -1152,6 +1178,7 @@ mod tests {
             message: String::new(),
             suggestions: vec![],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let rules = vec![rule("PLAIN"), rule("SECOND")];
         let back = deserialize_rules(&serialize_rules(&rules).expect("serialize")).expect("load");

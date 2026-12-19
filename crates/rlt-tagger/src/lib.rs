@@ -394,6 +394,7 @@ fn push_edit(
         suggestions: vec![Suggestion { replacement }],
         source: Source::Neural,
         priority: 0,
+        details: None,
     });
 }
 

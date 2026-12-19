@@ -246,6 +246,7 @@ impl GrammarChecker for ConfusionChecker {
                     }],
                     source: Source::Statistical,
                     priority: 0,
+                    details: None,
                 });
             }
         }

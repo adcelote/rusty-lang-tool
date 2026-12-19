@@ -21,8 +21,8 @@ use std::sync::Arc;
 use regex::{Regex, RegexSet, RegexSetBuilder};
 use rlt_ir::{
     BackRef, Case, Construct, DisambigBundle, DisambigRule, ExceptionPat, ExceptionScope,
-    MultiwordEntry, RefToken, Rule, SugPart, Suggestion as IrSuggestion, TagAction, TokenPat,
-    WdReading,
+    MultiwordEntry, RefToken, Rule, RuleDetails, SugPart, Suggestion as IrSuggestion, TagAction,
+    TokenPat, WdReading,
 };
 
 use crate::clock::Clock;
@@ -1102,6 +1102,8 @@ struct CompiledUnifyBlock {
 /// antipatterns that suppress it.
 struct CompiledRule {
     id: String,
+    /// Link and example from the rule, copied onto each diagnostic.
+    details: Option<RuleDetails>,
     /// [`rlt_ir::Rule::priority`].
     priority: i32,
     /// One more than the rule's index in the rule list: LT runs its rules in this order, after
@@ -1975,6 +1977,7 @@ fn compile_rule(r: &Rule, synthesis: bool) -> Option<CompiledRule> {
         .collect();
     Some(CompiledRule {
         id: r.id.clone(),
+        details: details_of(r),
         priority: r.priority,
         order: 0,
         required: CompiledRule::required_words(&elements),
@@ -2108,6 +2111,8 @@ fn compile_token_part(
 /// A compiled rule-level `<regexp>` rule, matched as a regex over the sentence text.
 struct CompiledRegexpRule {
     id: String,
+    /// Link and example from the rule, copied onto each diagnostic.
+    details: Option<RuleDetails>,
     /// [`rlt_ir::Rule::priority`].
     priority: i32,
     /// One more than the rule's index in the rule list: LT runs its rules in this order, after
@@ -2206,6 +2211,7 @@ impl CompiledRegexpRule {
                     suggestions,
                     source: Source::Grammar,
                     priority: self.priority,
+                    details: self.details.clone(),
                 },
             ));
         }
@@ -2297,6 +2303,7 @@ fn compile_regexp_rule(r: &Rule) -> Option<(CompiledRegexpRule, Option<String>)>
     Some((
         CompiledRegexpRule {
             id: r.id.clone(),
+            details: details_of(r),
             priority: r.priority,
             order: 0,
             message: r.message.clone(),
@@ -4766,6 +4773,7 @@ fn render(
             suggestions,
             source: Source::Grammar,
             priority: rule.priority,
+            details: rule.details.clone(),
         });
     }
     let suggestions = dedup_suggestions(rendered.iter().zip(&rule.suggestions).map(|(r, t)| {
@@ -4815,7 +4823,14 @@ fn render(
         suggestions,
         source: Source::Grammar,
         priority: rule.priority,
+        details: rule.details.clone(),
     })
+}
+
+/// The rule's link/example, or `None` when it carries neither (keeps diagnostics small).
+fn details_of(r: &Rule) -> Option<RuleDetails> {
+    let d = &r.details;
+    (d.url.is_some() || d.example_wrong.is_some()).then(|| d.clone())
 }
 
 fn apply_post_filter(
@@ -7029,6 +7044,7 @@ mod tests {
                 parts: vec![SugPart::Text("should have".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
 
@@ -7081,6 +7097,7 @@ mod tests {
                 }],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
 
@@ -7150,6 +7167,7 @@ mod tests {
             message: String::new(),
             suggestions: vec![IrSuggestion { parts }],
             priority: 0,
+            details: RuleDetails::default(),
         }
     }
 
@@ -7274,6 +7292,7 @@ mod tests {
             message: String::new(),
             suggestions: vec![IrSuggestion { parts }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let run = |text: &str, words: &[&str]| {
@@ -7373,6 +7392,7 @@ mod tests {
                 parts: vec![SugPart::Text("x".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let plain = analyze(
@@ -7418,6 +7438,7 @@ mod tests {
                 parts: vec![SugPart::Text("x".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         }
     }
 
@@ -7654,6 +7675,7 @@ mod tests {
             message: String::new(),
             suggestions: vec![sug],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let literal = IrMatcher::new(&[rule(
             "LIT",
@@ -7738,6 +7760,7 @@ mod tests {
                 parts: vec![SugPart::Text("should have".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         assert_eq!(matcher.general, [] as [usize; 0]);
@@ -7838,6 +7861,7 @@ mod tests {
                 parts: vec![SugPart::Text("x".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let hit = analyze("c b", &[("c", &[], &[]), ("b", &[], &[])]);
@@ -7875,6 +7899,7 @@ mod tests {
                     parts: vec![SugPart::Text("x".to_owned())],
                 }],
                 priority: 0,
+                details: RuleDetails::default(),
             };
             let mut a = analyze("its", &[("its", &["PRP$"], &["its"])]);
             a.tokens[0].chunks = chunks.map(|c| c.iter().map(|s| (*s).to_owned()).collect());
@@ -7955,6 +7980,7 @@ mod tests {
                 parts: vec![SugPart::Text("x".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
 
@@ -7985,6 +8011,7 @@ mod tests {
                 parts: vec![SugPart::Text("led".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let filler = vec![("x", &["NN"][..], &["x"][..]); 300];
@@ -8027,6 +8054,7 @@ mod tests {
                 parts: vec![SugPart::Text("done, please".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let token = |text: &str, at: usize| Token {
@@ -8086,6 +8114,7 @@ mod tests {
                 parts: vec![SugPart::Text("led".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
 
@@ -8137,6 +8166,7 @@ mod tests {
                 parts: vec![SugPart::Text("pet".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         assert_eq!(
@@ -8181,6 +8211,7 @@ mod tests {
                 }],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let diags =
@@ -8224,6 +8255,7 @@ mod tests {
                     }],
                 }],
                 priority: 0,
+                details: RuleDetails::default(),
             };
             let matcher = IrMatcher::new(&[rule]);
             assert_eq!(matcher.rule_count(), 1, "{pattern} must compile");
@@ -8258,6 +8290,7 @@ mod tests {
                 ],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let text = "I have 50 dollars left";
@@ -8295,6 +8328,7 @@ mod tests {
                 ],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let none = Analysis { tokens: vec![] };
         let render = |m: &IrMatcher, text: &str| -> Vec<String> {
@@ -8332,6 +8366,7 @@ mod tests {
                 }],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let analysis = analyze("dutch", &[("dutch", &[], &[])]);
@@ -8359,6 +8394,7 @@ mod tests {
                 parts: vec![SugPart::Text("x".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         // "run" tagged VB → matches; tagged NN → does not.
@@ -8403,6 +8439,7 @@ mod tests {
                 parts: vec![SugPart::Text("x".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         }
     }
 
@@ -8649,6 +8686,7 @@ mod tests {
             message: String::new(),
             suggestions: vec![IrSuggestion { parts: vec![] }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[delete]);
         let analysis = analyze("dog", &[("dog", &[], &[])]);
@@ -8676,6 +8714,7 @@ mod tests {
                 }],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[optional]);
         assert_eq!(replacements(&matcher, "dog", &analysis), [] as [String; 0]);
@@ -8812,6 +8851,7 @@ mod tests {
                 ],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let analysis = |text: &str| plain(text);
@@ -8893,6 +8933,7 @@ mod tests {
                 vec![IrSuggestion { parts }]
             },
             priority: 0,
+            details: RuleDetails::default(),
         }
     }
 
@@ -9313,6 +9354,7 @@ mod tests {
                 parts: vec![SugPart::Text("x".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         assert_eq!(hits(&matcher, "I have 5$ for you"), 1);
@@ -9514,6 +9556,7 @@ mod tests {
                 parts: vec![SugPart::Text("$1 °".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[r_look]);
         assert!(matcher.regexp_set.is_some());
@@ -9652,6 +9695,7 @@ mod tests {
                 parts: vec![SugPart::Text("good word".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[r_chunk, r_re]);
         assert!(
@@ -9706,6 +9750,7 @@ mod tests {
                 parts: vec![SugPart::Text("first".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let tie_b = Rule {
             id: "SAME_ID".to_owned(),
@@ -9716,6 +9761,7 @@ mod tests {
                 parts: vec![SugPart::Text("second".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[off1, tie_a, tie_b]);
         assert!(
@@ -9841,6 +9887,7 @@ mod tests {
                 parts: vec![SugPart::Text("in puncto".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[rule]);
         let tok = |text: &str, start: usize, end: usize| Token {
@@ -9898,6 +9945,7 @@ mod tests {
                 }],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let preserve = Rule {
             id: "PRESERVE".to_owned(),
@@ -9918,6 +9966,7 @@ mod tests {
                 }],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let matcher = IrMatcher::new(&[koffer, preserve]);
         assert_eq!(
@@ -10006,6 +10055,7 @@ mod tests {
                 parts: vec![SugPart::Text("fixed".to_owned())],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let m2 = IrMatcher::new(&[skip_rule]);
         assert_eq!(hits(&m2, "start foo end"), 1);
@@ -10083,6 +10133,7 @@ mod tests {
                 }],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let lex: Arc<dyn crate::Lexicon> = Arc::new(KnownOnly(&["cat"]));
         let dropped = IrMatcher::new(&[rule(true)]).with_lexicon(Arc::clone(&lex));
@@ -10114,6 +10165,7 @@ mod tests {
                 }],
             }],
             priority: 0,
+            details: RuleDetails::default(),
         };
         let re_matcher = IrMatcher::new(&[re_rule]).with_lexicon(lex);
         assert_eq!(

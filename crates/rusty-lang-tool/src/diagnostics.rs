@@ -112,6 +112,7 @@ mod tests {
             suggestions: vec![],
             source: rlt_core::Source::Spelling,
             priority: 0,
+            details: None,
         }
     }
 

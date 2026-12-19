@@ -184,6 +184,7 @@ impl RuleCtx<'_> {
                 .collect(),
             source: Source::Grammar,
             priority,
+            details: None,
         });
     }
 }
