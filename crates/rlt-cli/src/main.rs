@@ -321,16 +321,21 @@ fn check_with_layers<B: Engine + GrammarChecker>(
     backend: B,
     confusion: ConfusionChecker,
     tagger: Option<Tagger<RtenTagSource>>,
-    alphabet: &'static str,
-    spell_message: &'static str,
+    cfg: &rlt_lang::LangConfig,
     text: &str,
 ) -> Vec<Diagnostic> {
     let confused = WithConfusion::new(backend, confusion);
     match tagger {
-        Some(t) => {
-            Checker::with_spell(WithGrammar::new(confused, t), alphabet, spell_message).check(text)
-        }
-        None => Checker::with_spell(confused, alphabet, spell_message).check(text),
+        Some(t) => Checker::with_spell(
+            WithGrammar::new(confused, t),
+            cfg.spell.alphabet,
+            cfg.spell.message,
+        )
+        .with_spell_priority(cfg.spell_priority())
+        .check(text),
+        None => Checker::with_spell(confused, cfg.spell.alphabet, cfg.spell.message)
+            .with_spell_priority(cfg.spell_priority())
+            .check(text),
     }
 }
 
@@ -383,14 +388,7 @@ fn run_check(
                     "{rules} not found — spelling only (run `cargo xtask fetch-engine`)"
                 );
             }
-            check_with_layers(
-                nlprule,
-                confusion,
-                tagger,
-                cfg.spell.alphabet,
-                cfg.spell.message,
-                &text,
-            )
+            check_with_layers(nlprule, confusion, tagger, cfg, &text)
         }
         Matcher::Ir => match engine {
             AnalysisEngine::Native => {
@@ -402,28 +400,15 @@ fn run_check(
                     if let Some(rule) = rlt_cli::oracle_score::load_compound_rule(cfg)? {
                         ir = ir.with_compound_rule(rule);
                     }
+                    ir = ir.with_java_rules(rlt_cli::oracle_score::load_java_rules(cfg));
                     Ok((native, ir))
                 })?;
-                check_with_layers(
-                    Composite::new(native, ir),
-                    confusion,
-                    tagger,
-                    cfg.spell.alphabet,
-                    cfg.spell.message,
-                    &text,
-                )
+                check_with_layers(Composite::new(native, ir), confusion, tagger, cfg, &text)
             }
             AnalysisEngine::Nlprule => {
                 let nlprule = load_nlprule_engine()?;
                 let ir = load_ir_matcher(cfg, None)?;
-                check_with_layers(
-                    Composite::new(nlprule, ir),
-                    confusion,
-                    tagger,
-                    cfg.spell.alphabet,
-                    cfg.spell.message,
-                    &text,
-                )
+                check_with_layers(Composite::new(nlprule, ir), confusion, tagger, cfg, &text)
             }
         },
     };

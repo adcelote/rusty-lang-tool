@@ -81,6 +81,23 @@ pub(crate) fn prepare_line_de(line: &str) -> Vec<String> {
     out
 }
 
+/// `Spanish.prepareLineForSpeller` (LT 6.8, `Spanish.java`).
+pub(crate) fn prepare_line_es(line: &str) -> Vec<String> {
+    let parts = java::split(line, '#');
+    let Some(first) = parts.first() else {
+        return vec![line.to_owned()];
+    };
+    let form_tag = java::split_any(first, &['\t', ';']);
+    if form_tag.len() > 1 {
+        let tag = java::trim(form_tag[1]);
+        if tag.starts_with('N') || tag == "_Latin_" || tag == "LOC_ADV" {
+            return vec![java::trim(form_tag[0]).to_owned()];
+        }
+        return vec![String::new()];
+    }
+    vec![line.to_owned()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +137,16 @@ mod tests {
             ["Hund", "Hunde", "Hunds", "Hundn"]
         );
         assert_eq!(prepare_line_de("/"), [""]);
+    }
+
+    #[test]
+    fn spanish_lines_keep_nouns_latin_and_loc_adv() {
+        assert_eq!(prepare_line_es("Nueva York\tNP00G00"), ["Nueva York"]);
+        assert_eq!(prepare_line_es("ipso facto;_Latin_"), ["ipso facto"]);
+        assert_eq!(prepare_line_es("in situ\tLOC_ADV"), ["in situ"]);
+        assert_eq!(prepare_line_es("echar de menos;VMIP3S0"), [""]);
+        assert_eq!(prepare_line_es("word\t#comment"), ["word\t#comment"]);
+        assert_eq!(prepare_line_es("simple # note"), ["simple # note"]);
+        assert_eq!(prepare_line_es("#"), ["#"]);
     }
 }

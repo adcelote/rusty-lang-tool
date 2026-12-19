@@ -973,6 +973,7 @@ fn lower_suggestion(s: &rules::SuggestionElementType, rule_suppress: bool) -> Su
                         .as_ref()
                         .map(|t| t.0.trim().to_owned())
                         .filter(|t| !t.is_empty()),
+                    suppress_misspelled: suppress,
                 },
             });
             if matches!(m.include_skipped, pattern::IncludeSelectorType::All) {
@@ -989,8 +990,9 @@ fn lower_suggestion(s: &rules::SuggestionElementType, rule_suppress: bool) -> Su
     Suggestion { parts }
 }
 
-/// Append suggestion text, splitting LT's `\N` backreference shorthand (e.g. `\2`, equivalent to
-/// `<match no="2"/>`) into [`SugPart::Token`] parts and preserving the literal text around them.
+/// Append suggestion text, splitting LT's `\N` backreference shorthand (e.g. `\2` or `\12`,
+/// equivalent to `<match no="2"/>`) into [`SugPart::Token`] parts and preserving the literal text
+/// around them.
 fn push_text(parts: &mut Vec<SugPart>, text: &str) {
     let mut literal = String::new();
     let mut chars = text.chars().peekable();
@@ -1001,13 +1003,22 @@ fn push_text(parts: &mut Vec<SugPart>, text: &str) {
                     if !literal.is_empty() {
                         parts.push(SugPart::Text(std::mem::take(&mut literal)));
                     }
-                    let no = (*d as u8 - b'0') as usize;
-                    chars.next();
+                    let mut no = 0usize;
+                    while let Some(&d) = chars.peek() {
+                        if !d.is_ascii_digit() {
+                            break;
+                        }
+                        no = no
+                            .saturating_mul(10)
+                            .saturating_add(usize::from(d as u8 - b'0'));
+                        chars.next();
+                    }
                     parts.push(SugPart::Token {
                         no,
                         case: Case::Keep,
                         transform: None,
                         text: None,
+                        suppress_misspelled: false,
                     });
                 }
                 // `\\` → literal backslash; any other escape → keep the next char literally.
@@ -2056,10 +2067,49 @@ mod tests {
                     case: Case::Keep,
                     transform: None,
                     text: Some(t),
+                    suppress_misspelled: false,
                 }] if t == "zumindest"
             ),
             "{:?}",
             fixed[0].suggestions[0].parts
+        );
+
+        let multi_and_suppress = lower_rules(
+            "multi_suppress",
+            r#"<rule id="MULTI_SUPP" name="multi_suppress">
+                 <pattern><token/><token/><token/><token/><token/><token/><token/><token/><token/><token/><token/><marker><token>x</token></marker></pattern>
+                 <message suppress_misspelled="yes">Msg</message>
+                 <suggestion>\12</suggestion>
+                 <suggestion><match no="12" regexp_match="(.+)" regexp_replace="pre$1"/></suggestion>
+                 <example correction="x"><marker>x</marker></example>
+               </rule>"#,
+        );
+        assert!(
+            matches!(
+                multi_and_suppress[0].suggestions[0].parts.as_slice(),
+                [SugPart::Token {
+                    no: 12,
+                    case: Case::Keep,
+                    transform: None,
+                    text: None,
+                    suppress_misspelled: false,
+                }]
+            ),
+            "{:?}",
+            multi_and_suppress[0].suggestions[0].parts
+        );
+        assert!(
+            matches!(
+                multi_and_suppress[0].suggestions[1].parts.as_slice(),
+                [SugPart::Token {
+                    no: 12,
+                    transform: Some(_),
+                    suppress_misspelled: true,
+                    ..
+                }]
+            ),
+            "{:?}",
+            multi_and_suppress[0].suggestions[1].parts
         );
     }
 

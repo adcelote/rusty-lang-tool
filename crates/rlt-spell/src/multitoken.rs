@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use regex::Regex;
 
 use crate::java::{self, len16};
-use crate::lines::{prepare_line_de, prepare_line_en, read_lines};
+use crate::lines::{prepare_line_de, prepare_line_en, prepare_line_es, read_lines};
 
 /// `MAX_LENGTH_DIFF` (line 45).
 const MAX_LENGTH_DIFF: usize = 3;
@@ -23,10 +23,13 @@ pub(crate) enum Flavour {
     English,
     /// `GermanMultitokenSpeller` (its `isException`) with `German.prepareLineForSpeller`.
     German,
+    /// `SpanishMultitokenSpeller` with `Spanish.prepareLineForSpeller`.
+    Spanish,
 }
 
 /// The word lists of each subclass, in order (`EnglishMultitokenSpeller.java:31-32`,
-/// `GermanMultitokenSpeller.java:31-32`), as paths under `org/languagetool/resource/`.
+/// `GermanMultitokenSpeller.java:31-32`, `SpanishMultitokenSpeller.java:24-27`), as paths under
+/// `org/languagetool/resource/`.
 pub(crate) fn files(flavour: Flavour) -> &'static [&'static str] {
     match flavour {
         Flavour::English => &["en/multiwords.txt", "spelling_global.txt"],
@@ -34,6 +37,11 @@ pub(crate) fn files(flavour: Flavour) -> &'static [&'static str] {
             "de/multitoken-suggest.txt",
             "spelling_global.txt",
             "de/hunspell/spelling.txt",
+        ],
+        Flavour::Spanish => &[
+            "es/multiwords.txt",
+            "spelling_global.txt",
+            "es/hyphenated_words.txt",
         ],
     }
 }
@@ -71,6 +79,7 @@ impl MultitokenSpeller {
                 let prepared = match flavour {
                     Flavour::English => prepare_line_en(trimmed),
                     Flavour::German => prepare_line_de(trimmed),
+                    Flavour::Spanish => prepare_line_es(trimmed),
                 };
                 for line in prepared {
                     if line.is_empty() {

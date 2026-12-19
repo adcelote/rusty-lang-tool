@@ -598,7 +598,7 @@ pub struct MatcherParts<'a> {
     pub synthesizer: Option<&'a Arc<dyn Synthesizer>>,
     /// Answers the word lookups of rule filters.
     pub lexicon: Option<&'a Arc<dyn Lexicon>>,
-    /// The language's compound rule (`DE_COMPOUNDS`, `EN_COMPOUNDS`).
+    /// The language's compound rule (`DE_COMPOUNDS`, `EN_COMPOUNDS`, `ES_COMPOUNDS`).
     pub compound_rule: Option<&'a Arc<CompoundRule>>,
 }
 

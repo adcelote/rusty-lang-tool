@@ -1,11 +1,13 @@
-//! LanguageTool 6.8's spelling verdicts for en-US and de-DE, ported from Java.
+//! LanguageTool 6.8's spelling verdicts for en-US, de-DE and es, ported from Java.
 //!
 //! [`LtSpelling::is_misspelled`] answers as `Language.getDefaultSpellingRule().isMisspelled(word)`
-//! does for LT's `AmericanEnglish` (`MorfologikAmericanSpellerRule`) and `GermanyGerman`
-//! (`GermanSpellerRule`): the call LT's rule filters make (`AbstractSuppressMisspelledSuggestionsFilter`,
-//! `RemoveUnknownCompoundsFilter`, `GermanNumberInWordFilter`, `MultitokenSpellerFilter`).
+//! does for LT's `AmericanEnglish` (`MorfologikAmericanSpellerRule`), `GermanyGerman`
+//! (`GermanSpellerRule`) and `Spanish` (`MorfologikSpanishSpellerRule`): the call LT's rule
+//! filters make (`AbstractSuppressMisspelledSuggestionsFilter`, `RemoveUnknownCompoundsFilter`,
+//! `GermanNumberInWordFilter`, `MultitokenSpellerFilter`).
 //! [`LtSpelling::multitoken_suggestions`] answers as `MultitokenSpeller.getSuggestions(phrase,
-//! accepted)` of `EnglishMultitokenSpeller` and `GermanMultitokenSpeller`.
+//! accepted)` of `EnglishMultitokenSpeller`, `GermanMultitokenSpeller` and
+//! `SpanishMultitokenSpeller`.
 //!
 //! The data comes from one artifact, `resources/<lang>/spell.rkyv`, which `cargo xtask build-spell`
 //! extracts from LT's jars; the library only takes its bytes, so it runs on wasm32 too.
@@ -26,12 +28,14 @@ mod hunspell;
 mod java;
 mod lines;
 mod multitoken;
+mod spanish;
 
 pub use artifact::{ResourceFile, SPELL_FORMAT_VERSION, SpellData, VerbForms, to_bytes};
 
 use english::English;
 use german::German;
 use multitoken::{Flavour, MultitokenSpeller};
+use spanish::Spanish;
 
 /// Why an artifact could not be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -47,8 +51,8 @@ pub enum SpellError {
         /// [`SPELL_FORMAT_VERSION`].
         expected: u32,
     },
-    /// The artifact's language is neither `en` nor `de`.
-    #[error("no spelling port for language {0:?} (supported: en, de)")]
+    /// The artifact's language has no port (`en`, `de`, `es`).
+    #[error("no spelling port for language {0:?} (supported: en, de, es)")]
     Language(String),
     /// A resource the language needs is missing from the artifact.
     #[error("spell artifact lacks {0}")]
@@ -79,6 +83,13 @@ pub fn resource_paths(lang: &str) -> Option<Vec<&'static str>> {
                 .collect(),
             Flavour::German,
         ),
+        "es" => (
+            [spanish::DICT, spanish::INFO]
+                .into_iter()
+                .chain(spanish::PLAIN)
+                .collect(),
+            Flavour::Spanish,
+        ),
         _ => return None,
     };
     let mut paths = own;
@@ -108,6 +119,7 @@ pub fn german_prefixed_verbs(data: &SpellData) -> Result<Vec<String>, SpellError
 enum Checker {
     English(Box<English>),
     German(Box<German>),
+    Spanish(Box<Spanish>),
 }
 
 /// One language's spelling verdicts, loaded from a `spell.rkyv` artifact.
@@ -161,6 +173,10 @@ impl LtSpelling {
                 Checker::German(Box::new(German::new(&file, &data.verb_forms)?)),
                 Flavour::German,
             ),
+            "es" => (
+                Checker::Spanish(Box::new(Spanish::new(&file)?)),
+                Flavour::Spanish,
+            ),
             other => return Err(SpellError::Language(other.to_owned())),
         };
         let contents = multitoken::files(flavour)
@@ -175,7 +191,7 @@ impl LtSpelling {
         })
     }
 
-    /// The language code the artifact was built for (`en` or `de`).
+    /// The language code the artifact was built for (`en`, `de`, or `es`).
     #[must_use]
     pub fn lang(&self) -> &str {
         &self.lang
@@ -188,6 +204,7 @@ impl LtSpelling {
         match &self.checker {
             Checker::English(e) => e.is_misspelled(word),
             Checker::German(g) => g.is_misspelled(word),
+            Checker::Spanish(s) => s.is_misspelled(word),
         }
     }
 

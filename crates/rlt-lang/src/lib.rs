@@ -47,8 +47,8 @@ pub struct LangConfig {
     pub elision: &'static [&'static str],
     /// Compound-word splitting rules, if the language compounds (German does; English doesn't).
     pub compounds: Option<Compounding>,
-    /// LT's rule for compounds written as separate words (`DE_COMPOUNDS`, `EN_COMPOUNDS`), if the
-    /// language has one ported.
+    /// LT's rule for compounds written as separate words (`DE_COMPOUNDS`, `EN_COMPOUNDS`,
+    /// `ES_COMPOUNDS`), if the language has one ported.
     pub compound_rule: Option<CompoundRuleConfig>,
     /// Whether a capitalised word at the very start of a sentence also gets the analyses of its
     /// lower-case form, as LT's `GermanTagger.tag` does for the token at offset 0 (v6.8), so that
@@ -384,6 +384,18 @@ static ENGLISH_COMPOUND_RULE: CompoundRuleConfig = CompoundRuleConfig {
     ],
 };
 
+/// LT's `org.languagetool.rules.es.CompoundRule` (`ES_COMPOUNDS`, v6.8, lines 44-57).
+static SPANISH_COMPOUND_RULE: CompoundRuleConfig = CompoundRuleConfig {
+    id: "ES_COMPOUNDS",
+    category: "MISC",
+    files: &["compounds.txt"],
+    with_hyphen: "Se escribe con un guion.",
+    without_hyphen: "Se escribe junto sin espacio ni guion.",
+    with_or_without_hyphen: "Se escribe junto o con un guion.",
+    sub_rule_specific_ids: true,
+    anti_patterns: &[],
+};
+
 /// Compound-word splitting parameters (e.g. German `Haus|tür`, with linking morphemes).
 #[derive(Debug, Clone, Copy)]
 pub struct Compounding {
@@ -510,10 +522,22 @@ impl LangConfig {
     pub fn disambig_path(&self) -> String {
         format!("resources/{}/disambig.rkyv", self.code)
     }
-    /// The spelling artifact of `rlt-spell` (`cargo xtask build-spell`; en and de).
+    /// The spelling artifact of `rlt-spell` (`cargo xtask build-spell`; en, de, and es).
     #[must_use]
     pub fn spell_path(&self) -> String {
         format!("resources/{}/spell.rkyv", self.code)
+    }
+    /// Priority of LanguageTool's default spelling rule for this language, used by
+    /// `CleanOverlappingFilter` when an L1 spelling diagnostic overlaps an L2 grammar hit
+    /// (`GERMAN_SPELLER_RULE`: -3, `MORFOLOGIK_RULE_EN_US`: -10, `MORFOLOGIK_RULE_ES`: -100, else 0).
+    #[must_use]
+    pub fn spell_priority(&self) -> i32 {
+        match self.code {
+            "de" => priority_for_id("de", "GERMAN_SPELLER_RULE"),
+            "en" => priority_for_id("en", "MORFOLOGIK_RULE_EN_US"),
+            "es" => priority_for_id("es", "MORFOLOGIK_RULE_ES"),
+            _ => 0,
+        }
     }
     /// The word-form synthesis artifact (languages with a [`SynthConfig`]).
     #[must_use]
@@ -750,7 +774,7 @@ pub static DE: LangConfig = LangConfig {
         neural_l4: false,
     },
     spell: SpellConfig {
-        alphabet: "abcdefghijklmnopqrstuvwxyz",
+        alphabet: "abcdefghijklmnopqrstuvwxyzäöüß",
         message: "Möglicher Tippfehler gefunden.",
     },
     normalization: Normalization::None,
@@ -992,7 +1016,7 @@ pub static ES: LangConfig = LangConfig {
     normalization: Normalization::None,
     elision: &[],
     compounds: None,
-    compound_rule: None,
+    compound_rule: Some(SPANISH_COMPOUND_RULE),
     sentence_start_lowercase: false,
     word_tokenizer: WordTokenizer::Spanish,
     word_tagger: WordTagger::Spanish,
@@ -1101,5 +1125,16 @@ mod tests {
         assert!(ru.pos_dict_local().ends_with("/resource/ru/russian.dict"));
         assert!(ru.pos_info_local().ends_with("/resource/ru/russian.info"));
         assert_eq!(ru.spell.alphabet.chars().count(), 33);
+
+        assert!(de.spell.alphabet.contains('ä'));
+        assert!(de.spell.alphabet.contains('ö'));
+        assert!(de.spell.alphabet.contains('ü'));
+        assert!(de.spell.alphabet.contains('ß'));
+        assert_eq!(de.spell_priority(), -3);
+        assert_eq!(en.spell_priority(), -10);
+        let es = config("es").unwrap();
+        assert_eq!(es.spell_priority(), -100);
+        assert_eq!(es.compound_rule.map(|c| c.id), Some("ES_COMPOUNDS"));
+        assert_eq!(ru.spell_priority(), 0);
     }
 }

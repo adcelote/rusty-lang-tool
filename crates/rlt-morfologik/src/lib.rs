@@ -485,9 +485,11 @@ impl Dictionary {
         };
         let mut out = Vec::new();
         let sep = self.meta.separator;
+        let skip_prefix = encoder_prefix_bytes(self.meta.encoder);
         let mut emit = |rest: &[u8]| {
-            let (encoded, tag) = match rest.iter().position(|&b| b == sep) {
-                Some(i) => (&rest[..i], &rest[i + 1..]),
+            let skip = skip_prefix.min(rest.len());
+            let (encoded, tag) = match rest[skip..].iter().position(|&b| b == sep) {
+                Some(i) => (&rest[..skip + i], &rest[skip + i + 1..]),
                 None => (rest, &[][..]),
             };
             out.extend(decode_tail(&key, encoded, tag, &self.meta));
@@ -729,13 +731,22 @@ fn visit(
     }
 }
 
+/// Number of raw non-separator prefix bytes an encoder prepends to the encoded base field.
+const fn encoder_prefix_bytes(encoder: Encoder) -> usize {
+    match encoder {
+        Encoder::None => 0,
+        Encoder::Suffix => 1,
+    }
+}
+
 /// Split an FSA entry `inflected SEP encoded-base SEP tag` and reconstruct the base form.
 fn decode_entry(entry: &[u8], meta: &DictMeta) -> Option<(String, String, String)> {
     let sep = meta.separator;
     let i1 = entry.iter().position(|&b| b == sep)?;
     let inflected = &entry[..i1];
     let rest = &entry[i1 + 1..];
-    let i2 = rest.iter().position(|&b| b == sep)?;
+    let skip = encoder_prefix_bytes(meta.encoder).min(rest.len());
+    let i2 = skip + rest[skip..].iter().position(|&b| b == sep)?;
     let (base, tag) = decode_tail(inflected, &rest[..i2], &rest[i2 + 1..], meta)?;
     Some((decode_field(inflected, meta)?, base, tag))
 }
@@ -1960,5 +1971,40 @@ mod tests {
         ] {
             assert!(super::parse_info(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn suffix_trim_byte_equal_to_separator_is_not_treated_as_field_break() {
+        // When `TrimSuffixEncoder` trims 30 bytes (`'A' + 30 == 95 == b'_'`), the encoded base's
+        // first byte equals `fsa.dict.separator` (`_`). Both `Dictionary::lookup` and
+        // `read_triples` must skip that prefix byte before splitting on `_`.
+        let key = b"decir|VMG0000:PP3CN000:PP3MSA0"; // len == 30
+        assert_eq!(key.len(), 30);
+        let mut entry = key.to_vec();
+        entry.push(b'_');
+        entry.extend_from_slice("_diciéndoselo".as_bytes());
+        entry.push(b'_');
+        let fsa = tiny_fsa5(&[&entry]);
+        let meta = DictMeta {
+            separator: b'_',
+            encoder: Encoder::Suffix,
+            encoding: None,
+            frequency_included: false,
+            speller: SpellerMeta::default(),
+        };
+        let triples = read_triples(&fsa, &meta).expect("triples");
+        assert_eq!(
+            triples,
+            [(
+                "decir|VMG0000:PP3CN000:PP3MSA0".to_owned(),
+                "diciéndoselo".to_owned(),
+                String::new()
+            )]
+        );
+        let dict = Dictionary::new(fsa, meta).expect("dict");
+        assert_eq!(
+            dict.lookup("decir|VMG0000:PP3CN000:PP3MSA0"),
+            [("diciéndoselo".to_owned(), String::new())]
+        );
     }
 }

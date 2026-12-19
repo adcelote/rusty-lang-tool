@@ -207,6 +207,29 @@ fn reads_a_built_resources_tree() {
     assert!(checker.languages().iter().any(|l| l.code == "en"));
     checker.load("en").expect("loads");
     assert!(flagged(&checker, TEXT).contains(&"recieve".to_owned()));
+    if res.join("de/grammar.rkyv").is_file() && res.join("de/spell.rkyv").is_file() {
+        checker.load("de").expect("loads de");
+        let de = checker
+            .check("Das haus und wir müßen daß machen.")
+            .expect("checks de");
+        let hit = |word: &str, sug: &str| {
+            de.diagnostics.iter().any(|d| {
+                de.text[d.range.clone()] == *word && d.suggestions.iter().any(|s| s == sug)
+            })
+        };
+        assert!(
+            hit("haus", "Haus"),
+            "lowercase noun should suggest Haus: {de:?}"
+        );
+        assert!(
+            hit("müßen", "müssen"),
+            "umlaut typo should suggest müssen: {de:?}"
+        );
+        assert!(
+            hit("daß", "dass"),
+            "prohibited daß should suggest dass: {de:?}"
+        );
+    }
     assert_eq!(
         Checker::from_resources(root().join("crates"))
             .err()

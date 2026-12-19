@@ -29,6 +29,8 @@ pub struct LanguageBytes {
     pub confusion: Vec<u8>,
     /// `compound-rule.txt`, the lists of the language's compound rule (UTF-8).
     pub compound_rule: Vec<u8>,
+    /// `spell.rkyv`, LanguageTool's optional default spelling oracle (`rlt-spell`).
+    pub spell: Vec<u8>,
 }
 
 type Stack = Checker<WithConfusion<Composite<NativeEngine, IrMatcher>>>;
@@ -76,6 +78,14 @@ impl LanguageChecker {
         let cfg = config(code)?;
         let mut engine = NativeEngine::from_bytes(cfg, &bytes.segment_srx, &bytes.tagger)
             .map_err(|e| invalid(code, "the tagger or segment.srx", e))?;
+        let spelling = if bytes.spell.is_empty() {
+            None
+        } else {
+            let sp = rlt_native::load_spelling(&bytes.spell)
+                .map_err(|e| invalid(code, "spell.rkyv", e))?;
+            engine = engine.with_spelling(Arc::clone(&sp));
+            Some(sp)
+        };
         let (engine, matcher, confusion) = rlt_core::with_shared_regex_cache(|| -> Result<_> {
             if !bytes.disambig.is_empty() {
                 let d = Disambiguator::from_rkyv_bytes(&bytes.disambig)
@@ -100,7 +110,7 @@ impl LanguageChecker {
                 };
             let mut matcher = IrMatcher::from_rkyv_bytes_with(&bytes.grammar, synthesizer)
                 .map_err(|e| invalid(code, "grammar.rkyv", e))?
-                .with_lexicon(Arc::new(engine.lexicon(None, None)));
+                .with_lexicon(Arc::new(engine.lexicon(None, spelling)));
             if let Some(clock) = clock {
                 matcher = matcher.with_clock(clock.clone());
             }
@@ -113,6 +123,10 @@ impl LanguageChecker {
                     matcher = matcher.with_compound_rule(Arc::new(rule));
                 }
             }
+            matcher = matcher.with_java_rules(Arc::new(rlt_native::java_rules(
+                cfg,
+                &rlt_core::JavaRulesData::default(),
+            )));
             let confusion = if bytes.confusion.is_empty() {
                 ConfusionChecker::empty()
             } else {
@@ -126,7 +140,8 @@ impl LanguageChecker {
                 WithConfusion::new(Composite::new(engine, matcher), confusion),
                 cfg.spell.alphabet,
                 cfg.spell.message,
-            ),
+            )
+            .with_spell_priority(cfg.spell_priority()),
         })
     }
 

@@ -128,6 +128,19 @@ pub(crate) fn split(s: &str, sep: char) -> Vec<&str> {
     parts
 }
 
+/// `String.split("[...]")` for a single-char character class `seps`: pieces between any separator in
+/// `seps`, with trailing empty pieces removed; an empty string yields one empty piece.
+pub(crate) fn split_any<'a>(s: &'a str, seps: &[char]) -> Vec<&'a str> {
+    if s.is_empty() {
+        return vec![s];
+    }
+    let mut parts: Vec<&str> = s.split(seps).collect();
+    while parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    parts
+}
+
 /// `StringUtils.split(s, ' ')` (commons-lang3): the non-empty pieces between spaces.
 pub(crate) fn split_by_space(s: &str) -> Vec<&str> {
     s.split(' ').filter(|p| !p.is_empty()).collect()

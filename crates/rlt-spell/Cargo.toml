@@ -1,6 +1,6 @@
 [package]
 name = "rlt-spell"
-description = "LanguageTool 6.8's spelling verdicts (isMisspelled, multi-token suggestions) for en-US and de-DE, without the JVM. Compiles to wasm32."
+description = "LanguageTool 6.8's spelling verdicts (isMisspelled, multi-token suggestions) for en-US, de-DE and es, without the JVM. Compiles to wasm32."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true

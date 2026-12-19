@@ -1,0 +1,1680 @@
+//! German LanguageTool 6.8 core Java rules:
+//! - `DE_AGREEMENT` (`org.languagetool.rules.de.AgreementRule`)
+//! - `DE_VERBAGREEMENT` (`org.languagetool.rules.de.VerbAgreementRule`)
+//! - `DE_CASE` (`org.languagetool.rules.de.CaseRule`)
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::{JavaRulesData, RuleCtx, has_tag_prefix, is_sent_start};
+use crate::string_tools::{is_all_uppercase, is_mixed_case, uppercase_first_char};
+use crate::{Diagnostic, Lexicon, Span, Synthesizer, Token, fold_case, lowercase_first};
+
+/// Parsed runtime data for German Java rules (from LT's `resource/de/*.txt` when present).
+#[derive(Debug, Default)]
+pub(crate) struct DeRuleData {
+    /// Exact single-word case-sensitive exceptions from `case_rule_exceptions.txt`.
+    case_exception_words: HashSet<String>,
+    /// Multi-word exception patterns keyed by first exact token.
+    case_exception_phrases: HashMap<String, Vec<Vec<String>>>,
+    /// Ambiguous capitalized words (`ambiguous_case.txt`).
+    ambiguous_case: HashSet<String>,
+}
+
+fn is_plain_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_alphanumeric() || c == '-' || c == 'ä' || c == 'ö' || c == 'ü' || c == 'ß'
+        })
+}
+
+impl DeRuleData {
+    pub(crate) fn parse(data: &JavaRulesData) -> Self {
+        let mut case_exception_words = HashSet::new();
+        let mut case_exception_phrases: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        if let Some(raw) = &data.de_case_exceptions {
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if !line.contains(' ') && is_plain_word(line) {
+                    case_exception_words.insert(line.to_owned());
+                } else if line.split_whitespace().all(is_plain_word) {
+                    let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+                    if let Some(first) = words.first() {
+                        case_exception_phrases
+                            .entry(first.clone())
+                            .or_default()
+                            .push(words);
+                    }
+                }
+            }
+        }
+        let mut ambiguous_case = HashSet::new();
+        if let Some(raw) = &data.de_ambiguous_case {
+            for line in raw.lines() {
+                let line = line.trim();
+                if !line.is_empty() && !line.starts_with('#') {
+                    ambiguous_case.insert(line.to_owned());
+                }
+            }
+        }
+        Self {
+            case_exception_words,
+            case_exception_phrases,
+            ambiguous_case,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Morphy Tag Helpers (`GermanHelper` / `AgreementTools`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AgreeCat {
+    kasus: &'static str,       // NOM | AKK | DAT | GEN
+    numerus: &'static str,     // SIN | PLU
+    genus: &'static str,       // MAS | FEM | NEU
+    det: Option<&'static str>, // DEF | IND (for adjectives)
+}
+
+fn norm_kasus(s: &str) -> Option<&'static str> {
+    match s {
+        "NOM" => Some("NOM"),
+        "AKK" => Some("AKK"),
+        "DAT" => Some("DAT"),
+        "GEN" => Some("GEN"),
+        _ => None,
+    }
+}
+
+fn norm_numerus(s: &str) -> Option<&'static str> {
+    match s {
+        "SIN" => Some("SIN"),
+        "PLU" => Some("PLU"),
+        _ => None,
+    }
+}
+
+fn norm_genus(s: &str) -> Option<&'static str> {
+    match s {
+        "MAS" => Some("MAS"),
+        "FEM" => Some("FEM"),
+        "NEU" => Some("NEU"),
+        "ALG" => Some("ALG"),
+        _ => None,
+    }
+}
+
+fn norm_det(s: &str) -> Option<&'static str> {
+    match s {
+        "DEF" => Some("DEF"),
+        "IND" => Some("IND"),
+        _ => None,
+    }
+}
+
+/// Extract agreement categories `(KAS, NUM, GEN, DET)` from a German token's Morphy POS tags.
+/// Mirrors LT's `AgreementTools.getAgreementCategories` (expanding `ALG` to MAS/FEM/NEU and
+/// optionally ignoring `:SOL` adjective readings when a determiner precedes).
+fn agreement_categories(tok: &Token, ignore_sol: bool, role: TokenRole) -> HashSet<AgreeCat> {
+    let mut out = HashSet::new();
+    let skip_stv = role == TokenRole::Det
+        && tok.tags.iter().any(|t| {
+            !t.ends_with(":STV")
+                && (t.starts_with("ART:")
+                    || t.starts_with("PRO:POS:")
+                    || t.starts_with("PRO:DEM:")
+                    || t.starts_with("PRO:IND:")
+                    || t.starts_with("PRO:REL:"))
+        });
+    for tag in &tok.tags {
+        if ignore_sol && tag.ends_with(":SOL") {
+            continue;
+        }
+        if skip_stv && tag.ends_with(":STV") {
+            continue;
+        }
+        let parts: Vec<&str> = tag.split(':').collect();
+        let (kas_str, num_str, gen_str, det_str) = match (role, parts.first().copied()) {
+            (TokenRole::Noun, Some("SUB")) => (
+                parts.get(1).copied(),
+                parts.get(2).copied(),
+                parts.get(3).copied(),
+                None,
+            ),
+            (TokenRole::Det, Some("ART")) => (
+                parts.get(2).copied(),
+                parts.get(3).copied(),
+                parts.get(4).copied(),
+                parts.get(1).copied(),
+            ),
+            (TokenRole::Det, Some("PRO")) => {
+                // PRO:POS:NOM:SIN:MAS[:STV|:BEG] or PRO:DEM:... / PRO:IND:...
+                if matches!(parts.get(1).copied(), Some("POS" | "DEM" | "IND" | "REL")) {
+                    (
+                        parts.get(2).copied(),
+                        parts.get(3).copied(),
+                        parts.get(4).copied(),
+                        None,
+                    )
+                } else {
+                    continue;
+                }
+            }
+            (TokenRole::Adj, Some("ADJ" | "PA1" | "PA2")) => {
+                // ADJ:NOM:SIN:MAS:GRU:DEF or PA2:NOM:PLU:FEM:GRU:SOL:VER
+                (
+                    parts.get(1).copied(),
+                    parts.get(2).copied(),
+                    parts.get(3).copied(),
+                    parts.get(5).copied(),
+                )
+            }
+            _ => continue,
+        };
+        let (Some(kasus), Some(numerus), Some(genus)) = (
+            kas_str.and_then(norm_kasus),
+            num_str.and_then(norm_numerus),
+            gen_str.and_then(norm_genus),
+        ) else {
+            continue;
+        };
+        let det = det_str.and_then(norm_det);
+        let genera: &[&'static str] = if genus == "ALG" {
+            &["MAS", "FEM", "NEU"]
+        } else {
+            &[genus]
+        };
+        for &g in genera {
+            if role == TokenRole::Adj {
+                if let Some(d) = det {
+                    out.insert(AgreeCat {
+                        kasus,
+                        numerus,
+                        genus: g,
+                        det: Some(d),
+                    });
+                } else {
+                    out.insert(AgreeCat {
+                        kasus,
+                        numerus,
+                        genus: g,
+                        det: None,
+                    });
+                }
+            } else {
+                out.insert(AgreeCat {
+                    kasus,
+                    numerus,
+                    genus: g,
+                    det: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenRole {
+    Det,
+    Adj,
+    Noun,
+}
+
+fn is_det_token(tok: &Token) -> bool {
+    if tok.tags.is_empty() {
+        return false;
+    }
+    tok.tags.iter().any(|t| {
+        t.starts_with("ART:")
+            || t.starts_with("PRO:POS:")
+            || t.starts_with("PRO:DEM:")
+            || t.starts_with("PRO:IND:")
+    }) && !tok.tags.iter().any(|t| {
+        t == "PRP:AKK"
+            || t == "PRP:DAT"
+            || t == "PRP:GEN"
+            || t == "KON:UNT"
+            || t == "KON:NEB"
+            || t == "ADV:MOD"
+    })
+}
+
+fn is_noun_token(tok: &Token) -> bool {
+    let starts_upper = tok.text.chars().next().is_some_and(char::is_uppercase);
+    starts_upper
+        && tok.tags.iter().any(|t| t.starts_with("SUB:"))
+        && !tok
+            .tags
+            .iter()
+            .any(|t| t.starts_with("EIG:") || t.starts_with("ABK"))
+        && !tok.tags.iter().any(|t| {
+            t.ends_with(":GEN")
+                && tok.text.ends_with('s')
+                && t.starts_with("SUB:")
+                && tok.tags.len() == 1
+        })
+}
+
+fn is_pure_noun_token(tok: &Token) -> bool {
+    is_noun_token(tok)
+        && !tok.tags.iter().any(|t| {
+            t.starts_with("VER:")
+                || t.starts_with("ADJ:")
+                || t.starts_with("PRP:")
+                || t.starts_with("KON:")
+                || t.starts_with("ADV:")
+                || t.starts_with("PRO:")
+                || t.starts_with("ART:")
+        })
+}
+
+fn is_adj_token(tok: &Token) -> bool {
+    let starts_lower = tok.text.chars().next().is_some_and(char::is_lowercase);
+    let has_adj = tok
+        .tags
+        .iter()
+        .any(|t| t.starts_with("ADJ:") || t.starts_with("PA1:") || t.starts_with("PA2:"));
+    starts_lower
+        && has_adj
+        && !tok.tags.iter().any(|t| {
+            t.starts_with("PRP:")
+                || t.starts_with("KON:")
+                || t.starts_with("ADV:")
+                || t.starts_with("ART:")
+                || t.starts_with("PRO:")
+                || t.starts_with("VER:INF:")
+                || t.starts_with("VER:PA2:")
+                || t.starts_with("VER:AUX:")
+                || t.starts_with("VER:MOD:")
+        })
+}
+
+fn cats_agree_pair(a: &HashSet<AgreeCat>, b: &HashSet<AgreeCat>) -> bool {
+    a.iter().any(|x| {
+        b.iter().any(|y| {
+            x.kasus == y.kasus
+                && x.numerus == y.numerus
+                && x.genus == y.genus
+                && (x.det.is_none() || y.det.is_none() || x.det == y.det)
+        })
+    })
+}
+
+fn cats_agree_triple(
+    det: &HashSet<AgreeCat>,
+    adj: &HashSet<AgreeCat>,
+    noun: &HashSet<AgreeCat>,
+    det_word: &str,
+) -> bool {
+    let det_lower: String = fold_case(det_word).collect();
+    let check_det_type = matches!(
+        det_lower.as_str(),
+        "der" | "die" | "das" | "den" | "dem" | "des"
+    ) || det_lower.starts_with("dies")
+        || det_lower.starts_with("jed")
+        || det_lower.starts_with("welch")
+        || det_lower.starts_with("all");
+    let expected_def = if check_det_type {
+        Some("DEF")
+    } else if matches!(
+        det_lower.as_str(),
+        "ein" | "eine" | "einen" | "einem" | "einer" | "eines"
+    ) || det_lower.starts_with("kein")
+        || det_lower.starts_with("mein")
+        || det_lower.starts_with("dein")
+        || det_lower.starts_with("sein")
+        || det_lower.starts_with("unser")
+        || det_lower.starts_with("euer")
+        || det_lower.starts_with("ihr")
+    {
+        Some("IND")
+    } else {
+        None
+    };
+
+    det.iter().any(|d| {
+        adj.iter().any(|a| {
+            d.kasus == a.kasus
+                && d.numerus == a.numerus
+                && d.genus == a.genus
+                && expected_def.is_none_or(|ed| a.det.is_none() || a.det == Some(ed))
+                && noun
+                    .iter()
+                    .any(|n| n.kasus == d.kasus && n.numerus == d.numerus && n.genus == d.genus)
+        })
+    })
+}
+
+fn is_agreement_exception(sent: &[Token], det_idx: usize, noun_idx: usize) -> bool {
+    let det_l: String = fold_case(&sent[det_idx].text).collect();
+    let noun_text = sent[noun_idx].text.as_str();
+    if matches!(det_l.as_str(), "allen" | "allem" | "aller") && noun_text == "Grund" {
+        return true;
+    }
+    if matches!(
+        det_l.as_str(),
+        "viel" | "wenig" | "etwas" | "mehr" | "genug" | "solch"
+    ) {
+        return true;
+    }
+    if det_l == "ein" && matches!(noun_text, "Paar" | "paar" | "bisschen" | "wenig") {
+        return true;
+    }
+    // Skip determiner that could also be a relative/demonstrative pronoun across a verb or comma.
+    if matches!(
+        det_l.as_str(),
+        "der" | "die" | "das" | "den" | "dem" | "des" | "dessen" | "deren"
+    ) && sent
+        .get(noun_idx + 1)
+        .is_some_and(|n| has_tag_prefix(n, "SUB:"))
+    {
+        // Noun compound / apposition chain like "das Buch Peters" or "die Stadt Berlin"
+        return true;
+    }
+    // Skip if preceded by preposition demanding a specific case? No, that helps disambiguate,
+    // except skip `mit mir`, `ohne mich`, etc. (handled since personal pronouns aren't Det).
+    // Skip `das` / `die` / `der` followed by a noun that forms a separate clause object (e.g.
+    // "Er gab ihr das Buch", "Ich sah, die Frau ging", "weil der Mann...").
+    // Also skip if `det` is preceded by a comma or verb where `die`/`der`/`das` might be a
+    // relative pronoun referring back to an earlier noun!
+    if det_idx > 0
+        && matches!(sent[det_idx - 1].text.as_str(), "," | ";")
+        && matches!(
+            det_l.as_str(),
+            "der" | "die" | "das" | "den" | "dem" | "des"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn expected_adj_def(det_word: &str) -> Option<&'static str> {
+    let det_lower: String = fold_case(det_word).collect();
+    if matches!(
+        det_lower.as_str(),
+        "der" | "die" | "das" | "den" | "dem" | "des"
+    ) || det_lower.starts_with("dies")
+        || det_lower.starts_with("jed")
+        || det_lower.starts_with("welch")
+        || det_lower.starts_with("all")
+    {
+        Some("DEF")
+    } else if matches!(
+        det_lower.as_str(),
+        "ein" | "eine" | "einen" | "einem" | "einer" | "eines"
+    ) || det_lower.starts_with("kein")
+        || det_lower.starts_with("mein")
+        || det_lower.starts_with("dein")
+        || det_lower.starts_with("sein")
+        || det_lower.starts_with("unser")
+        || det_lower.starts_with("euer")
+        || det_lower.starts_with("ihr")
+    {
+        Some("IND")
+    } else {
+        None
+    }
+}
+
+fn cats_agree_quad(
+    det: &HashSet<AgreeCat>,
+    adj1: &HashSet<AgreeCat>,
+    adj2: &HashSet<AgreeCat>,
+    noun: &HashSet<AgreeCat>,
+    det_word: &str,
+) -> bool {
+    let expected_def = expected_adj_def(det_word);
+    det.iter().any(|d| {
+        adj1.iter().any(|a1| {
+            d.kasus == a1.kasus
+                && d.numerus == a1.numerus
+                && d.genus == a1.genus
+                && expected_def.is_none_or(|ed| a1.det.is_none() || a1.det == Some(ed))
+                && adj2.iter().any(|a2| {
+                    d.kasus == a2.kasus
+                        && d.numerus == a2.numerus
+                        && d.genus == a2.genus
+                        && expected_def.is_none_or(|ed| a2.det.is_none() || a2.det == Some(ed))
+                        && noun.iter().any(|n| {
+                            n.kasus == d.kasus && n.numerus == d.numerus && n.genus == d.genus
+                        })
+                })
+        })
+    })
+}
+
+fn det_kind_prefix(det_tok: &Token) -> (&'static str, &'static str) {
+    if det_tok.tags.iter().any(|t| t.starts_with("ART:DEF:")) {
+        ("ART:DEF", "DEF")
+    } else if det_tok.tags.iter().any(|t| t.starts_with("ART:IND:")) {
+        ("ART:IND", "IND")
+    } else if det_tok.tags.iter().any(|t| t.starts_with("PRO:POS:")) {
+        ("PRO:POS", "IND")
+    } else if det_tok.tags.iter().any(|t| t.starts_with("PRO:DEM:")) {
+        ("PRO:DEM", "DEF")
+    } else if det_tok.tags.iter().any(|t| t.starts_with("PRO:IND:")) {
+        ("PRO:IND", "IND")
+    } else if det_tok.tags.iter().any(|t| t.starts_with("PRO:REL:")) {
+        ("PRO:REL", "DEF")
+    } else {
+        ("ART:IND", "IND")
+    }
+}
+
+fn adj_grade(adj_tok: &Token) -> &'static str {
+    if adj_tok.tags.iter().any(|t| t.contains(":KOM:")) {
+        "KOM"
+    } else if adj_tok.tags.iter().any(|t| t.contains(":SUP:")) {
+        "SUP"
+    } else {
+        "GRU"
+    }
+}
+
+fn case_rank(kasus: &str, pref: Option<&str>) -> u8 {
+    if pref == Some(kasus) {
+        return 0;
+    }
+    let base = match kasus {
+        "NOM" => 1,
+        "AKK" => 2,
+        "DAT" => 3,
+        "GEN" => 4,
+        _ => 5,
+    };
+    if pref.is_some() { base + 1 } else { base }
+}
+
+thread_local! {
+    static SYNTH_RE_CACHE: RefCell<HashMap<String, Regex>> = RefCell::new(HashMap::new());
+}
+
+fn with_cached_regex<R>(pat: &str, f: impl FnOnce(&Regex) -> R) -> Option<R> {
+    SYNTH_RE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if !map.contains_key(pat) {
+            let re = Regex::new(pat).ok()?;
+            map.insert(pat.to_owned(), re);
+        }
+        map.get(pat).map(f)
+    })
+}
+
+fn shared_prefix_len(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+fn ordered_lemmas(tok: &Token) -> Vec<&str> {
+    let lower: String = fold_case(&tok.text).collect();
+    let mut lemmas: Vec<&str> = tok.lemmas.iter().map(String::as_str).collect();
+    lemmas.sort_by(|a, b| {
+        let la: String = fold_case(a).collect();
+        let lb: String = fold_case(b).collect();
+        shared_prefix_len(&lb, &lower)
+            .cmp(&shared_prefix_len(&la, &lower))
+            .then_with(|| a.cmp(b))
+    });
+    lemmas.dedup();
+    lemmas
+}
+
+fn synth_det_forms(
+    det_tok: &Token,
+    nc: AgreeCat,
+    synth: &dyn Synthesizer,
+) -> (Vec<String>, &'static str) {
+    let (det_prefix, adj_def) = det_kind_prefix(det_tok);
+    let primary_pat = if det_prefix.starts_with("ART:") {
+        format!("^{det_prefix}:{}:{}:{}$", nc.kasus, nc.numerus, nc.genus)
+    } else {
+        format!(
+            "^{det_prefix}:{}:{}:{}(?::(?:BEG|B/S))?$",
+            nc.kasus, nc.numerus, nc.genus
+        )
+    };
+    let det_is_upper = det_tok.text.chars().next().is_some_and(char::is_uppercase);
+    let lemmas = ordered_lemmas(det_tok);
+    let mut forms = Vec::new();
+    for lemma in &lemmas {
+        let synth_forms =
+            with_cached_regex(&primary_pat, |re| synth.synthesize_matching(lemma, re))
+                .unwrap_or_default();
+        for form in synth_forms {
+            let f = if det_is_upper {
+                uppercase_first_char(&form)
+            } else {
+                form
+            };
+            if !forms.contains(&f) {
+                forms.push(f);
+            }
+        }
+        if !forms.is_empty() {
+            break;
+        }
+    }
+    if forms.is_empty() && !det_prefix.starts_with("ART:") {
+        let fallback_pat = format!(
+            "^{det_prefix}:{}:{}:{}:STV$",
+            nc.kasus, nc.numerus, nc.genus
+        );
+        for lemma in &lemmas {
+            let synth_forms =
+                with_cached_regex(&fallback_pat, |re| synth.synthesize_matching(lemma, re))
+                    .unwrap_or_default();
+            for form in synth_forms {
+                let f = if det_is_upper {
+                    uppercase_first_char(&form)
+                } else {
+                    form
+                };
+                if !forms.contains(&f) {
+                    forms.push(f);
+                }
+            }
+            if !forms.is_empty() {
+                break;
+            }
+        }
+    }
+    (forms, adj_def)
+}
+
+fn synth_adj_form(
+    adj_tok: &Token,
+    nc: AgreeCat,
+    adj_def: &str,
+    synth: &dyn Synthesizer,
+) -> Option<String> {
+    let grade = adj_grade(adj_tok);
+    // For plural after IND/POS (e.g. "keine neuen Bücher"), German uses DEF/weak ending;
+    // try exact expected declension first, then fall back to any matching declension.
+    let eff_def = if nc.numerus == "PLU" && adj_def == "IND" {
+        "DEF"
+    } else {
+        adj_def
+    };
+    let primary = format!(
+        "^ADJ:{}:{}:{}:{grade}:{eff_def}$",
+        nc.kasus, nc.numerus, nc.genus
+    );
+    for lemma in ordered_lemmas(adj_tok) {
+        if let Some(f) = with_cached_regex(&primary, |re| {
+            synth.synthesize_matching(lemma, re).into_iter().next()
+        })
+        .flatten()
+        {
+            return Some(f);
+        }
+    }
+    let fallback = format!(
+        "^(?:(?:ADJ|PA1|PA2):{}:{}:{}:{grade}:(?:DEF|IND|SOL)(?::VER)?|PRO:IND:{}:{}:{}(?::(?:BEG|B/S))?)$",
+        nc.kasus, nc.numerus, nc.genus, nc.kasus, nc.numerus, nc.genus
+    );
+    for lemma in ordered_lemmas(adj_tok) {
+        if let Some(f) = with_cached_regex(&fallback, |re| {
+            synth.synthesize_matching(lemma, re).into_iter().next()
+        })
+        .flatten()
+        {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn suggest_det_noun_pairs(
+    det_tok: &Token,
+    noun_tok: &Token,
+    det_cats: &HashSet<AgreeCat>,
+    noun_cats: &HashSet<AgreeCat>,
+    prev_tok: Option<&Token>,
+    synth: Option<&dyn Synthesizer>,
+) -> Vec<String> {
+    let Some(synth) = synth else {
+        return Vec::new();
+    };
+    let pref = preferred_case_from_prep(prev_tok);
+    let orig_det = det_tok.text.as_str();
+    let orig_pair = format!("{orig_det} {}", noun_tok.text);
+    // Tuple: (primary_rank, secondary_rank, cand)
+    // When a preposition governs case, prioritize matching case first, then edit distance.
+    // Otherwise, prioritize minimum edit distance (e.g. `der Ziel -> dem Ziel`, `dem Gesellschaft -> der Gesellschaft`), then case rank.
+    let mut ranked: Vec<(usize, usize, String)> = Vec::new();
+    let mut push_cand = |c_rank: u8, cand: String| {
+        if cand == orig_pair || ranked.iter().any(|(_, _, existing)| existing == &cand) {
+            return;
+        }
+        let dist = edit_distance_chars(&cand, &orig_pair);
+        let key = if pref.is_some() {
+            (usize::from(c_rank), dist)
+        } else {
+            (dist, usize::from(c_rank))
+        };
+        ranked.push((key.0, key.1, cand));
+    };
+
+    // Option A: inflect determiner to match noun
+    for &nc in noun_cats {
+        let (forms, _) = synth_det_forms(det_tok, nc, synth);
+        let c_rank = case_rank(nc.kasus, pref);
+        for df in forms {
+            if df != orig_det {
+                push_cand(c_rank, format!("{df} {}", noun_tok.text));
+            }
+        }
+    }
+    // Option B: inflect noun to match determiner (e.g. `die Lebens -> die Leben`, `Die Räubern -> Die Räuber`)
+    let noun_genera: HashSet<&'static str> = noun_cats.iter().map(|c| c.genus).collect();
+    for &dc in det_cats {
+        if !noun_genera.contains(dc.genus) {
+            continue;
+        }
+        let pat = format!("^SUB:{}:{}:{}$", dc.kasus, dc.numerus, dc.genus);
+        let c_rank = case_rank(dc.kasus, pref);
+        for lemma in &noun_tok.lemmas {
+            let forms = with_cached_regex(&pat, |re| synth.synthesize_matching(lemma, re))
+                .unwrap_or_default();
+            for nf in forms {
+                if nf != noun_tok.text {
+                    push_cand(c_rank, format!("{orig_det} {nf}"));
+                }
+            }
+        }
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.into_iter().take(4).map(|(_, _, c)| c).collect()
+}
+
+fn preferred_case_from_prep(prev: Option<&Token>) -> Option<&'static str> {
+    let p = fold_case(&prev?.text).collect::<String>();
+    match p.as_str() {
+        "mit" | "bei" | "nach" | "von" | "zu" | "aus" | "seit" | "gegenüber" | "außer" => {
+            Some("DAT")
+        }
+        "für" | "ohne" | "durch" | "um" | "gegen" | "wider" | "bis" => Some("AKK"),
+        "wegen" | "während" | "trotz" | "statt" | "anstatt" | "innerhalb" | "außerhalb" => {
+            Some("GEN")
+        }
+        _ => None,
+    }
+}
+
+fn suggest_det_adjs_for_noun(
+    det_tok: &Token,
+    adj_toks: &[&Token],
+    noun_tok: &Token,
+    noun_cats: &HashSet<AgreeCat>,
+    prev_tok: Option<&Token>,
+    synth: Option<&dyn Synthesizer>,
+) -> Vec<String> {
+    let Some(synth) = synth else {
+        return Vec::new();
+    };
+    let pref = preferred_case_from_prep(prev_tok);
+    let mut orig_parts = Vec::with_capacity(adj_toks.len() + 2);
+    orig_parts.push(det_tok.text.as_str());
+    for a in adj_toks {
+        orig_parts.push(a.text.as_str());
+    }
+    orig_parts.push(noun_tok.text.as_str());
+    let orig = orig_parts.join(" ");
+
+    let mut ranked: Vec<(usize, usize, String)> = Vec::new();
+    for &nc in noun_cats {
+        let (det_forms, adj_def) = synth_det_forms(det_tok, nc, synth);
+        let Some(df) = det_forms.first() else {
+            continue;
+        };
+        let mut adj_forms = Vec::with_capacity(adj_toks.len());
+        let mut all_ok = true;
+        for a in adj_toks {
+            if let Some(af) = synth_adj_form(a, nc, adj_def, synth) {
+                adj_forms.push(af);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if !all_ok {
+            continue;
+        }
+        let mut parts = Vec::with_capacity(adj_toks.len() + 2);
+        parts.push(df.as_str());
+        for af in &adj_forms {
+            parts.push(af.as_str());
+        }
+        parts.push(noun_tok.text.as_str());
+        let cand = parts.join(" ");
+        if cand != orig && !ranked.iter().any(|(_, _, c)| c == &cand) {
+            let c_rank = case_rank(nc.kasus, pref);
+            let dist = edit_distance_chars(&cand, &orig);
+            let key = if pref.is_some() {
+                (usize::from(c_rank), dist)
+            } else {
+                (dist, usize::from(c_rank))
+            };
+            ranked.push((key.0, key.1, cand));
+        }
+    }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.into_iter().take(4).map(|(_, _, c)| c).collect()
+}
+
+/// LT 6.8 `AgreementRule` (`DE_AGREEMENT`): noun phrase case/number/gender agreement.
+pub(crate) fn agreement(ctx: &RuleCtx<'_>, _data: &DeRuleData, out: &mut Vec<Diagnostic>) {
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 0;
+        while i < sent.len() {
+            let advance = check_agreement_at(ctx, sent, i, out);
+            i += advance;
+        }
+    }
+}
+
+fn check_agreement_at(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    out: &mut Vec<Diagnostic>,
+) -> usize {
+    const MSG: &str =
+        "Möglicherweise fehlende grammatische Übereinstimmung von Kasus, Numerus oder Genus.";
+    if is_sent_start(&sent[i]) || sent[i].immunized || !is_det_token(&sent[i]) {
+        return 1;
+    }
+    let det = &sent[i];
+    let det_cats = agreement_categories(det, false, TokenRole::Det);
+    if det_cats.is_empty() {
+        return 1;
+    }
+    let prev_tok = (i > 0).then(|| &sent[i - 1]);
+
+    // Case 1: Det + Noun (only when noun is unambiguously a noun to avoid `das Essen war gut` / `der Mannes`)
+    if let Some(noun) = sent.get(i + 1)
+        && !noun.immunized
+        && is_pure_noun_token(noun)
+        && !is_agreement_exception(sent, i, i + 1)
+    {
+        let noun_cats = agreement_categories(noun, false, TokenRole::Noun);
+        if !noun_cats.is_empty() && !cats_agree_pair(&det_cats, &noun_cats) {
+            let repls =
+                suggest_det_noun_pairs(det, noun, &det_cats, &noun_cats, prev_tok, ctx.synthesizer);
+            let span = Span {
+                start: det.span.start,
+                end: noun.span.end,
+            };
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
+            return 2;
+        }
+    }
+
+    let ignore_sol = !matches!(
+        fold_case(&det.text).collect::<String>().as_str(),
+        "viele" | "wenige"
+    );
+
+    // Case 2: Det + Adj + Noun
+    if let (Some(adj), Some(noun)) = (sent.get(i + 1), sent.get(i + 2))
+        && !adj.immunized
+        && !noun.immunized
+        && is_adj_token(adj)
+        && is_pure_noun_token(noun)
+        && !is_agreement_exception(sent, i, i + 2)
+    {
+        let adj_cats = agreement_categories(adj, ignore_sol, TokenRole::Adj);
+        let sol_only_mismatch = ignore_sol
+            && adj_cats.is_empty()
+            && !agreement_categories(adj, false, TokenRole::Adj).is_empty()
+            && expected_adj_def(&det.text).is_some();
+        let noun_cats = agreement_categories(noun, false, TokenRole::Noun);
+        if !noun_cats.is_empty()
+            && (sol_only_mismatch
+                || (!adj_cats.is_empty()
+                    && !cats_agree_triple(&det_cats, &adj_cats, &noun_cats, &det.text)))
+        {
+            let repls =
+                suggest_det_adjs_for_noun(det, &[adj], noun, &noun_cats, prev_tok, ctx.synthesizer);
+            let span = Span {
+                start: det.span.start,
+                end: noun.span.end,
+            };
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
+            return 3;
+        }
+    }
+
+    // Case 3: Det + Adj + Adj + Noun
+    if let (Some(adj1), Some(adj2), Some(noun)) =
+        (sent.get(i + 1), sent.get(i + 2), sent.get(i + 3))
+        && !adj1.immunized
+        && !adj2.immunized
+        && !noun.immunized
+        && is_adj_token(adj1)
+        && is_adj_token(adj2)
+        && is_pure_noun_token(noun)
+        && !is_agreement_exception(sent, i, i + 3)
+    {
+        let adj1_cats = agreement_categories(adj1, ignore_sol, TokenRole::Adj);
+        let adj2_cats = agreement_categories(adj2, ignore_sol, TokenRole::Adj);
+        let noun_cats = agreement_categories(noun, false, TokenRole::Noun);
+        if !adj1_cats.is_empty()
+            && !adj2_cats.is_empty()
+            && !noun_cats.is_empty()
+            && !cats_agree_quad(&det_cats, &adj1_cats, &adj2_cats, &noun_cats, &det.text)
+        {
+            let repls = suggest_det_adjs_for_noun(
+                det,
+                &[adj1, adj2],
+                noun,
+                &noun_cats,
+                prev_tok,
+                ctx.synthesizer,
+            );
+            let span = Span {
+                start: det.span.start,
+                end: noun.span.end,
+            };
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
+            return 4;
+        }
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// DE_VERBAGREEMENT
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PersonNum {
+    person: u8, // 1 | 2 | 3
+    plural: bool,
+}
+
+fn pronoun_person_num(tok: &Token) -> Option<(&'static [PersonNum], bool)> {
+    // Returns (allowed person/num combinations, is_polite_sie_or_ambiguous_sie)
+    let raw = tok.text.as_str();
+    let lower: String = fold_case(raw).collect();
+    match lower.as_str() {
+        "ich" => Some((
+            &[PersonNum {
+                person: 1,
+                plural: false,
+            }],
+            false,
+        )),
+        "du" => Some((
+            &[PersonNum {
+                person: 2,
+                plural: false,
+            }],
+            false,
+        )),
+        "er" | "es" | "man" => Some((
+            &[PersonNum {
+                person: 3,
+                plural: false,
+            }],
+            false,
+        )),
+        "wir" => Some((
+            &[PersonNum {
+                person: 1,
+                plural: true,
+            }],
+            false,
+        )),
+        "ihr" => {
+            // `ihr` can be possessive determiner (`ihr Haus`) or dative 3:SIN:FEM (`sagte ihr`)
+            // Only treat as 2:PLU nominative subject when followed/preceded by verb, never possessive.
+            if has_tag_prefix(tok, "PRO:POS:") {
+                None
+            } else {
+                Some((
+                    &[PersonNum {
+                        person: 2,
+                        plural: true,
+                    }],
+                    false,
+                ))
+            }
+        }
+        "sie" => Some((
+            &[
+                PersonNum {
+                    person: 3,
+                    plural: false,
+                },
+                PersonNum {
+                    person: 3,
+                    plural: true,
+                },
+            ],
+            true,
+        )),
+        _ => None,
+    }
+}
+
+fn is_finite_verb(tok: &Token, at_sent_start: bool) -> bool {
+    let text = tok.text.as_str();
+    if text.is_empty() {
+        return false;
+    }
+    if text.chars().next().is_some_and(char::is_uppercase) && !at_sent_start {
+        return false;
+    }
+    if text == "einst" {
+        return false;
+    }
+    if !tok.tags.iter().any(|t| t.starts_with("VER:")) {
+        return false;
+    }
+    if tok
+        .tags
+        .iter()
+        .any(|t| t.contains("PA2") || t.starts_with("PRO:") || t.starts_with("ZAL"))
+    {
+        return false;
+    }
+    // Must have at least one finite person/number tag (`VER:[MOD|AUX:]1|2|3:SIN|PLU:...`)
+    !verb_person_nums(tok).is_empty()
+}
+
+fn verb_person_nums(tok: &Token) -> Vec<PersonNum> {
+    let mut out = Vec::new();
+    for tag in &tok.tags {
+        if !tag.starts_with("VER:") {
+            continue;
+        }
+        let parts: Vec<&str> = tag.split(':').collect();
+        let (p_idx, n_idx) = if matches!(parts.get(1).copied(), Some("MOD" | "AUX")) {
+            (2, 3)
+        } else {
+            (1, 2)
+        };
+        let person = match parts.get(p_idx).copied() {
+            Some("1") => 1,
+            Some("2") => 2,
+            Some("3") => 3,
+            _ => continue,
+        };
+        let plural = match parts.get(n_idx).copied() {
+            Some("SIN") => false,
+            Some("PLU") => true,
+            _ => continue,
+        };
+        let pn = PersonNum { person, plural };
+        if !out.contains(&pn) {
+            out.push(pn);
+        }
+    }
+    out
+}
+
+fn has_only_verb_readings(tok: &Token) -> bool {
+    !tok.tags.is_empty()
+        && tok
+            .tags
+            .iter()
+            .all(|t| t.starts_with("VER:") || t == "SENT_END" || t == "PARA_END")
+}
+
+fn verb_matches_subj(verb: &Token, subj_pns: &[PersonNum]) -> bool {
+    let v_pns = verb_person_nums(verb);
+    v_pns.iter().any(|vp| subj_pns.contains(vp))
+}
+
+fn edit_distance_chars(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut dp: Vec<usize> = (0..=b.len()).collect();
+    for (i, &ac) in a.iter().enumerate() {
+        let mut prev = dp[0];
+        dp[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            let next = (dp[j] + 1).min(dp[j + 1] + 1).min(prev + cost);
+            prev = dp[j + 1];
+            dp[j + 1] = next;
+        }
+    }
+    dp[b.len()]
+}
+
+fn suggest_verbs_for_subject(
+    subj_tok: &Token,
+    verb_tok: &Token,
+    subj_pns: &[PersonNum],
+    synth: Option<&dyn Synthesizer>,
+) -> Vec<String> {
+    let Some(synth) = synth else {
+        return Vec::new();
+    };
+    let verb_is_upper = verb_tok.text.chars().next().is_some_and(char::is_uppercase);
+    let orig = verb_tok.text.as_str();
+    let mut ranked: Vec<(u8, usize, String)> = Vec::new();
+    for lemma in &verb_tok.lemmas {
+        for pn in subj_pns {
+            let num = if pn.plural { "PLU" } else { "SIN" };
+            for (tense_rank, tense) in ["PRÄ", "PRT", "KJ1", "KJ2"].into_iter().enumerate() {
+                let pat = format!(
+                    "^VER(?::AUX|:MOD)?:{}:{num}:{tense}(?::(?:NON|SFT|IND))?$",
+                    pn.person
+                );
+                let forms = with_cached_regex(&pat, |re| synth.synthesize_matching(lemma, re))
+                    .unwrap_or_default();
+                for f in forms {
+                    let f = if verb_is_upper {
+                        uppercase_first_char(&f)
+                    } else {
+                        f
+                    };
+                    if f != orig && !ranked.iter().any(|(_, _, existing)| existing == &f) {
+                        ranked.push((
+                            u8::try_from(tense_rank).unwrap_or(u8::MAX),
+                            edit_distance_chars(&f, orig),
+                            f,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if ranked.is_empty() {
+        // Fallback: allow `:NEB` forms (e.g. separable verbs in subordinate clauses)
+        for lemma in &verb_tok.lemmas {
+            for pn in subj_pns {
+                let num = if pn.plural { "PLU" } else { "SIN" };
+                let pat = format!(
+                    "^VER(?::AUX|:MOD)?:{}:{num}:(PRÄ|PRT|KJ1|KJ2)(?::[A-Z0-9]+)?$",
+                    pn.person
+                );
+                let forms = with_cached_regex(&pat, |re| synth.synthesize_matching(lemma, re))
+                    .unwrap_or_default();
+                for f in forms {
+                    let f = if verb_is_upper {
+                        uppercase_first_char(&f)
+                    } else {
+                        f
+                    };
+                    if f != orig && !ranked.iter().any(|(_, _, existing)| existing == &f) {
+                        ranked.push((4, edit_distance_chars(&f, orig), f));
+                    }
+                }
+            }
+        }
+    }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked
+        .into_iter()
+        .take(4)
+        .map(|(_, _, f)| format!("{} {f}", subj_tok.text))
+        .collect()
+}
+
+/// LT 6.8 `VerbAgreementRule` (`DE_VERBAGREEMENT`): subject-verb person/number agreement.
+pub(crate) fn verb_agreement(ctx: &RuleCtx<'_>, _data: &DeRuleData, out: &mut Vec<Diagnostic>) {
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 0;
+        while i < sent.len() {
+            if check_de_verb_pair(ctx, sent, i, out) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn is_expletive_es_verb(subj: &Token, verb: &Token) -> bool {
+    subj.text.eq_ignore_ascii_case("es")
+        && matches!(
+            verb.text.as_str(),
+            "sind"
+                | "waren"
+                | "werden"
+                | "wären"
+                | "wurden"
+                | "würden"
+                | "seien"
+                | "sollen"
+                | "sollten"
+                | "müssen"
+                | "mussten"
+                | "müssten"
+                | "können"
+                | "konnten"
+                | "könnten"
+                | "dürfen"
+                | "durften"
+                | "dürften"
+                | "wollen"
+                | "wollten"
+                | "bleiben"
+                | "stehen"
+                | "liegen"
+                | "hängen"
+                | "geben"
+                | "kommen"
+                | "finden"
+                | "folgen"
+                | "entstehen"
+                | "fehlen"
+                | "drohen"
+        )
+}
+
+fn check_de_verb_pair(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    out: &mut Vec<Diagnostic>,
+) -> bool {
+    let subj = &sent[i];
+    if is_sent_start(subj) || subj.immunized {
+        return false;
+    }
+    let Some((subj_pns, is_sie)) = pronoun_person_num(subj) else {
+        return false;
+    };
+    let Some(verb) = sent.get(i + 1) else {
+        return false;
+    };
+    if verb.immunized {
+        return false;
+    }
+    let prev = (i > 0).then(|| &sent[i - 1]);
+    let coord_before =
+        prev.is_some_and(|p| matches!(p.text.as_str(), "," | "und" | "sowie" | "&" | "oder"));
+    let coord_after = sent
+        .get(i + 2)
+        .is_some_and(|n| matches!(n.text.as_str(), "," | "und" | "sowie" | "&"));
+    let is_ihr_possessive = subj.text.eq_ignore_ascii_case("ihr")
+        && (prev.is_some_and(|p| has_tag_prefix(p, "VER:"))
+            || has_tag_prefix(verb, "SUB:")
+            || has_tag_prefix(verb, "ADJ:"));
+    let after_pronoun = prev.is_some_and(|p| pronoun_person_num(p).is_some());
+    let after_finite = prev.is_some_and(|p| is_finite_verb(p, i == 1));
+    let prev_is_modal_or_aux = sent.iter().any(|t| {
+        t.tags
+            .iter()
+            .any(|x| x.starts_with("VER:MOD:") || x.starts_with("VER:AUX:"))
+    });
+    let is_strict_verb = is_finite_verb(verb, false)
+        && (has_only_verb_readings(verb)
+            || verb
+                .tags
+                .iter()
+                .all(|t| t.starts_with("VER:") && !t.contains("INF")))
+        && !verb.tags.iter().any(|t| {
+            t.contains("INF")
+                && (prev_is_modal_or_aux
+                    || subj_pns
+                        .iter()
+                        .any(|p| p.plural && matches!(p.person, 1 | 3)))
+        });
+    let is_inf_mismatch = !is_sie
+        && subj_pns.iter().all(|p| !p.plural)
+        && verb.tags.iter().any(|t| t.starts_with("VER:INF:"))
+        && has_only_verb_readings(verb)
+        && !verb.text.chars().next().is_some_and(char::is_uppercase)
+        && prev.is_none_or(|p| p.text != "zu")
+        && !prev_is_modal_or_aux;
+    let is_subj_verb_valid = !coord_before
+        && !coord_after
+        && !is_ihr_possessive
+        && !after_pronoun
+        && !after_finite
+        && !is_expletive_es_verb(subj, verb)
+        && !(is_sie && verb.tags.iter().any(|t| t.starts_with("VER:3:")));
+
+    if is_subj_verb_valid
+        && ((is_strict_verb && !verb_matches_subj(verb, subj_pns)) || is_inf_mismatch)
+    {
+        let repls = suggest_verbs_for_subject(subj, verb, subj_pns, ctx.synthesizer);
+        ctx.push(
+            out,
+            Span {
+                start: subj.span.start,
+                end: verb.span.end,
+            },
+            "DE_VERBAGREEMENT",
+            "GRAMMAR",
+            format!(
+                "Möglicherweise keine Übereinstimmung zwischen Subjekt („{}“) und Verb („{}“).",
+                subj.text, verb.text
+            ),
+            repls,
+        );
+        return true;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// DE_CASE
+// ---------------------------------------------------------------------------
+
+static DE_LOWER_PRONOUNS_EXCEPT: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "ich", "du", "er", "sie", "es", "wir", "ihr", "man", "mich", "dich", "ihn", "uns", "euch",
+        "mir", "dir", "ihm", "ihnen", "mein", "dein", "sein", "unser", "euer", "kein", "der",
+        "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines",
+    ]
+    .into_iter()
+    .collect()
+});
+
+static DE_POLITE_PRONOUNS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "Sie", "Ihnen", "Ihr", "Ihre", "Ihrem", "Ihren", "Ihrer", "Ihres", "Du", "Dir", "Dich",
+        "Dein", "Deine", "Deinem", "Deinen", "Deiner", "Deines", "Euch", "Euer", "Eure", "Eurem",
+        "Euren", "Eurer", "Eures",
+    ]
+    .into_iter()
+    .collect()
+});
+
+static DE_NOUN_INDICATORS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    [
+        "der",
+        "die",
+        "das",
+        "den",
+        "dem",
+        "des",
+        "ein",
+        "eine",
+        "einen",
+        "einem",
+        "einer",
+        "eines",
+        "kein",
+        "keine",
+        "keinen",
+        "keinem",
+        "keiner",
+        "keines",
+        "mein",
+        "meine",
+        "meinen",
+        "meinem",
+        "meiner",
+        "meines",
+        "dein",
+        "deine",
+        "deinen",
+        "deinem",
+        "deiner",
+        "deines",
+        "sein",
+        "seine",
+        "seinen",
+        "seinem",
+        "seiner",
+        "seines",
+        "unser",
+        "unsere",
+        "unseren",
+        "unserem",
+        "unserer",
+        "unseres",
+        "euer",
+        "eure",
+        "euren",
+        "eurem",
+        "eurer",
+        "eures",
+        "ihr",
+        "ihre",
+        "ihren",
+        "ihrem",
+        "ihrer",
+        "ihres",
+        "zum",
+        "zur",
+        "beim",
+        "vom",
+        "ins",
+        "ans",
+        "aufs",
+        "übers",
+        "unters",
+        "ums",
+        "durchs",
+        "fürs",
+        "vors",
+        "als",
+        "etwas",
+        "nichts",
+        "nix",
+        "viel",
+        "wenig",
+        "alles",
+        "allerlei",
+        "manches",
+        "einiges",
+        "vieles",
+        "weniges",
+        "genug",
+        "irgendwas",
+        "irgendetwas",
+    ]
+    .into_iter()
+    .collect()
+});
+
+fn is_case_exception_at(sent: &[Token], idx: usize, data: &DeRuleData) -> bool {
+    let word = sent[idx].text.as_str();
+    if data.case_exception_words.contains(word) || data.ambiguous_case.contains(word) {
+        return true;
+    }
+    let lo = idx.saturating_sub(4);
+    for start in lo..=idx {
+        if let Some(phrases) = data.case_exception_phrases.get(&sent[start].text) {
+            for phrase in phrases {
+                let len = phrase.len();
+                if start + len > idx
+                    && start + len <= sent.len()
+                    && phrase
+                        .iter()
+                        .enumerate()
+                        .all(|(k, p)| sent[start + k].text == *p)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_noun_or_name_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        t.starts_with("SUB:")
+            || t.starts_with("EIG:")
+            || t.starts_with("ABK")
+            || t == "UNKNOWN"
+            || t.is_empty()
+    })
+}
+
+fn has_non_noun_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        t.starts_with("ADJ:")
+            || t.starts_with("ADV:")
+            || t.starts_with("VER:")
+            || t.starts_with("PRP:")
+            || t.starts_with("KON:")
+            || t.starts_with("ART:")
+            || t.starts_with("PRO:")
+            || t.starts_with("PA1:")
+            || t.starts_with("PA2:")
+            || t.starts_with("ZAL")
+            || t.starts_with("NEG")
+    })
+}
+
+fn is_sentence_initial_pos(sent: &[Token], idx: usize) -> bool {
+    let mut k = idx;
+    while k > 0 {
+        k -= 1;
+        let prev = &sent[k];
+        if is_sent_start(prev)
+            || matches!(
+                prev.text.as_str(),
+                "." | "?" | "!" | "…" | ":" | ";" | "--" | "–" | "—" | "•"
+            )
+        {
+            return true;
+        }
+        if matches!(
+            prev.text.as_str(),
+            "\"" | "'"
+                | "„"
+                | "“"
+                | "”"
+                | "«"
+                | "»"
+                | "‚"
+                | "‘"
+                | "‹"
+                | "›"
+                | "("
+                | "["
+                | "{"
+                | "-"
+        ) {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn is_de_abbrev_with_dot(tok: &Token, next: Option<&Token>) -> bool {
+    next.is_some_and(|n| n.text == ".")
+        && matches!(
+            tok.text.as_str(),
+            "Mo" | "Di" | "Mi" | "Do" | "Fr" | "Sa" | "So" | "Nr" | "Dr" | "Prof" | "St" | "Ca"
+        )
+}
+
+fn lexicon_tags(lex: Option<&dyn Lexicon>, tok: &Token, word: &str) -> Vec<String> {
+    if word == tok.text {
+        return tok.tags.clone();
+    }
+    lex.map(|l| l.word_tags(word)).unwrap_or_default()
+}
+
+/// LT 6.8 `CaseRule` (`DE_CASE`): German noun capitalization & false-capitalization checks.
+pub(crate) fn case_rule(ctx: &RuleCtx<'_>, data: &DeRuleData, out: &mut Vec<Diagnostic>) {
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        for (i, tok) in sent.iter().enumerate() {
+            if is_sent_start(tok) || tok.immunized {
+                continue;
+            }
+            let word = tok.text.as_str();
+            if word.chars().count() < 2
+                || is_all_uppercase(word)
+                || is_mixed_case(word)
+                || !word.chars().next().is_some_and(char::is_alphabetic)
+                || is_sentence_initial_pos(sent, i)
+                || is_case_exception_at(sent, i, data)
+                || is_de_abbrev_with_dot(tok, sent.get(i + 1))
+            {
+                continue;
+            }
+            if word.chars().next().is_some_and(char::is_uppercase) {
+                check_de_case_upper(ctx, sent, i, tok, word, out);
+            } else {
+                check_de_case_lower(ctx, sent, i, tok, word, out);
+            }
+        }
+    }
+}
+
+fn check_de_case_lower(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    tok: &Token,
+    word: &str,
+    out: &mut Vec<Diagnostic>,
+) {
+    // Only flag lowercase nominalizations after contracted prepositions (`beim essen`, `aufs ganze`).
+    // Plain `UNKNOWN` lowercase nouns (`frau`, `mann`, `muß`) stay with `GERMAN_SPELLER_RULE`.
+    if DE_LOWER_PRONOUNS_EXCEPT.contains(word) {
+        return;
+    }
+    let prev = (i > 0).then(|| &sent[i - 1]);
+    let next = sent.get(i + 1);
+    let prev_lower = prev.map(|p| fold_case(&p.text).collect::<String>());
+    let after_nom_prep = prev_lower.as_deref().is_some_and(|p| {
+        matches!(
+            p,
+            "beim" | "zum" | "zur" | "vom" | "ins" | "aufs" | "ans" | "übers" | "unters" | "ums"
+        )
+    });
+    if !after_nom_prep {
+        return;
+    }
+    let next_is_noun = next.is_some_and(|n| {
+        n.text.chars().next().is_some_and(char::is_uppercase)
+            && (has_noun_or_name_tag(&n.tags) || n.tags.is_empty())
+    });
+    if next_is_noun {
+        return;
+    }
+    let cap = uppercase_first_char(word);
+    let has_cap_noun = lexicon_tags(ctx.lexicon, tok, &cap)
+        .iter()
+        .any(|t| t.starts_with("SUB:"));
+    let is_nom_inf =
+        has_cap_noun && tok.tags.iter().any(|t| t.starts_with("VER:INF:")) && !word.ends_with('s');
+    let is_nom_adj = has_cap_noun
+        && matches!(
+            word,
+            "ganze"
+                | "ganzen"
+                | "beste"
+                | "besten"
+                | "neue"
+                | "neuen"
+                | "alte"
+                | "alten"
+                | "gute"
+                | "guten"
+                | "große"
+                | "großen"
+                | "kleine"
+                | "kleinen"
+                | "schlimmste"
+                | "schlimmsten"
+                | "erste"
+                | "ersten"
+                | "letzte"
+                | "letzten"
+        );
+    if is_nom_inf || is_nom_adj {
+        ctx.push(
+            out,
+            tok.span,
+            "DE_CASE",
+            "CASING",
+            "Großschreibung von Nomen und substantivierten Verben/Adjektiven.",
+            vec![cap],
+        );
+    }
+}
+
+fn check_de_case_upper(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    tok: &Token,
+    word: &str,
+    out: &mut Vec<Diagnostic>,
+) {
+    if DE_POLITE_PRONOUNS.contains(word) {
+        return;
+    }
+    let lower = lowercase_first(word);
+    let lower_tags = lexicon_tags(ctx.lexicon, tok, &lower);
+    if lower_tags.is_empty() || !has_non_noun_tag(&lower_tags) {
+        return;
+    }
+    let prev = (i > 0).then(|| &sent[i - 1]);
+    let next = sent.get(i + 1);
+    let prev_lower = prev.map(|p| fold_case(&p.text).collect::<String>());
+    let after_indicator = prev_lower
+        .as_deref()
+        .is_some_and(|p| DE_NOUN_INDICATORS.contains(p));
+    let next_is_noun = next.is_some_and(|n| {
+        n.text.chars().next().is_some_and(char::is_uppercase) && has_tag_prefix(n, "SUB:")
+    });
+    let has_real_noun = tok
+        .tags
+        .iter()
+        .any(|t| t.starts_with("SUB:") || t.starts_with("EIG:") || t.starts_with("ABK"));
+    let is_zu_inf = prev_lower.as_deref() == Some("zu")
+        && lower_tags.iter().any(|t| t.starts_with("VER:INF:"))
+        && !has_real_noun;
+    let is_cap_adj_before_noun = lower_tags.iter().any(|t| t.starts_with("ADJ:"))
+        && next_is_noun
+        && prev.is_some_and(|p| {
+            let pl: String = fold_case(&p.text).collect();
+            matches!(
+                pl.as_str(),
+                "der"
+                    | "die"
+                    | "das"
+                    | "den"
+                    | "dem"
+                    | "des"
+                    | "ein"
+                    | "eine"
+                    | "einen"
+                    | "einem"
+                    | "einer"
+                    | "eines"
+                    | "und"
+                    | "oder"
+                    | "sehr"
+                    | "zu"
+            ) || has_tag_prefix(p, "ADJ:")
+        })
+        && !has_real_noun;
+    let is_cap_non_nominal = !has_noun_or_name_tag(&tok.tags)
+        && !after_indicator
+        && lower_tags.iter().all(|t| {
+            t.starts_with("ADV:")
+                || t.starts_with("PRP:")
+                || t.starts_with("KON:")
+                || t.starts_with("PRT:")
+                || t.starts_with("PRO:")
+                || t.starts_with("ART:")
+                || t.starts_with("ADJ:PRD")
+                || t.starts_with("PA2:")
+                || t.starts_with("VER:PA2:")
+                || t.starts_with("VER:AUX:")
+                || t.starts_with("VER:MOD:")
+        });
+    if is_zu_inf || is_cap_adj_before_noun || is_cap_non_nominal {
+        ctx.push(
+            out,
+            tok.span,
+            "DE_CASE",
+            "CASING",
+            "Außer am Satzanfang werden nur Nomen und Eigennamen großgeschrieben.",
+            vec![lower],
+        );
+    }
+}

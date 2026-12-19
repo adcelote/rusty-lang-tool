@@ -1,4 +1,4 @@
-//! `cargo xtask build-spell --lang en|de`: the `rlt-spell` artifact (`resources/<lang>/spell.rkyv`).
+//! `cargo xtask build-spell --lang en|de|es`: the `rlt-spell` artifact (`resources/<lang>/spell.rkyv`).
 //!
 //! Copies the resource files `rlt_spell::resource_paths` names out of LT's jars in the Maven
 //! runtime (the same jars the Java probe in `tools/spell-probe/` runs on), and for German adds the
@@ -86,7 +86,7 @@ impl JarIndex {
 /// Build and write `resources/<lang>/spell.rkyv`; returns its path.
 pub(crate) fn build(lang: &str, runtime: Option<&Path>, lt_version: &str) -> Result<PathBuf> {
     let Some(paths) = rlt_spell::resource_paths(lang) else {
-        bail!("no spelling port for {lang:?} (supported: en, de)");
+        bail!("no spelling port for {lang:?} (supported: en, de, es)");
     };
     let runtime = match runtime {
         Some(r) => r.to_path_buf(),
