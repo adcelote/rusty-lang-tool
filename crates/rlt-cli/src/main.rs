@@ -400,6 +400,7 @@ fn run_check(
                     if let Some(rule) = rlt_cli::oracle_score::load_compound_rule(cfg)? {
                         ir = ir.with_compound_rule(rule);
                     }
+                    ir = ir.with_java_rules(rlt_cli::oracle_score::load_java_rules(cfg));
                     Ok((native, ir))
                 })?;
                 check_with_layers(Composite::new(native, ir), confusion, tagger, cfg, &text)

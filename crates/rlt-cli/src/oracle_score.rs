@@ -198,6 +198,54 @@ pub fn load_compound_rule(
         .map(Arc::new))
 }
 
+/// Optional LanguageTool word lists backing data-driven Java rules (`replace.txt`, `det_a.txt`,
+/// `det_an.txt`, German `case_rule_exceptions.txt` / `ambiguous_case.txt` / `verb_*.txt`), read
+/// dynamically from the fetched LT checkout (`resources/lt/_repo/…`) when present.
+#[must_use]
+pub fn load_java_rules_data(cfg: &rlt_lang::LangConfig) -> rlt_core::JavaRulesData {
+    let read = |path: String| std::fs::read_to_string(path).ok();
+    let rules_dir = cfg.lt_rules_dir();
+    let res_dir = cfg.lt_resource_dir();
+    let mut replace_parts = Vec::new();
+    if let Some(base) = read(format!("{rules_dir}/replace.txt")) {
+        replace_parts.push(base);
+    }
+    if cfg.code == "en"
+        && let Some(us) = read(format!("{rules_dir}/en-US/replace.txt"))
+    {
+        replace_parts.push(us);
+    }
+    let replace_rules = (!replace_parts.is_empty()).then(|| replace_parts.join("\n"));
+    rlt_core::JavaRulesData {
+        replace_rules,
+        en_det_a: (cfg.code == "en")
+            .then(|| read(format!("{rules_dir}/det_a.txt")))
+            .flatten(),
+        en_det_an: (cfg.code == "en")
+            .then(|| read(format!("{rules_dir}/det_an.txt")))
+            .flatten(),
+        de_case_exceptions: (cfg.code == "de")
+            .then(|| read(format!("{res_dir}/case_rule_exceptions.txt")))
+            .flatten(),
+        de_ambiguous_case: (cfg.code == "de")
+            .then(|| read(format!("{res_dir}/ambiguous_case.txt")))
+            .flatten(),
+        de_verb_prefixes: (cfg.code == "de")
+            .then(|| read(format!("{res_dir}/verb_prefixes.txt")))
+            .flatten(),
+        de_verb_stems: (cfg.code == "de")
+            .then(|| read(format!("{res_dir}/verb_stems.txt")))
+            .flatten(),
+    }
+}
+
+/// Build the language's ported LanguageTool 6.8 Java rules using any fetched LT word lists.
+#[must_use]
+pub fn load_java_rules(cfg: &rlt_lang::LangConfig) -> Arc<rlt_core::JavaRules> {
+    let data = load_java_rules_data(cfg);
+    Arc::new(rlt_native::java_rules(cfg, &data))
+}
+
 /// The word lookups of `engine` for the filters that need them (`rlt_core::Lexicon`), with the
 /// language's POS dictionary (`resources/<lang>/pos.dict` and `.info`) for the speller of
 /// `FindSuggestionsFilter` and its spelling artifact (`resources/<lang>/spell.rkyv`) for the

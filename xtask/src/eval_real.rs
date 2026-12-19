@@ -42,6 +42,7 @@ pub enum InputFormat {
 }
 
 /// CLI options for `cargo xtask eval-real`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 pub struct Options {
     /// Language ISO code (`en`, `de`, `es`, …).
@@ -71,6 +72,9 @@ pub struct Options {
     /// Skip loading `resources/<lang>/confusion.rkyv` (L3 statistical layer).
     #[arg(long)]
     pub no_confusion: bool,
+    /// Skip running ported LT 6.8 Java rules (for BEFORE/AFTER ablations).
+    #[arg(long)]
+    pub no_java_rules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +348,9 @@ fn build_checker(
         .with_lexicon(lexicon);
     if let Some(cr) = rlt_cli::oracle_score::load_compound_rule(cfg)? {
         ir = ir.with_compound_rule(cr);
+    }
+    if !opts.no_java_rules {
+        ir = ir.with_java_rules(rlt_cli::oracle_score::load_java_rules(cfg));
     }
 
     let (confusion, confusion_loaded) = if !opts.no_confusion && cfg.sources.confusion {
