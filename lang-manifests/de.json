@@ -58,7 +58,7 @@
     }
   },
   "tagset_values": {
-    "digit_tag": "ZAN",
+    "digit_tag": "",
     "oov_tag": "UNKNOWN",
     "punctuation_tag": "PKT"
   }

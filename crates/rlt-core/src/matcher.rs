@@ -609,23 +609,46 @@ impl IrMatcher {
         // candidate buffers are not reallocated for each attempt.
         let mut bufs = ScanBuffers::new(self.first_reps.len(), self.rules.len());
         let mut sent_idx = SentenceIndex::default();
+        let sentences = sentence_ranges(tokens);
         // A rule can only match a sentence that contains every word it requires, so it is tried
         // only at positions in such sentences: LT skips rules per sentence the same way
         // (`PatternRule.canBeIgnoredFor`), as it matches one sentence at a time. A match starting
         // in one sentence and needing a word of the next is one LT never makes.
-        for sentence in sentence_ranges(tokens) {
+        for sentence in &sentences {
             sent_idx.fill(tokens, &lower, sentence.clone());
             self.sentence_diagnostics(
-                text, tokens, &lower, sentence, &sent_idx, &mut bufs, &mut out,
+                text,
+                tokens,
+                &lower,
+                sentence.clone(),
+                &sent_idx,
+                &mut bufs,
+                &mut out,
             );
         }
-        if let Some(set) = &self.regexp_set {
-            for set_idx in set.matches(text) {
-                self.regexp_rules[self.regexp_set_indices[set_idx]].diagnostics(text, &mut out);
+        if self.regexp_set.is_some() || !self.regexp_fallback_indices.is_empty() {
+            let mut sent_starts: Vec<usize> = if tokens.is_empty() {
+                vec![0]
+            } else {
+                sentences
+                    .iter()
+                    .filter_map(|r| tokens.get(r.start).map(|t| t.span.start))
+                    .collect()
+            };
+            sent_starts.sort_unstable();
+            sent_starts.dedup();
+            if let Some(set) = &self.regexp_set {
+                for set_idx in set.matches(text) {
+                    self.regexp_rules[self.regexp_set_indices[set_idx]].diagnostics(
+                        text,
+                        &sent_starts,
+                        &mut out,
+                    );
+                }
             }
-        }
-        for &rr_idx in &self.regexp_fallback_indices {
-            self.regexp_rules[rr_idx].diagnostics(text, &mut out);
+            for &rr_idx in &self.regexp_fallback_indices {
+                self.regexp_rules[rr_idx].diagnostics(text, &sent_starts, &mut out);
+            }
         }
         // LT runs its Java rules before the XML ones (order 0; XML rules count from 1).
         if let Some(cr) = &self.compound_rule {
@@ -1236,11 +1259,13 @@ impl CompiledSuggestion {
 
 enum CompiledPart {
     Text(String),
-    /// Copy the Nth matched token's surface, apply the optional regex substitution, then `case`.
+    /// Copy the Nth matched token's surface (or fixed `text`), apply the optional regex substitution,
+    /// then `case`.
     Token {
         no: usize,
         case: Case,
         regex: Option<(TextRegex, String)>,
+        text: Option<String>,
     },
     /// The inflected forms of the Nth matched token (see [`CompiledSynth`]); every form is cased
     /// like the matched surface and yields its own suggestion.
@@ -1937,8 +1962,14 @@ fn compile_suggestion(s: &IrSuggestion, synthesis: bool) -> Option<CompiledSugge
                 no,
                 case,
                 transform,
+                text,
             } => {
-                parts.push(compile_token_part(*no, *case, transform.as_ref())?);
+                parts.push(compile_token_part(
+                    *no,
+                    *case,
+                    transform.as_ref(),
+                    text.as_deref(),
+                )?);
             }
             SugPart::Synth {
                 no,
@@ -1967,7 +1998,7 @@ fn compile_suggestion(s: &IrSuggestion, synthesis: bool) -> Option<CompiledSugge
                     // line 232); this matcher always dropped a suggestion that needed `postag_replace`.
                     return None;
                 } else {
-                    parts.push(compile_token_part(*no, *case, transform.as_ref())?);
+                    parts.push(compile_token_part(*no, *case, transform.as_ref(), None)?);
                 }
             }
             SugPart::Skipped { no, following } => parts.push(CompiledPart::Skipped {
@@ -1980,11 +2011,12 @@ fn compile_suggestion(s: &IrSuggestion, synthesis: bool) -> Option<CompiledSugge
     Some(CompiledSuggestion { parts })
 }
 
-/// A copy of the Nth matched token's surface, with its `regexp_replace` compiled.
+/// A copy of the Nth matched token's surface (or fixed `text`), with its `regexp_replace` compiled.
 fn compile_token_part(
     no: usize,
     case: Case,
     transform: Option<&(String, String)>,
+    text: Option<&str>,
 ) -> Option<CompiledPart> {
     let regex = match transform {
         Some((m, r)) => {
@@ -1994,7 +2026,12 @@ fn compile_token_part(
         }
         None => None,
     };
-    Some(CompiledPart::Token { no, case, regex })
+    Some(CompiledPart::Token {
+        no,
+        case,
+        regex,
+        text: text.map(str::to_owned),
+    })
 }
 
 /// A compiled rule-level `<regexp>` rule, matched as a regex over the sentence text.
@@ -2017,7 +2054,7 @@ struct CompiledRegexpRule {
 impl CompiledRegexpRule {
     /// Append a diagnostic for each regex match over `text`.
     /// Each is paired with the rule's [`CompiledRegexpRule::order`].
-    fn diagnostics(&self, text: &str, out: &mut Vec<(usize, Diagnostic)>) {
+    fn diagnostics(&self, text: &str, sent_starts: &[usize], out: &mut Vec<(usize, Diagnostic)>) {
         let caps_list = self.regex.all_captures(text);
         if caps_list.is_empty() {
             return;
@@ -2044,12 +2081,26 @@ impl CompiledRegexpRule {
             if touches(m_end) || touches(m_start) {
                 continue;
             }
+            let start_upper = caps.span(0).is_some_and(|(s, _)| {
+                sent_starts.binary_search(&s).is_ok()
+                    && text
+                        .get(s..)
+                        .and_then(|rest| rest.chars().next())
+                        .is_some_and(char::is_uppercase)
+            });
             let rendered: Vec<Vec<String>> = self
                 .suggestions
                 .iter()
                 .map(|s| {
                     s.as_ref()
                         .and_then(|s| render_regexp_suggestion(s, &caps))
+                        .map(|r| {
+                            if start_upper {
+                                crate::capitalize_first(&r)
+                            } else {
+                                r
+                            }
+                        })
                         .into_iter()
                         .collect()
                 })
@@ -2210,16 +2261,22 @@ fn render_regexp_suggestion(sug: &CompiledSuggestion, caps: &Groups<'_>) -> Opti
     for part in &sug.parts {
         match part {
             CompiledPart::Text(t) => out.push_str(t),
-            CompiledPart::Token { no, case, regex } => {
+            CompiledPart::Token {
+                no,
+                case,
+                regex,
+                text: fixed,
+            } => {
                 // A group that took no part renders as "" (`RegexPatternRule`, v6.8 lines
                 // 169-172); a number past the regex's groups has nothing to render.
                 if *no >= caps.len() {
                     return None;
                 }
                 let surface = caps.get(*no).unwrap_or("");
+                let base = fixed.as_deref().unwrap_or(surface);
                 let transformed = match regex {
-                    Some((re, rep)) => re.replace_all(surface, rep),
-                    None => surface.to_owned(),
+                    Some((re, rep)) => re.replace_all(base, rep),
+                    None => base.to_owned(),
                 };
                 out.push_str(&apply_case(&transformed, *case, surface));
             }
@@ -4802,13 +4859,19 @@ fn render_suggestion(
                     .find(|p| !matches!(p, CompiledPart::Skipped { no: n, .. } if n == no));
                 skip_leading_space = drop_extra_space(&mut out, next);
             }
-            CompiledPart::Token { no, case, regex } => {
+            CompiledPart::Token {
+                no,
+                case,
+                regex,
+                text: fixed,
+            } => {
                 let Some(surface) = captured_surface(*no, text, tokens, captures) else {
                     return Vec::new();
                 };
+                let base = fixed.as_deref().unwrap_or(&surface);
                 let transformed = match regex {
-                    Some((re, rep)) => re.replace_all(&surface, rep),
-                    None => surface.clone(),
+                    Some((re, rep)) => re.replace_all(base, rep),
+                    None => base.to_owned(),
                 };
                 let copy = apply_case(&transformed, *case, &surface);
                 for o in &mut out {
@@ -6803,6 +6866,7 @@ mod tests {
                     no: 1,
                     case: Case::StartUpper,
                     transform: None,
+                    text: None,
                 }],
             }],
             priority: 0,
@@ -7014,6 +7078,7 @@ mod tests {
             no,
             case: Case::Keep,
             transform: None,
+            text: None,
         }
     }
 
@@ -7033,6 +7098,7 @@ mod tests {
                         no: 2,
                         case: Case::Keep,
                         transform: Some(("'".to_owned(), String::new())),
+                        text: None,
                     },
                 ],
             }],
@@ -7395,6 +7461,7 @@ mod tests {
                 no: 1,
                 case: Case::Lower,
                 transform: None,
+                text: None,
             }]),
         )]);
         assert_eq!(check(&converting, "Viele Erfolg"), "viele");
@@ -7888,6 +7955,7 @@ mod tests {
                     no: 1,
                     case: Case::Keep,
                     transform: Some(("s$".to_owned(), String::new())),
+                    text: None,
                 }],
             }],
             priority: 0,
@@ -7929,6 +7997,7 @@ mod tests {
                         no: 1,
                         case: Case::Keep,
                         transform: Some((pattern.to_owned(), replacement.to_owned())),
+                        text: None,
                     }],
                 }],
                 priority: 0,
@@ -7960,6 +8029,7 @@ mod tests {
                         no: 1,
                         case: Case::Keep,
                         transform: None,
+                        text: None,
                     },
                 ],
             }],
@@ -7995,6 +8065,7 @@ mod tests {
                         no,
                         case: Case::Keep,
                         transform: None,
+                        text: None,
                     },
                 ],
             }],
@@ -8031,6 +8102,7 @@ mod tests {
                     no: 2,
                     case: Case::StartUpper,
                     transform: None,
+                    text: None,
                 }],
             }],
             priority: 0,
@@ -8130,6 +8202,7 @@ mod tests {
             no,
             case: Case::Keep,
             transform: None,
+            text: None,
         };
         let skipped = |following| SugPart::Skipped { no: 1, following };
         let space = || SugPart::Text(" ".to_owned());
@@ -8176,6 +8249,7 @@ mod tests {
             no,
             case: Case::Keep,
             transform: None,
+            text: None,
         };
         let text = |t: &str| SugPart::Text(t.to_owned());
         let mut rule = ref_rule(
@@ -8369,6 +8443,7 @@ mod tests {
                     no: 1,
                     case: Case::Keep,
                     transform: None,
+                    text: None,
                 }],
             }],
             priority: 0,
@@ -8502,12 +8577,14 @@ mod tests {
                         no: 1,
                         case: Case::Keep,
                         transform: None,
+                        text: None,
                     },
                     SugPart::Text(" ".to_owned()),
                     SugPart::Token {
                         no: 2,
                         case: Case::Keep,
                         transform: None,
+                        text: None,
                     },
                 ],
             }],
@@ -8631,6 +8708,7 @@ mod tests {
             no,
             case: Case::Keep,
             transform: None,
+            text: None,
         }
     }
 
@@ -9522,5 +9600,107 @@ mod tests {
             parse_simple_tag_match("^V.*$"),
             Some(TagMatch::Prefix(ref p)) if &**p == "V"
         ));
+    }
+
+    #[test]
+    fn regexp_rule_capitalizes_suggestion_at_sentence_start() {
+        let rule = Rule {
+            id: "IN_PUNCTO".to_owned(),
+            pattern: vec![Construct::Regexp {
+                pattern: r"\bin puncto\b".to_owned(),
+                mark: None,
+                case_sensitive: false,
+            }],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Text("in puncto".to_owned())],
+            }],
+            priority: 0,
+        };
+        let matcher = IrMatcher::new(&[rule]);
+        let tok = |text: &str, start: usize, end: usize| Token {
+            text: text.to_owned(),
+            span: Span { start, end },
+            tags: Vec::new(),
+            lemmas: Vec::new(),
+            chunks: None,
+            immunized: false,
+            ignore_spelling: false,
+        };
+        // Sentence 1: match at start, uppercase ("In puncto") -> "In puncto".
+        // Sentence 2: mid-sentence ("und in puncto") -> "in puncto".
+        // Sentence 3: match at start, uppercase ("In puncto") -> "In puncto".
+        let text = "In puncto hier. Und in puncto dort. In puncto ende.";
+        let sent2_start = "In puncto hier. ".len();
+        let sent3_start = "In puncto hier. Und in puncto dort. ".len();
+        let analysis = Analysis {
+            tokens: vec![
+                tok("", 0, 0),
+                tok("In", 0, 2),
+                tok("", sent2_start, sent2_start),
+                tok("Und", sent2_start, sent2_start + 3),
+                tok("", sent3_start, sent3_start),
+                tok("In", sent3_start, sent3_start + 2),
+            ],
+        };
+        let reps: Vec<String> = matcher
+            .grammar_diagnostics(text, &analysis)
+            .into_iter()
+            .flat_map(|d| d.suggestions)
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(reps, ["In puncto", "in puncto", "In puncto"]);
+    }
+
+    #[test]
+    fn match_with_fixed_text_replaces_surface_and_preserves_case() {
+        let koffer = Rule {
+            id: "KOFFER".to_owned(),
+            pattern: vec![
+                Construct::MarkerStart,
+                lit("zumindestens"),
+                Construct::MarkerEnd,
+            ],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Token {
+                    no: 1,
+                    case: Case::Keep,
+                    transform: None,
+                    text: Some("zumindest".to_owned()),
+                }],
+            }],
+            priority: 0,
+        };
+        let preserve = Rule {
+            id: "PRESERVE".to_owned(),
+            pattern: vec![
+                Construct::MarkerStart,
+                lit("heutzutage"),
+                Construct::MarkerEnd,
+            ],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Token {
+                    no: 1,
+                    case: Case::Preserve,
+                    transform: None,
+                    text: Some("hierzulande".to_owned()),
+                }],
+            }],
+            priority: 0,
+        };
+        let matcher = IrMatcher::new(&[koffer, preserve]);
+        assert_eq!(
+            replacements(&matcher, "zumindestens", &plain("zumindestens")),
+            ["zumindest"]
+        );
+        assert_eq!(
+            replacements(&matcher, "Heutzutage", &plain("Heutzutage")),
+            ["Hierzulande"]
+        );
     }
 }

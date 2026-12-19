@@ -18,12 +18,201 @@ use crate::tagger::{Tagger, WordData};
 /// Recursion-depth cap (max constituents) — guards against pathological inputs.
 const MAX_PARTS: usize = 8;
 
+/// Exceptions where an uppercase compound keeps a lowercase head lookup (`GermanTagger.java`).
+const HEAD_LOWER_EXCEPTIONS: &[&str] = &["freie", "freier", "freien", "freies", "freiem"];
+
+/// German separable verb prefixes (`GermanTagger.prefixesSeparableVerbs`, LT 6.8).
+pub(crate) const DE_SEPARABLE_VERB_PREFIXES: &[&str] = &[
+    "gegeneinander",
+    "durcheinander",
+    "nebeneinander",
+    "übereinander",
+    "aufeinander",
+    "auseinander",
+    "beieinander",
+    "aneinander",
+    "ineinander",
+    "zueinander",
+    "gegenüber",
+    "beisammen",
+    "hernieder",
+    "rückwärts",
+    "wiederauf",
+    "wiederein",
+    "wiederher",
+    "zufrieden",
+    "zwangsvor",
+    "entgegen",
+    "hinunter",
+    "abhanden",
+    "aufrecht",
+    "aufwärts",
+    "auswärts",
+    "beiseite",
+    "danieder",
+    "drauflos",
+    "einwärts",
+    "herunter",
+    "hindurch",
+    "verrückt",
+    "vorwärts",
+    "zunichte",
+    "zusammen",
+    "zwangsum",
+    "zwischen",
+    "abseits",
+    "abwärts",
+    "entlang",
+    "hinfort",
+    "ähnlich",
+    "daneben",
+    "general",
+    "herüber",
+    "hierher",
+    "hierhin",
+    "hinüber",
+    "schwarz",
+    "trocken",
+    "überein",
+    "vorlieb",
+    "vorüber",
+    "wichtig",
+    "zurecht",
+    "zuwider",
+    "hinweg",
+    "allein",
+    "besser",
+    "daheim",
+    "doppel",
+    "feinst",
+    "fertig",
+    "herauf",
+    "heraus",
+    "herbei",
+    "hinauf",
+    "hinaus",
+    "hinein",
+    "kaputt",
+    "kennen",
+    "kürzer",
+    "mittag",
+    "nieder",
+    "runter",
+    "sicher",
+    "sitzen",
+    "voraus",
+    "vorbei",
+    "vorweg",
+    "weiter",
+    "wieder",
+    "zugute",
+    "zurück",
+    "zwangs",
+    "abend",
+    "blank",
+    "brust",
+    "dahin",
+    "davon",
+    "drauf",
+    "drein",
+    "durch",
+    "einig",
+    "empor",
+    "grund",
+    "herum",
+    "höher",
+    "klein",
+    "knapp",
+    "krank",
+    "krumm",
+    "kugel",
+    "näher",
+    "neben",
+    "offen",
+    "preis",
+    "rüber",
+    "ruhig",
+    "statt",
+    "still",
+    "übrig",
+    "umher",
+    "unter",
+    "voran",
+    "zweck",
+    "acht",
+    "drei",
+    "fehl",
+    "feil",
+    "fort",
+    "frei",
+    "groß",
+    "hand",
+    "hart",
+    "heim",
+    "hier",
+    "hoch",
+    "klar",
+    "lahm",
+    "miss",
+    "nach",
+    "nahe",
+    "quer",
+    "rauf",
+    "raus",
+    "rein",
+    "rück",
+    "satt",
+    "stoß",
+    "teil",
+    "über",
+    "voll",
+    "wach",
+    "wahr",
+    "warm",
+    "wert",
+    "wohl",
+    "auf",
+    "aus",
+    "bei",
+    "ehe",
+    "ein",
+    "eis",
+    "end",
+    "her",
+    "hin",
+    "los",
+    "maß",
+    "mit",
+    "out",
+    "ran",
+    "rum",
+    "tot",
+    "vor",
+    "weg",
+    "weh",
+    "ab",
+    "an",
+    "da",
+    "um",
+    "zu",
+];
+
+/// Split `word` before its lowercase `head_lower` tail in `word`'s own case.
+fn split_prefix_and_tail<'w>(word: &'w str, head_lower: &str) -> Option<(&'w str, &'w str)> {
+    let head_chars = head_lower.chars().count();
+    let at = word.char_indices().rev().nth(head_chars.checked_sub(1)?)?.0;
+    let (prefix, tail) = word.split_at(at);
+    (!prefix.is_empty() && tail.to_lowercase() == head_lower).then_some((prefix, tail))
+}
+
 /// If out-of-lexicon `word` splits into ≥2 known constituents, return the head constituent's analyses
-/// (tags kept; lemma replaced by the whole compound surface). `None` if it does not split.
+/// filtered and lemmatized as LT's `GermanTagger` does. `None` if it does not split or has no
+/// surviving readings.
 pub(crate) fn analyze_compound(
     word: &str,
     tagger: &Tagger,
     rules: &Compounding,
+    at_first_pos: bool,
 ) -> Option<Vec<WordData>> {
     let (lower, parts) = find_split(word, tagger, rules)?;
     let &(start, end) = if rules.head_is_last {
@@ -32,16 +221,44 @@ pub(crate) fn analyze_compound(
         parts.first()?
     };
     let head = &lower[start..end];
-    let analyses = head_analyses(tagger, head)?;
-    Some(
-        analyses
-            .into_iter()
-            .map(|wd| WordData {
-                lemma: word.to_owned(),
-                tag: wd.tag,
-            })
-            .collect(),
-    )
+    let starts_upper = word.starts_with(char::is_uppercase);
+    let analyses = head_analyses(tagger, head, starts_upper)?;
+    let prefix = if rules.head_is_last {
+        split_prefix_and_tail(word, head).map(|(p, _)| p)
+    } else {
+        None
+    };
+    let first_part = &lower[parts[0].0..parts[0].1];
+    let first_with_link = parts.get(1).map_or(first_part, |&(s, _)| &lower[..s]);
+    let is_sep_prefix = DE_SEPARABLE_VERB_PREFIXES.contains(&first_part)
+        || DE_SEPARABLE_VERB_PREFIXES.contains(&first_with_link);
+
+    let mut out = Vec::with_capacity(analyses.len());
+    for wd in analyses {
+        if wd.tag.starts_with("VER:IMP") {
+            continue;
+        }
+        let lemma = prefix.map_or_else(
+            || word.to_owned(),
+            |p| format!("{p}{}", lowercase_first(&wd.lemma)),
+        );
+        if is_sep_prefix {
+            let tag = if (wd.tag.starts_with("VER:1")
+                || wd.tag.starts_with("VER:2")
+                || wd.tag.starts_with("VER:3"))
+                && (at_first_pos || !starts_upper)
+                && !wd.tag.ends_with("NEB")
+            {
+                format!("{}:NEB", wd.tag)
+            } else {
+                wd.tag
+            };
+            out.push(WordData { lemma, tag });
+        } else if !wd.tag.contains("VER") {
+            out.push(WordData { lemma, tag: wd.tag });
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Tag an out-of-lexicon dash-linked word by its last part, as LT's `GermanTagger` does (v6.8,
@@ -64,17 +281,22 @@ pub(crate) fn analyze_hyphenated(
     let starts_upper = word.starts_with(char::is_uppercase);
     // GermanCompoundTokenizer's last constituent, capitalised when `capitalise` (our compound split
     // stands in for jwordsplitter's strict instance).
-    let last_constituent = |w: &str, capitalise: bool| match find_split(w, tagger, rules) {
-        Some((lower, parts)) => {
-            let &(start, end) = parts.last().unwrap_or(&(0, lower.len()));
-            let last = &lower[start..end];
-            if capitalise {
-                capitalize_first(last)
-            } else {
-                last.to_owned()
-            }
+    let last_constituent = |w: &str, capitalise: bool| {
+        if tagger.is_known_exact(w) {
+            return w.to_owned();
         }
-        None => w.to_owned(),
+        match find_split(w, tagger, rules) {
+            Some((lower, parts)) => {
+                let &(start, end) = parts.last().unwrap_or(&(0, lower.len()));
+                let last = &lower[start..end];
+                if capitalise || w.starts_with(char::is_uppercase) {
+                    capitalize_first(last)
+                } else {
+                    last.to_owned()
+                }
+            }
+            None => w.to_owned(),
+        }
     };
     let matches_uppercase_adjective = |w: &str| {
         tagger
@@ -140,13 +362,7 @@ impl CompoundSplitter {
         let (lower, parts) = find_split(word, &self.tagger, self.rules)?;
         let &(start, end) = parts.last()?;
         let last = &lower[start..end];
-        let at = word
-            .char_indices()
-            .rev()
-            .nth(last.chars().count().checked_sub(1)?)?
-            .0;
-        let (first, tail) = word.split_at(at);
-        (!first.is_empty() && tail.to_lowercase() == last).then_some((first, tail))
+        split_prefix_and_tail(word, last)
     }
 }
 
@@ -186,20 +402,16 @@ fn known_part(tagger: &Tagger, part: &str, cap_buf: &mut String) -> bool {
     cap_buf != part && tagger.is_known_exact(cap_buf)
 }
 
-/// The head constituent's analyses (as-is or capitalized lookup).
-fn head_analyses(tagger: &Tagger, part: &str) -> Option<Vec<WordData>> {
-    let exact = tagger.analyses_exact(part);
-    if !exact.is_empty() {
-        return Some(exact);
-    }
-    let cap = capitalize_first(part);
-    if cap != part {
-        let cap_exact = tagger.analyses_exact(&cap);
-        if !cap_exact.is_empty() {
-            return Some(cap_exact);
-        }
-    }
-    None
+/// The head constituent's analyses, matching `GermanTagger.tag` (lines 5226–5320): capitalized if the
+/// whole compound starts uppercase (except `-freie*` adjectives), exact lowercase otherwise, with no
+/// cross-case fallback.
+fn head_analyses(tagger: &Tagger, part: &str, starts_upper: bool) -> Option<Vec<WordData>> {
+    let exact = if starts_upper && !HEAD_LOWER_EXCEPTIONS.iter().any(|e| part.contains(e)) {
+        tagger.analyses_exact(&capitalize_first(part))
+    } else {
+        tagger.analyses_exact(part)
+    };
+    (!exact.is_empty()).then_some(exact)
 }
 
 struct SplitState {
@@ -256,7 +468,13 @@ fn rec(
     }
 
     let s = &lower[offset..];
-    let mut end = s.len();
+    // At depth 0 the compound needs ≥2 parts, so the first constituent cannot swallow the whole word
+    // (or leave less than `min_part_len` bytes for the tail).
+    let mut end = if depth == 0 {
+        rlt_core::floor_char_boundary(s, s.len().saturating_sub(rules.min_part_len))
+    } else {
+        s.len()
+    };
     while end >= rules.min_part_len {
         let prefix = &s[..end];
         if known_part(tagger, prefix, &mut state.cap_buf) {
@@ -326,13 +544,14 @@ mod tests {
         ]);
         let rules = de_rules();
 
-        // Haustür = Haus + Tür → head Tür (feminine noun); lemma is the whole compound.
-        let h = analyze_compound("Haustür", &tagger, &rules).expect("Haustür splits");
+        // Haustür = Haus + Tür → head Tür (feminine noun); lemma uses prefix + lowercase(head.lemma).
+        let h = analyze_compound("Haustür", &tagger, &rules, true).expect("Haustür splits");
         assert_eq!(h[0].tag, "SUB:NOM:SIN:FEM");
         assert_eq!(h[0].lemma, "Haustür");
 
         // Arbeitszimmer = Arbeit + s + Zimmer → head Zimmer (neuter).
-        let z = analyze_compound("Arbeitszimmer", &tagger, &rules).expect("Arbeitszimmer splits");
+        let z = analyze_compound("Arbeitszimmer", &tagger, &rules, false)
+            .expect("Arbeitszimmer splits");
         assert_eq!(z[0].tag, "SUB:NOM:SIN:NEU");
         assert!(is_compound("Arbeitszimmer", &tagger, &rules));
     }
@@ -341,9 +560,93 @@ mod tests {
     fn rejects_non_compounds() {
         let tagger = tagger_of(&[("Haus", "Haus", "SUB:NOM:SIN:NEU")]);
         let rules = de_rules();
-        assert!(analyze_compound("xyzzyfoo", &tagger, &rules).is_none());
+        assert!(analyze_compound("xyzzyfoo", &tagger, &rules, false).is_none());
         // A single known word is not a compound (needs ≥2 parts).
         assert!(!is_compound("Haus", &tagger, &rules));
+    }
+
+    #[test]
+    fn splits_even_when_whole_word_is_known_lowercase() {
+        let tagger = tagger_of(&[
+            ("sonnenbaden", "sonnenbaden", "VER:INF:NON"),
+            ("Sonne", "Sonne", "SUB:NOM:SIN:FEM"),
+            ("Baden", "Baden", "SUB:NOM:SIN:NEU"),
+            ("fassungslos", "fassungslos", "ADJ:PRD:GRU"),
+            ("Fassung", "Fassung", "SUB:NOM:SIN:FEM"),
+            ("Los", "Los", "SUB:NOM:SIN:NEU"),
+        ]);
+        let rules = de_rules();
+        let sb = analyze_compound("Sonnenbaden", &tagger, &rules, false).expect("splits");
+        assert_eq!(sb[0].tag, "SUB:NOM:SIN:NEU");
+        assert_eq!(sb[0].lemma, "Sonnenbaden");
+
+        let fl = analyze_compound("Fassungslos", &tagger, &rules, false).expect("splits");
+        assert_eq!(fl[0].tag, "SUB:NOM:SIN:NEU");
+        assert_eq!(fl[0].lemma, "Fassungslos");
+    }
+
+    #[test]
+    fn exact_case_head_lookup_and_compound_lemmas() {
+        let tagger = tagger_of(&[
+            ("Regen", "Regen", "SUB:NOM:SIN:MAS"),
+            ("Schirm", "Schirm", "SUB:NOM:SIN:MAS"),
+            ("schirm", "schirmen", "VER:IMP:SIN:SFT"),
+            ("Bund", "Bund", "SUB:NOM:SIN:MAS"),
+            ("Amtes", "Amt", "SUB:GEN:SIN:NEU"),
+            ("zwei", "zwei", "ZAL"),
+            ("farbige", "farbig", "ADJ:AKK:SIN:FEM:GRU:DEF"),
+            ("Wille", "Wille", "SUB:NOM:SIN:MAS"),
+            ("borg", "borgen", "VER:IMP:SIN:SFT"),
+            ("Alkohol", "Alkohol", "SUB:NOM:SIN:MAS"),
+            ("freie", "frei", "ADJ:NOM:PLU:GRU"),
+        ]);
+        let rules = de_rules();
+
+        // Capitalized Regenschirm only queries Schirm (noun), not lowercase schirm (verb).
+        let rs = analyze_compound("Regenschirm", &tagger, &rules, false).expect("splits");
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].tag, "SUB:NOM:SIN:MAS");
+
+        // Capitalized Willenborg with only lowercase borg does not fall back to lowercase.
+        assert!(analyze_compound("Willenborg", &tagger, &rules, false).is_none());
+
+        // Compound lemma uses prefix + lowercase_first(head.lemma).
+        let ba = analyze_compound("Bundesamtes", &tagger, &rules, false).expect("splits");
+        assert_eq!(ba[0].lemma, "Bundesamt");
+        assert_eq!(ba[0].tag, "SUB:GEN:SIN:NEU");
+
+        let zf = analyze_compound("zweifarbige", &tagger, &rules, false).expect("splits");
+        assert_eq!(zf[0].lemma, "zweifarbig");
+
+        // -freie exception keeps lowercase adjective lookup even when compound is capitalized.
+        let af = analyze_compound("Alkoholfreie", &tagger, &rules, false).expect("splits");
+        assert_eq!(af[0].lemma, "Alkoholfrei");
+        assert_eq!(af[0].tag, "ADJ:NOM:PLU:GRU");
+    }
+
+    #[test]
+    fn compound_verb_filtering_respects_separable_prefixes() {
+        let tagger = tagger_of(&[
+            ("Zukunft", "Zukunft", "SUB:NOM:SIN:FEM"),
+            ("weisende", "weisend", "PA1:NOM:PLU:FEM:GRU:SOL:VER"),
+            ("weisende", "weisend", "ADJ:NOM:PLU:FEM"),
+            ("vorbei", "vorbei", "ADV:TMP"),
+            ("kommt", "kommen", "VER:3:SIN:PRÄ:NON"),
+            ("kommt", "kommen", "VER:IMP:PLU:NON"),
+        ]);
+        let rules = de_rules();
+
+        // Non-separable first part drops all readings containing `VER`.
+        let zw = analyze_compound("zukunftsweisende", &tagger, &rules, false).expect("splits");
+        assert_eq!(zw.len(), 1);
+        assert_eq!(zw[0].tag, "ADJ:NOM:PLU:FEM");
+        assert_eq!(zw[0].lemma, "zukunftsweisend");
+
+        // Separable first part drops VER:IMP and appends `:NEB` to lowercase finite verbs.
+        let vk = analyze_compound("vorbeikommt", &tagger, &rules, false).expect("splits");
+        assert_eq!(vk.len(), 1);
+        assert_eq!(vk[0].tag, "VER:3:SIN:PRÄ:NON:NEB");
+        assert_eq!(vk[0].lemma, "vorbeikommen");
     }
 
     /// Tags and lemmas of `analyze_hyphenated`, or `None`.
@@ -361,6 +664,9 @@ mod tests {
             ("laufen", "laufen", "VER:INF:NON"),
             ("rot", "rot", "ADJ:PRD:GRU"),
             ("Rot", "Rot", "SUB:NOM:SIN:NEU"),
+            ("Aufgabe", "Aufgabe", "SUB:NOM:SIN:FEM"),
+            ("auf", "auf", "APPR"),
+            ("Gabe", "Gabe", "SUB:NOM:SIN:FEM"),
         ]);
         let pair = |t: &str, l: &str| (t.to_owned(), l.to_owned());
         // The stem keeps its dash, so the noun lemma keeps its case (addStem).
@@ -372,6 +678,11 @@ mod tests {
         assert_eq!(
             hyphenated("Test-Haustür", &tagger),
             Some(vec![pair("SUB:NOM:SIN:FEM", "Test-Haustür")])
+        );
+        // Leading-dash exact-known nouns (`-Aufgabe`) stay whole rather than splitting into parts.
+        assert_eq!(
+            hyphenated("-Aufgabe", &tagger),
+            Some(vec![pair("SUB:NOM:SIN:FEM", "-Aufgabe")])
         );
         // A last part read first as a verb is not used; nothing else is known.
         assert_eq!(hyphenated("Hin-laufen", &tagger), None);

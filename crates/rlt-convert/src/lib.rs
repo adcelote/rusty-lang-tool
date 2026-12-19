@@ -968,6 +968,11 @@ fn lower_suggestion(s: &rules::SuggestionElementType, rule_suppress: bool) -> Su
                     no: m.no,
                     case,
                     transform,
+                    text: m
+                        .text
+                        .as_ref()
+                        .map(|t| t.0.trim().to_owned())
+                        .filter(|t| !t.is_empty()),
                 },
             });
             if matches!(m.include_skipped, pattern::IncludeSelectorType::All) {
@@ -1002,6 +1007,7 @@ fn push_text(parts: &mut Vec<SugPart>, text: &str) {
                         no,
                         case: Case::Keep,
                         transform: None,
+                        text: None,
                     });
                 }
                 // `\\` → literal backslash; any other escape → keep the next char literally.
@@ -2028,6 +2034,32 @@ mod tests {
             ),
             "{:?}",
             r2.suggestions[1].parts
+        );
+    }
+
+    #[test]
+    fn match_with_fixed_text_lowers_to_token_text() {
+        use super::{Case, SugPart};
+        let fixed = lower_rules(
+            "fixed",
+            r#"<rule id="FIXED" name="fixed">
+                 <pattern><marker><token>zumindestens</token></marker></pattern>
+                 <message>Meinten Sie <suggestion><match no="1">zumindest</match></suggestion>?</message>
+                 <example correction="zumindest"><marker>zumindestens</marker></example>
+               </rule>"#,
+        );
+        assert!(
+            matches!(
+                fixed[0].suggestions[0].parts.as_slice(),
+                [SugPart::Token {
+                    no: 1,
+                    case: Case::Keep,
+                    transform: None,
+                    text: Some(t),
+                }] if t == "zumindest"
+            ),
+            "{:?}",
+            fixed[0].suggestions[0].parts
         );
     }
 

@@ -79,6 +79,10 @@ pub enum SugPart {
         case: Case,
         /// `(regexp_match, regexp_replace)` applied to the copied surface before `case`, if any.
         transform: Option<(String, String)>,
+        /// Fixed replacement text from `<match no="N">text</match>` (without `postag`): replaces
+        /// the matched token's surface while still taking case (e.g. `case_conversion="preserve"`)
+        /// from token `no` (LT `MatchState.java`).
+        text: Option<String>,
     },
     /// `<match no="N" postag="…">`: inflected forms generated from the lemma(s) of the Nth matched
     /// token (or from `lemma`) and a target POS tag, by the language's synthesizer.
