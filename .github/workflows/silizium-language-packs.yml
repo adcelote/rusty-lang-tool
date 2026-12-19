@@ -74,7 +74,7 @@ jobs:
           git fetch --depth 1 origin master
           git checkout master
           WEEK=$(node scripts/ci/woche.mjs)
-          git fetch --depth 1 origin "$WEEK"
+          git fetch --depth 1 origin "+refs/heads/${WEEK}:refs/remotes/origin/${WEEK}"
           git checkout -B "$WEEK" "origin/$WEEK"
           echo "WEEK=$WEEK" >> "$GITHUB_ENV"
 
