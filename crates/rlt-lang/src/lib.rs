@@ -510,7 +510,7 @@ impl LangConfig {
     pub fn disambig_path(&self) -> String {
         format!("resources/{}/disambig.rkyv", self.code)
     }
-    /// The spelling artifact of `rlt-spell` (`cargo xtask build-spell`; en and de).
+    /// The spelling artifact of `rlt-spell` (`cargo xtask build-spell`; en, de, and es).
     #[must_use]
     pub fn spell_path(&self) -> String {
         format!("resources/{}/spell.rkyv", self.code)

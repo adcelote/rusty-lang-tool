@@ -358,8 +358,23 @@ impl Engine for NativeEngine {
                 add_chunk_tags(chunker, text, range.clone(), &mut sentence);
             }
             // SENT_END marks the sentence's final token — 331 grammar rules anchor on it.
+            // In LT, `JLanguageTool` sets `SENT_END` before disambiguation adds the language's
+            // punctuation class tag (`PKT`, `PCT`, `_PUNCT`), so on a sentence-final punctuation
+            // token `SENT_END` precedes `punctuation_tag` (`[SENT_END, PKT]` in de, `[., SENT_END,
+            // PCT]` in en). Reading 0 matters for LT's `scope="next"` exception check at
+            // `prevSkipNext == 0` (e.g. DE `KONJUNKTION_DASS_DAS[1]`).
             if let Some(last) = sentence.last_mut() {
-                push_unique(&mut last.tags, self.tagset.sent_end);
+                if !self.tagset.punctuation_tag.is_empty()
+                    && !last.tags.iter().any(|t| t == self.tagset.sent_end)
+                    && let Some(pos) = last
+                        .tags
+                        .iter()
+                        .position(|t| t == self.tagset.punctuation_tag)
+                {
+                    last.tags.insert(pos, self.tagset.sent_end.to_owned());
+                } else {
+                    push_unique(&mut last.tags, self.tagset.sent_end);
+                }
             }
             // Disambiguation runs per sentence (LT's rules don't cross boundaries; the sentinels
             // bound them), narrowing/fixing tags before the L2 matcher sees them.
@@ -501,7 +516,6 @@ fn push_structural_tags(token: &mut Token, tagset: &TagSet) {
         return;
     }
     if !text.is_empty() && text.chars().all(|c| tagset.punctuation_chars.contains(&c)) {
-        push_unique(&mut token.tags, tagset.punctuation_tag);
         if let Some((_, class)) = tagset
             .punctuation_classes
             .iter()
@@ -509,6 +523,7 @@ fn push_structural_tags(token: &mut Token, tagset: &TagSet) {
         {
             push_unique(&mut token.tags, class);
         }
+        push_unique(&mut token.tags, tagset.punctuation_tag);
         return;
     }
     if token.tags.is_empty() {
@@ -1231,7 +1246,8 @@ mod tests {
                 tag: "NN".to_owned(),
             }],
         );
-        let tagger = Tagger::from_bytes(&build_artifact(&words).unwrap()).unwrap();
+        let tagger_bytes = build_artifact(&words).unwrap();
+        let tagger = Tagger::from_bytes(&tagger_bytes).unwrap();
 
         let engine = NativeEngine::new(segmenter, tagger);
         let analysis = engine.analyze("The cat.");
@@ -1246,9 +1262,13 @@ mod tests {
                 ("", vec!["SENT_START"]), // zero-width sentence-start sentinel
                 ("The", vec!["DT"]),      // lower-case fallback resolves the sentence-initial cap
                 ("cat", vec!["NN"]),
-                (".", vec!["PCT", ".", "SENT_END"]), // structural: punctuation class + sentence-final
+                (".", vec![".", "SENT_END", "PCT"]), // structural: literal class, sentence-final, PCT
             ]
         );
         assert!(engine.is_known("The") && !engine.is_known("zzz"));
+
+        let de_engine = NativeEngine::from_bytes(&rlt_lang::DE, &xml, &tagger_bytes).unwrap();
+        let de_analysis = de_engine.analyze("cat.");
+        assert_eq!(de_analysis.tokens.last().unwrap().tags, ["SENT_END", "PKT"]);
     }
 }

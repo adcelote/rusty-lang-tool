@@ -103,3 +103,13 @@ fn de_words_agree_with_languagetool() {
 fn de_phrases_agree_with_languagetool() {
     phrases("de");
 }
+
+#[test]
+fn es_words_agree_with_languagetool() {
+    words("es");
+}
+
+#[test]
+fn es_phrases_agree_with_languagetool() {
+    phrases("es");
+}

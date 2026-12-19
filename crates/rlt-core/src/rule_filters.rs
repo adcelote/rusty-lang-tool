@@ -301,9 +301,13 @@ fn resolve_arg<'a>(raw: &'a str, tokens: &'a [Token], lasts: &[Option<usize>]) -
 /// into the matched slice `pat_toks`, returning the 0-based index.
 fn resolve_position(spec: &str, pat_toks: &[Token], span: Span) -> Option<usize> {
     let pos_1_based: isize = if let Some(offset_str) = spec.strip_prefix("marker") {
+        let is_sent_start = |t: &Token| {
+            t.tags.iter().any(|tag| tag == "SENT_START")
+                || (t.text.is_empty() && t.span.start == t.span.end)
+        };
         let i = pat_toks
             .iter()
-            .position(|t| t.span.start >= span.start)
+            .position(|t| !is_sent_start(t) && t.span.start >= span.start)
             .unwrap_or(pat_toks.len());
         let base = isize::try_from(i).ok()? + 1;
         if offset_str.is_empty() {
@@ -1886,5 +1890,22 @@ mod tests {
             }
             PostVerdict::Reject => panic!("expected prioritized Falces before faltas"),
         }
+    }
+
+    #[test]
+    fn resolve_position_marker_skips_sent_start() {
+        let pat_toks = vec![
+            sent_start(0),
+            tok("Faltes", 0, &["VMSP2S0"], &["faltar"]),
+            tok("que", 7, &["CS"], &["que"]),
+        ];
+        assert_eq!(
+            resolve_position("marker", &pat_toks, Span { start: 0, end: 6 }),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_position("marker+1", &pat_toks, Span { start: 0, end: 6 }),
+            Some(2)
+        );
     }
 }
