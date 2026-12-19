@@ -162,6 +162,10 @@ pub struct IrMatcher {
     /// The language's rule for compounds written apart (`DE_COMPOUNDS`, `EN_COMPOUNDS`,
     /// `ES_COMPOUNDS`), if attached.
     compound_rule: Option<Arc<compound_rule::CompoundRule>>,
+    /// LanguageTool Java rules (`UPPERCASE_SENTENCE_START`, `WordRepeat`, `CommaWhitespace`,
+    /// `DoublePunctuation`, `UnpairedBrackets`/`Quotes`, `SimpleReplaceRule`, `EN_A_VS_AN`,
+    /// `ES_QUESTION_MARK`, and German core rules), if attached.
+    java_rules: Option<Arc<crate::JavaRules>>,
 }
 
 #[derive(Default)]
@@ -533,6 +537,7 @@ impl IrMatcher {
             clock: None,
             lexicon: None,
             compound_rule: None,
+            java_rules: None,
         }
     }
 
@@ -549,6 +554,13 @@ impl IrMatcher {
     #[must_use]
     pub fn with_compound_rule(mut self, rule: Arc<compound_rule::CompoundRule>) -> Self {
         self.compound_rule = Some(rule);
+        self
+    }
+
+    /// Also run the language's ported LanguageTool 6.8 Java rules (order 0, before XML rules).
+    #[must_use]
+    pub fn with_java_rules(mut self, rules: Arc<crate::JavaRules>) -> Self {
+        self.java_rules = Some(rules);
         self
     }
 
@@ -659,6 +671,18 @@ impl IrMatcher {
                 cr.diagnostics(text, tokens, self.lexicon.as_ref())
                     .into_iter()
                     .map(|d| (0, d)),
+            );
+        }
+        if let Some(jr) = &self.java_rules {
+            out.extend(
+                jr.diagnostics(
+                    text,
+                    tokens,
+                    self.lexicon.as_ref(),
+                    self.synthesizer.as_ref(),
+                )
+                .into_iter()
+                .map(|d| (0, d)),
             );
         }
         // LT runs one rule after another and then sorts the matches by start position only
@@ -1230,7 +1254,7 @@ impl<'t> SentenceIndex<'t> {
 /// The token ranges of `tokens`' sentences: each starts at a zero-width token (the engine's
 /// sentence-start sentinel, which opens every sentence) and runs to the next one. Without such
 /// tokens the whole text is one range.
-fn sentence_ranges(tokens: &[Token]) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn sentence_ranges(tokens: &[Token]) -> Vec<std::ops::Range<usize>> {
     let mut starts: Vec<usize> = tokens
         .iter()
         .enumerate()

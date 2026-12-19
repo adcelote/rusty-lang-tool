@@ -1,0 +1,388 @@
+//! Ports of LanguageTool 6.8 Java rules for English, German, and Spanish.
+//!
+//! All rules here run without filesystem access (external LGPL-2.1 word lists are supplied via
+//! [`JavaRulesData`] at runtime, matching `CompoundRule`), so `rlt-wasm` and `rlt-core` stay
+//! strictly free of `std::fs` and committed LGPL data.
+
+mod common;
+mod de;
+mod en;
+mod es;
+
+use std::sync::Arc;
+
+use crate::{Diagnostic, Lexicon, Source, Span, Suggestion, Synthesizer, Token};
+
+/// Optional runtime word lists backing data-driven LT Java rules (never committed to git).
+#[derive(Debug, Clone, Default)]
+pub struct JavaRulesData {
+    /// Contents of `rules/<lang>/replace.txt` (plus optional variant file concatenated).
+    pub replace_rules: Option<String>,
+    /// Contents of `rules/en/det_a.txt` (for `EN_A_VS_AN`).
+    pub en_det_a: Option<String>,
+    /// Contents of `rules/en/det_an.txt` (for `EN_A_VS_AN`).
+    pub en_det_an: Option<String>,
+    /// Contents of `resource/de/case_rule_exceptions.txt` (for `DE_CASE`).
+    pub de_case_exceptions: Option<String>,
+    /// Contents of `resource/de/ambiguous_case.txt` (for `DE_CASE`).
+    pub de_ambiguous_case: Option<String>,
+    /// Contents of `resource/de/verb_prefixes.txt` (for `DE_VERBAGREEMENT`).
+    pub de_verb_prefixes: Option<String>,
+    /// Contents of `resource/de/verb_stems.txt` (for `DE_VERBAGREEMENT` / `DE_CASE`).
+    pub de_verb_stems: Option<String>,
+}
+
+/// Callback returning LT's rule priority for `(rule_id, category)`.
+pub type PriorityFn = Arc<dyn Fn(&str, &str) -> i32 + Send + Sync>;
+
+/// Compiled set of LanguageTool 6.8 Java rules for a single language (`de`, `en`, or `es`).
+pub struct JavaRules {
+    lang: String,
+    priority: PriorityFn,
+    simple_replace: Option<common::SimpleReplaceData>,
+    en_avs_an: Option<en::AvsAnData>,
+    de_data: de::DeRuleData,
+}
+
+impl std::fmt::Debug for JavaRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JavaRules")
+            .field("lang", &self.lang)
+            .field("has_simple_replace", &self.simple_replace.is_some())
+            .field("has_en_avs_an", &self.en_avs_an.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl JavaRules {
+    /// Build the Java ruleset for `lang` (`"en"`, `"de"`, `"es"`), using `data` for rules backed
+    /// by external LT word lists and `priority` to look up LT rule priorities.
+    #[must_use]
+    pub fn new(lang: &str, data: &JavaRulesData, priority: PriorityFn) -> Self {
+        let simple_replace = data
+            .replace_rules
+            .as_deref()
+            .and_then(|raw| common::SimpleReplaceData::parse(lang, raw));
+        let en_avs_an = if lang == "en" {
+            match (data.en_det_a.as_deref(), data.en_det_an.as_deref()) {
+                (Some(a), Some(an)) => Some(en::AvsAnData::parse(a, an)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let de_data = if lang == "de" {
+            de::DeRuleData::parse(data)
+        } else {
+            de::DeRuleData::default()
+        };
+        Self {
+            lang: lang.to_owned(),
+            priority,
+            simple_replace,
+            en_avs_an,
+            de_data,
+        }
+    }
+
+    /// Build a Java ruleset containing only the zero-data rules (no external word lists needed).
+    #[must_use]
+    pub fn zero_data(lang: &str, priority: PriorityFn) -> Self {
+        Self::new(lang, &JavaRulesData::default(), priority)
+    }
+
+    /// Language code this ruleset was built for.
+    #[must_use]
+    pub fn lang(&self) -> &str {
+        &self.lang
+    }
+
+    /// Run all enabled Java rules over `text` and its analyzed `tokens`.
+    pub(crate) fn diagnostics(
+        &self,
+        text: &str,
+        tokens: &[Token],
+        lexicon: Option<&Arc<dyn Lexicon>>,
+        synthesizer: Option<&Arc<dyn Synthesizer>>,
+    ) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        let sentences = crate::matcher::sentence_ranges(tokens);
+        if sentences.is_empty() {
+            return out;
+        }
+        let ctx = RuleCtx {
+            lang: &self.lang,
+            text,
+            tokens,
+            sentences: &sentences,
+            lexicon: lexicon.map(Arc::as_ref),
+            synthesizer: synthesizer.map(Arc::as_ref),
+            priority: self.priority.as_ref(),
+        };
+
+        // Shared Paket C rules
+        common::uppercase_sentence_start(&ctx, &mut out);
+        common::word_repeat(&ctx, &mut out);
+        common::comma_whitespace(&ctx, &mut out);
+        common::double_punctuation(&ctx, &mut out);
+        common::unpaired_brackets(&ctx, &mut out);
+        common::unpaired_quotes(&ctx, &mut out);
+        if let Some(sr) = &self.simple_replace {
+            common::simple_replace(&ctx, sr, &mut out);
+        }
+
+        match self.lang.as_str() {
+            "en" => {
+                if let Some(data) = &self.en_avs_an {
+                    en::a_vs_an(&ctx, data, &mut out);
+                }
+            }
+            "es" => {
+                es::question_mark(&ctx, &mut out);
+            }
+            "de" => {
+                de::agreement(&ctx, &self.de_data, &mut out);
+                de::verb_agreement(&ctx, &self.de_data, &mut out);
+                de::case_rule(&ctx, &self.de_data, &mut out);
+            }
+            _ => {}
+        }
+
+        out
+    }
+}
+
+pub(crate) struct RuleCtx<'a> {
+    pub lang: &'a str,
+    pub text: &'a str,
+    pub tokens: &'a [Token],
+    pub sentences: &'a [std::ops::Range<usize>],
+    pub lexicon: Option<&'a dyn Lexicon>,
+    pub synthesizer: Option<&'a dyn Synthesizer>,
+    pub priority: &'a (dyn Fn(&str, &str) -> i32 + Send + Sync),
+}
+
+impl RuleCtx<'_> {
+    pub(crate) fn push(
+        &self,
+        out: &mut Vec<Diagnostic>,
+        span: Span,
+        code: &str,
+        category: &str,
+        message: impl Into<String>,
+        suggestions: Vec<String>,
+    ) {
+        let priority = (self.priority)(code, category);
+        out.push(Diagnostic {
+            span,
+            code: code.to_owned(),
+            message: message.into(),
+            suggestions: suggestions
+                .into_iter()
+                .map(|replacement| Suggestion { replacement })
+                .collect(),
+            source: Source::Grammar,
+            priority,
+        });
+    }
+}
+
+/// True when `tok` is LT's synthetic zero-width `SENT_START` token.
+pub(crate) fn is_sent_start(tok: &Token) -> bool {
+    tok.text.is_empty() && tok.span.start == tok.span.end
+}
+
+/// True when there is at least one character of gap between `prev` and `cur` in `text`.
+pub(crate) fn has_ws_before(sentence: &[Token], idx: usize) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let prev = &sentence[idx - 1];
+    if is_sent_start(prev) {
+        return false;
+    }
+    sentence[idx].span.start > prev.span.end
+}
+
+/// True when `tok` has POS tag `tag`.
+pub(crate) fn has_tag(tok: &Token, tag: &str) -> bool {
+    tok.tags.iter().any(|t| t == tag)
+}
+
+/// True when `tok` has any POS tag starting with `prefix`.
+pub(crate) fn has_tag_prefix(tok: &Token, prefix: &str) -> bool {
+    tok.tags.iter().any(|t| t.starts_with(prefix))
+}
+
+/// Check if a token looks like a URL or e-mail address (LT `WordTokenizer.isUrl`/`isEMail`).
+pub(crate) fn is_url_or_email(s: &str) -> bool {
+    let lower: String = crate::fold_case(s).collect();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+        || lower.starts_with("ftp://")
+    {
+        return true;
+    }
+    if let Some((local, domain)) = s.split_once('@')
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn tok(text: &str, start: usize, tags: &[&str], lemmas: &[&str]) -> Token {
+        Token {
+            text: text.to_owned(),
+            span: Span {
+                start,
+                end: start + text.len(),
+            },
+            tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+            lemmas: lemmas.iter().map(|s| (*s).to_owned()).collect(),
+            chunks: None,
+            immunized: false,
+            ignore_spelling: false,
+        }
+    }
+
+    fn sent_start(at: usize) -> Token {
+        Token {
+            text: String::new(),
+            span: Span { start: at, end: at },
+            tags: vec!["SENT_START".to_owned()],
+            lemmas: Vec::new(),
+            chunks: None,
+            immunized: false,
+            ignore_spelling: false,
+        }
+    }
+
+    fn rules(lang: &str, data: &JavaRulesData) -> JavaRules {
+        JavaRules::new(lang, data, Arc::new(|_, _| 0))
+    }
+
+    #[test]
+    fn en_uppercase_repeat_comma_avsan_and_unpaired() {
+        let jr = rules(
+            "en",
+            &JavaRulesData {
+                en_det_a: Some("university\nEuropean\n".to_owned()),
+                en_det_an: Some("hour\nhonest\n".to_owned()),
+                replace_rules: Some("bussiness=business\n".to_owned()),
+                ..JavaRulesData::default()
+            },
+        );
+        let text = "this is is a hour , at an university in (bussiness.";
+        let tokens = vec![
+            sent_start(0),
+            tok("this", 0, &["DT"], &["this"]),
+            tok("is", 5, &["VBZ"], &["be"]),
+            tok("is", 8, &["VBZ"], &["be"]),
+            tok("a", 11, &["DT"], &["a"]),
+            tok("hour", 13, &["NN"], &["hour"]),
+            tok(",", 18, &[","], &[","]),
+            tok("at", 20, &["IN"], &["at"]),
+            tok("an", 23, &["DT"], &["a"]),
+            tok("university", 26, &["NN"], &["university"]),
+            tok("in", 37, &["IN"], &["in"]),
+            tok("(", 40, &["("], &["("]),
+            tok("bussiness", 41, &["NN"], &["bussiness"]),
+            tok(".", 50, &["."], &["."]),
+        ];
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        for expected in [
+            "UPPERCASE_SENTENCE_START",
+            "ENGLISH_WORD_REPEAT_RULE",
+            "EN_A_VS_AN",
+            "COMMA_PARENTHESIS_WHITESPACE",
+            "EN_UNPAIRED_BRACKETS",
+            "EN_SIMPLE_REPLACE_BUSSINESS",
+        ] {
+            assert!(codes.contains(&expected), "missing {expected} in {codes:?}");
+        }
+    }
+
+    #[test]
+    fn es_question_mark_after_comma_and_start() {
+        let jr = rules("es", &JavaRulesData::default());
+        let text = "Llegamos tarde, no?";
+        let tokens = vec![
+            sent_start(0),
+            tok("Llegamos", 0, &["VMIP1P0"], &["llegar"]),
+            tok("tarde", 9, &["RG"], &["tarde"]),
+            tok(",", 14, &["Fc"], &[","]),
+            tok("no", 16, &["RN"], &["no"]),
+            tok("?", 18, &["Fit"], &["?"]),
+        ];
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let q = diags
+            .iter()
+            .find(|d| d.code == "ES_QUESTION_MARK")
+            .expect("expected ES_QUESTION_MARK");
+        assert_eq!(q.suggestions[0].replacement, "¿no");
+    }
+
+    #[test]
+    fn de_agreement_verbagreement_and_nested_quotes() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "Er bist mein kleiner Haus »test ›a«.";
+        let tokens = vec![
+            sent_start(0),
+            tok("Er", 0, &["PRO:PER:3:SIN:NOM:MAS"], &["er"]),
+            tok("bist", 3, &["VER:AUX:2:SIN:PRÄ"], &["sein"]),
+            tok("mein", 8, &["PRO:POS:NOM:SIN:MAS"], &["mein"]),
+            tok("kleiner", 13, &["ADJ:NOM:SIN:MAS:GRU:IND"], &["klein"]),
+            tok("Haus", 21, &["SUB:NOM:SIN:NEU"], &["Haus"]),
+            tok("»", 26, &["PKT"], &["»"]),
+            tok("test", 27, &["UNKNOWN"], &["test"]),
+            tok("›", 32, &["PKT"], &["›"]),
+            tok("a", 33, &["UNKNOWN"], &["a"]),
+            tok("«", 34, &["PKT"], &["«"]),
+            tok(".", 35, &["PKT"], &["."]),
+        ];
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"DE_VERBAGREEMENT"), "{codes:?}");
+        assert!(codes.contains(&"DE_AGREEMENT"), "{codes:?}");
+        assert!(codes.contains(&"DE_UNPAIRED_QUOTES"), "{codes:?}");
+    }
+
+    #[test]
+    fn de_expletive_es_and_abbrev_dot_do_not_false_positive() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "Es sind Kinder. z. B. wenn man sagen kann.";
+        let tokens = vec![
+            sent_start(0),
+            tok("Es", 0, &["PRO:PER:3:SIN:NOM:NEU"], &["es"]),
+            tok("sind", 3, &["VER:AUX:3:PLU:PRÄ"], &["sein"]),
+            tok("Kinder", 8, &["SUB:NOM:PLU:NEU"], &["Kind"]),
+            tok(".", 14, &["PKT"], &["."]),
+            sent_start(16),
+            tok("z", 16, &["ABK"], &["z"]),
+            tok(".", 17, &["PKT"], &["."]),
+            sent_start(19),
+            tok("B", 19, &["ABK"], &["B"]),
+            tok(".", 20, &["PKT"], &["."]),
+            sent_start(22),
+            tok("wenn", 22, &["KON:UNT"], &["wenn"]),
+            tok("man", 27, &["PRO:IND:NOM:SIN:ALG"], &["man"]),
+            tok("sagen", 31, &["VER:INF:NON"], &["sagen"]),
+            tok("kann", 37, &["VER:MOD:3:SIN:PRÄ"], &["können"]),
+            tok(".", 41, &["PKT"], &["."]),
+        ];
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    }
+}

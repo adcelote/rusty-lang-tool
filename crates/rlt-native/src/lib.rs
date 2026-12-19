@@ -539,6 +539,23 @@ pub fn compound_rule(
         .map_err(NativeError::CompoundRule)
 }
 
+/// Build the language's ported LanguageTool 6.8 Java rules (`UPPERCASE_SENTENCE_START`,
+/// `WordRepeat`, `CommaWhitespace`, `DoublePunctuation`, `UnpairedBrackets`/`Quotes`,
+/// `SimpleReplaceRule`, `EN_A_VS_AN`, `ES_QUESTION_MARK`, and German `DE_AGREEMENT` /
+/// `DE_VERBAGREEMENT` / `DE_CASE`) using LT's rule priority table.
+#[must_use]
+pub fn java_rules(
+    cfg: &rlt_lang::LangConfig,
+    data: &rlt_core::JavaRulesData,
+) -> rlt_core::JavaRules {
+    let lang = cfg.code;
+    rlt_core::JavaRules::new(
+        lang,
+        data,
+        Arc::new(move |id, category| rlt_lang::rule_priority(lang, id, category)),
+    )
+}
+
 /// LT's en-US tagger as single-word lookups, from the English tagger artifact (`tagger.rkyv`), for
 /// the disambiguation filter `IsEnglishWordFilter` of other languages.
 ///

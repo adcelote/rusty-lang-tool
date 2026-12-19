@@ -123,6 +123,10 @@ impl LanguageChecker {
                     matcher = matcher.with_compound_rule(Arc::new(rule));
                 }
             }
+            matcher = matcher.with_java_rules(Arc::new(rlt_native::java_rules(
+                cfg,
+                &rlt_core::JavaRulesData::default(),
+            )));
             let confusion = if bytes.confusion.is_empty() {
                 ConfusionChecker::empty()
             } else {

@@ -1,0 +1,165 @@
+//! English LanguageTool 6.8 Java rules (`EN_A_VS_AN`).
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::{RuleCtx, has_tag, has_ws_before, is_sent_start};
+use crate::Diagnostic;
+use crate::string_tools::{is_all_uppercase, is_mixed_case};
+
+static CLEANUP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^αa-zA-Z0-9.;,:']").expect("valid"));
+static DELIM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[-"“'‘()\[\]]+"#).expect("valid"));
+static DASH_QUOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-']").expect("valid"));
+static AN_PREFIXES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(unidentif|uni[mn])[a-z]+$").expect("valid"));
+static AN_EXCEPTION_PREFIXES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(eu|one|uni|u[rst][aeiou])[a-z]*$").expect("valid"));
+
+/// Parsed `rules/en/det_a.txt` and `rules/en/det_an.txt` word lists for `EN_A_VS_AN`.
+#[derive(Debug, Clone)]
+pub(crate) struct AvsAnData {
+    words_a: HashSet<String>,
+    words_an: HashSet<String>,
+}
+
+fn parse_list(raw: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(cs) = line.strip_prefix('*') {
+            set.insert(cs.trim().to_owned());
+        } else {
+            set.insert(line.to_lowercase());
+        }
+    }
+    set
+}
+
+impl AvsAnData {
+    pub(crate) fn parse(det_a: &str, det_an: &str) -> Self {
+        Self {
+            words_a: parse_list(det_a),
+            words_an: parse_list(det_an),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Det {
+    A,
+    An,
+    AOrAn,
+    Unknown,
+}
+
+fn is_vowel(c: char) -> bool {
+    matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'A' | 'E' | 'I' | 'O' | 'U')
+}
+
+fn correct_determiner(token: &str, ws_before: bool, data: &AvsAnData) -> Det {
+    let mut parts_iter = DASH_QUOTE_RE.split(token).filter(|p| !p.is_empty());
+    let mut word = token.to_owned();
+    if let Some(first) = parts_iter.next()
+        && !first.eq_ignore_ascii_case("a")
+    {
+        first.clone_into(&mut word);
+    }
+    if ws_before || word != "-" {
+        word = CLEANUP_RE.replace_all(&word, "").into_owned();
+        if word.is_empty() {
+            return Det::Unknown;
+        }
+    }
+    let lower = word.to_lowercase();
+    let mut det = Det::Unknown;
+    if data.words_a.contains(&lower) || data.words_a.contains(&word) {
+        det = Det::A;
+    }
+    if data.words_an.contains(&lower) || data.words_an.contains(&word) {
+        det = if det == Det::A { Det::AOrAn } else { Det::An };
+    }
+    if det == Det::Unknown {
+        if is_all_uppercase(&word) || is_mixed_case(&word) {
+            return Det::Unknown;
+        }
+        let first = word.chars().next().unwrap_or(' ');
+        if AN_PREFIXES_RE.is_match(&word)
+            || (is_vowel(first) && !AN_EXCEPTION_PREFIXES_RE.is_match(token))
+        {
+            det = Det::An;
+        } else {
+            det = Det::A;
+        }
+    }
+    det
+}
+
+/// LT 6.8 `AvsAnRule` (`EN_A_VS_AN`).
+pub(crate) fn a_vs_an(ctx: &RuleCtx<'_>, data: &AvsAnData, out: &mut Vec<Diagnostic>) {
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut prev_pos: Option<usize> = None;
+        for i in 1..sent.len() {
+            let tok = &sent[i];
+            if is_sent_start(tok) {
+                continue;
+            }
+            if let Some(pi) = prev_pos
+                && !sent[pi].immunized
+                && !tok.immunized
+            {
+                let prev_text = sent[pi].text.as_str();
+                // Sentence-initial `A` can be a list item only? LT checks `prev_pos == 1`
+                // strictly lowercase/exact (`"a"`/`"an"` vs case-insensitive after start).
+                let (is_a, is_an) = if pi == 1 {
+                    (prev_text == "a", prev_text == "an")
+                } else {
+                    (
+                        prev_text.eq_ignore_ascii_case("a"),
+                        prev_text.eq_ignore_ascii_case("an"),
+                    )
+                };
+                if is_a || is_an {
+                    let det = correct_determiner(&tok.text, has_ws_before(sent, i), data);
+                    let starts_upper = prev_text.chars().next().is_some_and(char::is_uppercase);
+                    if is_a && det == Det::An {
+                        let repl = if starts_upper { "An" } else { "an" };
+                        ctx.push(
+                            out,
+                            sent[pi].span,
+                            "EN_A_VS_AN",
+                            "MISC",
+                            format!("Use \"{repl}\" instead of \"{prev_text}\" if the following word starts with a vowel sound, e.g. \"an article\", \"an hour\"."),
+                            vec![repl.to_owned()],
+                        );
+                    } else if is_an && det == Det::A {
+                        let repl = if starts_upper { "A" } else { "a" };
+                        ctx.push(
+                            out,
+                            sent[pi].span,
+                            "EN_A_VS_AN",
+                            "MISC",
+                            format!("Use \"{repl}\" instead of \"{prev_text}\" if the following word doesn't start with a vowel sound, e.g. \"a sentence\", \"a university\"."),
+                            vec![repl.to_owned()],
+                        );
+                    }
+                }
+            }
+            let next_len = sent.get(i + 1).map_or(0, |t| t.text.len());
+            if has_tag(tok, "DT") {
+                prev_pos = Some(i);
+            } else if next_len > 1 && DELIM_RE.is_match(&tok.text) {
+                // Keep `prev_pos` pointing at the determiner across opening quotes/brackets.
+            } else {
+                prev_pos = None;
+            }
+        }
+    }
+}
