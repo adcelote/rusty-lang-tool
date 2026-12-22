@@ -233,10 +233,11 @@ fn is_det_token(tok: &Token) -> bool {
         return false;
     }
     tok.tags.iter().any(|t| {
-        t.starts_with("ART:")
-            || t.starts_with("PRO:POS:")
-            || t.starts_with("PRO:DEM:")
-            || t.starts_with("PRO:IND:")
+        !t.ends_with(":STV")
+            && (t.starts_with("ART:")
+                || t.starts_with("PRO:POS:")
+                || t.starts_with("PRO:DEM:")
+                || t.starts_with("PRO:IND:"))
     }) && !tok.tags.iter().any(|t| {
         t == "PRP:AKK"
             || t == "PRP:DAT"
@@ -385,6 +386,21 @@ fn is_agreement_exception(sent: &[Token], det_idx: usize, noun_idx: usize) -> bo
     // "Er gab ihr das Buch", "Ich sah, die Frau ging", "weil der Mann...").
     // Also skip if `det` is preceded by a comma or verb where `die`/`der`/`das` might be a
     // relative pronoun referring back to an earlier noun!
+    if det_idx > 0
+        && matches!(
+            det_l.as_str(),
+            "ein" | "eine" | "einen" | "einem" | "einer" | "eines"
+        )
+        && {
+            let prev_l: String = fold_case(&sent[det_idx - 1].text).collect();
+            matches!(
+                prev_l.as_str(),
+                "der" | "die" | "das" | "den" | "dem" | "des"
+            )
+        }
+    {
+        return true;
+    }
     if det_idx > 0
         && matches!(sent[det_idx - 1].text.as_str(), "," | ";")
         && matches!(
@@ -898,7 +914,63 @@ fn check_agreement_at(
             return 4;
         }
     }
+
+    if check_agreement_with_adv(ctx, sent, i, &det_cats, ignore_sol, prev_tok, out) {
+        return 4;
+    }
     1
+}
+
+fn check_agreement_with_adv(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    det_cats: &HashSet<AgreeCat>,
+    ignore_sol: bool,
+    prev_tok: Option<&Token>,
+    out: &mut Vec<Diagnostic>,
+) -> bool {
+    const MSG: &str =
+        "Möglicherweise fehlende grammatische Übereinstimmung von Kasus, Numerus oder Genus.";
+    let det = &sent[i];
+    if let (Some(adv), Some(adj), Some(noun)) = (sent.get(i + 1), sent.get(i + 2), sent.get(i + 3))
+        && !adv.immunized
+        && !adj.immunized
+        && !noun.immunized
+        && adv.text.chars().next().is_some_and(char::is_lowercase)
+        && adv.tags.iter().any(|t| t == "ADV:MOD" || t == "ADV:GRD")
+        && is_adj_token(adj)
+        && is_pure_noun_token(noun)
+        && !is_agreement_exception(sent, i, i + 3)
+    {
+        let adj_cats = agreement_categories(adj, ignore_sol, TokenRole::Adj);
+        let sol_only_mismatch = ignore_sol
+            && adj_cats.is_empty()
+            && !agreement_categories(adj, false, TokenRole::Adj).is_empty()
+            && expected_adj_def(&det.text).is_some();
+        let noun_cats = agreement_categories(noun, false, TokenRole::Noun);
+        if !noun_cats.is_empty()
+            && (sol_only_mismatch
+                || (!adj_cats.is_empty()
+                    && !cats_agree_triple(det_cats, &adj_cats, &noun_cats, &det.text)))
+        {
+            let repls =
+                suggest_det_adjs_for_noun(det, &[adj], noun, &noun_cats, prev_tok, ctx.synthesizer)
+                    .into_iter()
+                    .filter_map(|r| {
+                        let (first, rest) = r.split_once(' ')?;
+                        Some(format!("{first} {} {rest}", adv.text))
+                    })
+                    .collect();
+            let span = Span {
+                start: det.span.start,
+                end: noun.span.end,
+            };
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1416,13 +1488,8 @@ fn is_case_exception_at(sent: &[Token], idx: usize, data: &DeRuleData) -> bool {
 }
 
 fn has_noun_or_name_tag(tags: &[String]) -> bool {
-    tags.iter().any(|t| {
-        t.starts_with("SUB:")
-            || t.starts_with("EIG:")
-            || t.starts_with("ABK")
-            || t == "UNKNOWN"
-            || t.is_empty()
-    })
+    tags.iter()
+        .any(|t| t.starts_with("SUB:") || t.starts_with("EIG:") || t.starts_with("ABK"))
 }
 
 fn has_non_noun_tag(tags: &[String]) -> bool {
@@ -1548,7 +1615,9 @@ fn check_de_case_lower(
     }
     let next_is_noun = next.is_some_and(|n| {
         n.text.chars().next().is_some_and(char::is_uppercase)
-            && (has_noun_or_name_tag(&n.tags) || n.tags.is_empty())
+            && (has_noun_or_name_tag(&n.tags)
+                || n.tags.is_empty()
+                || n.tags.iter().any(|t| t == "UNKNOWN" || t.is_empty()))
     });
     if next_is_noun {
         return;
@@ -1595,6 +1664,45 @@ fn check_de_case_lower(
     }
 }
 
+fn is_de_language_noun(word: &str) -> bool {
+    matches!(
+        word,
+        "Altgriechisch"
+            | "Arabisch"
+            | "Bulgarisch"
+            | "Chinesisch"
+            | "Dänisch"
+            | "Deutsch"
+            | "Englisch"
+            | "Finnisch"
+            | "Französisch"
+            | "Griechisch"
+            | "Hebräisch"
+            | "Indonesisch"
+            | "Italienisch"
+            | "Japanisch"
+            | "Koreanisch"
+            | "Kroatisch"
+            | "Niederländisch"
+            | "Norwegisch"
+            | "Persisch"
+            | "Polnisch"
+            | "Portugiesisch"
+            | "Rumänisch"
+            | "Russisch"
+            | "Schwedisch"
+            | "Serbisch"
+            | "Slowakisch"
+            | "Slowenisch"
+            | "Spanisch"
+            | "Tschechisch"
+            | "Türkisch"
+            | "Ukrainisch"
+            | "Ungarisch"
+            | "Vietnamesisch"
+    )
+}
+
 fn check_de_case_upper(
     ctx: &RuleCtx<'_>,
     sent: &[Token],
@@ -1603,7 +1711,14 @@ fn check_de_case_upper(
     word: &str,
     out: &mut Vec<Diagnostic>,
 ) {
-    if DE_POLITE_PRONOUNS.contains(word) {
+    if DE_POLITE_PRONOUNS.contains(word) || is_de_language_noun(word) {
+        return;
+    }
+    if word == "Sehr"
+        && sent
+            .get(i + 1)
+            .is_some_and(|n| matches!(n.text.as_str(), "geehrte" | "geehrter" | "geehrten"))
+    {
         return;
     }
     let lower = lowercase_first(word);
@@ -1624,9 +1739,14 @@ fn check_de_case_upper(
         .tags
         .iter()
         .any(|t| t.starts_with("SUB:") || t.starts_with("EIG:") || t.starts_with("ABK"));
+    let has_non_inf_noun = tok.tags.iter().any(|t| {
+        (t.starts_with("SUB:") && !t.ends_with(":INF"))
+            || t.starts_with("EIG:")
+            || t.starts_with("ABK")
+    });
     let is_zu_inf = prev_lower.as_deref() == Some("zu")
         && lower_tags.iter().any(|t| t.starts_with("VER:INF:"))
-        && !has_real_noun;
+        && !has_non_inf_noun;
     let is_cap_adj_before_noun = lower_tags.iter().any(|t| t.starts_with("ADJ:"))
         && next_is_noun
         && prev.is_some_and(|p| {
