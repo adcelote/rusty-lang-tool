@@ -101,6 +101,16 @@ pub fn resource_paths(lang: &str) -> Option<Vec<&'static str>> {
     Some(paths)
 }
 
+/// Optional resource paths that enhance ranking when present in the runtime jars (without
+/// breaking older `spell.rkyv` artifacts that omit them).
+#[must_use]
+pub fn optional_resource_paths(lang: &str) -> Vec<&'static str> {
+    match lang {
+        "de" => vec![german::FREQ_DICT, german::FREQ_INFO],
+        _ => Vec::new(),
+    }
+}
+
 /// The verbs whose forms German's `LineExpander` needs (`ab_reisen` lines name `reisen`), read
 /// from `data`'s word lists; `cargo xtask build-spell` stores their forms in
 /// [`SpellData::verb_forms`].
@@ -209,13 +219,12 @@ impl LtSpelling {
     }
 
     /// Frequency class 0..=25 from the language's binary Morfologik dictionary (`getFrequency`),
-    /// or `0` when unavailable (e.g. German Hunspell artifacts without a Morfologik frequency
-    /// dictionary).
+    /// or `0` when unavailable (e.g. older German `spell.rkyv` artifacts without `de_DE.dict`).
     #[must_use]
     pub fn word_frequency(&self, word: &str) -> i32 {
         match &self.checker {
             Checker::English(e) => e.frequency(word),
-            Checker::German(_) => 0,
+            Checker::German(g) => g.frequency(word),
             Checker::Spanish(s) => s.frequency(word),
         }
     }

@@ -93,7 +93,7 @@ pub(crate) fn build(lang: &str, runtime: Option<&Path>, lt_version: &str) -> Res
         None => crate::coverage::ensure_runtime(lt_version.trim_start_matches('v'), lang)?,
     };
     let jars = JarIndex::new(&runtime)?;
-    let files = paths
+    let mut files = paths
         .iter()
         .map(|p| {
             Ok(rlt_spell::ResourceFile {
@@ -102,6 +102,14 @@ pub(crate) fn build(lang: &str, runtime: Option<&Path>, lt_version: &str) -> Res
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    for p in rlt_spell::optional_resource_paths(lang) {
+        if let Ok(bytes) = jars.read(p) {
+            files.push(rlt_spell::ResourceFile {
+                path: p.to_owned(),
+                bytes,
+            });
+        }
+    }
     let mut data = rlt_spell::SpellData {
         version: rlt_spell::SPELL_FORMAT_VERSION,
         lang: lang.to_owned(),
