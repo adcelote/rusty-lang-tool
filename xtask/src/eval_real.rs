@@ -744,6 +744,7 @@ fn is_ported_java_rule(code: &str) -> bool {
             | "DE_AGREEMENT"
             | "DE_VERBAGREEMENT"
             | "DE_CASE"
+            | "COMMA_IN_FRONT_RELATIVE_CLAUSE"
     )
 }
 

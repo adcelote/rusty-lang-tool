@@ -801,10 +801,158 @@ pub(crate) fn agreement(ctx: &RuleCtx<'_>, _data: &DeRuleData, out: &mut Vec<Dia
         let sent = &ctx.tokens[range.clone()];
         let mut i = 0;
         while i < sent.len() {
-            let advance = check_agreement_at(ctx, sent, i, out);
+            let advance = if !is_sent_start(&sent[i])
+                && !sent[i].immunized
+                && let Some(step) = check_contracted_prep_agreement(ctx, sent, i, out)
+            {
+                step
+            } else {
+                check_agreement_at(ctx, sent, i, out)
+            };
             i += advance;
         }
     }
+}
+
+/// Alternative contraction entry: `(kasus, genus, expanded_form)`.
+type ContractedPrepAlt = (&'static str, &'static str, &'static str);
+
+fn contracted_prep_cats(word: &str) -> Option<(Vec<AgreeCat>, &'static [ContractedPrepAlt])> {
+    // Returns (allowed AgreeCats, alternative contractions [(kasus, genus, form)])
+    let mk = |kasus, genus| AgreeCat {
+        kasus,
+        numerus: "SIN",
+        genus,
+        det: Some("DEF"),
+    };
+    match word {
+        "ins" => Some((
+            vec![mk("AKK", "NEU")],
+            &[("AKK", "MAS", "in den"), ("AKK", "FEM", "in die")],
+        )),
+        "fürs" => Some((
+            vec![mk("AKK", "NEU")],
+            &[("AKK", "MAS", "für den"), ("AKK", "FEM", "für die")],
+        )),
+        "aufs" => Some((
+            vec![mk("AKK", "NEU")],
+            &[("AKK", "MAS", "auf den"), ("AKK", "FEM", "auf die")],
+        )),
+        "ans" => Some((
+            vec![mk("AKK", "NEU")],
+            &[("AKK", "MAS", "an den"), ("AKK", "FEM", "an die")],
+        )),
+        "ums" => Some((
+            vec![mk("AKK", "NEU")],
+            &[("AKK", "MAS", "um den"), ("AKK", "FEM", "um die")],
+        )),
+        "zur" => Some((
+            vec![mk("DAT", "FEM")],
+            &[("DAT", "MAS", "zum"), ("DAT", "NEU", "zum")],
+        )),
+        "zum" => Some((
+            vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
+            &[("DAT", "FEM", "zur")],
+        )),
+        "im" => Some((
+            vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
+            &[("DAT", "FEM", "in der")],
+        )),
+        "am" => Some((
+            vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
+            &[("DAT", "FEM", "an der")],
+        )),
+        "vom" => Some((
+            vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
+            &[("DAT", "FEM", "von der")],
+        )),
+        "beim" => Some((
+            vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
+            &[("DAT", "FEM", "bei der")],
+        )),
+        _ => None,
+    }
+}
+
+fn check_contracted_prep_agreement(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    out: &mut Vec<Diagnostic>,
+) -> Option<usize> {
+    const MSG: &str =
+        "Möglicherweise fehlende grammatische Übereinstimmung von Kasus, Numerus oder Genus.";
+    let prep = &sent[i];
+    let prep_l: String = fold_case(&prep.text).collect();
+    let (cats_vec, alts) = contracted_prep_cats(&prep_l)?;
+    let prep_cats: HashSet<AgreeCat> = cats_vec.into_iter().collect();
+
+    // Case 1: contracted prep + pure noun (`zur Widerstand`, `ins Wirtschaft`, `ins Folge`)
+    if let Some(noun) = sent.get(i + 1)
+        && !noun.immunized
+        && is_pure_noun_token(noun)
+    {
+        let noun_l = noun.text.as_str();
+        if matches!(
+            (prep_l.as_str(), noun_l),
+            ("im", "Stande" | "Voraus")
+                | ("zum", "Teil" | "Beispiel" | "Glück")
+                | ("zur", "Zeit" | "Verfügung")
+        ) {
+            return None;
+        }
+        let noun_cats = agreement_categories(noun, false, TokenRole::Noun);
+        if !noun_cats.is_empty() && !cats_agree_pair(&prep_cats, &noun_cats) {
+            let mut repls = Vec::new();
+            let first_upper = prep.text.chars().next().is_some_and(char::is_uppercase);
+            for (k, g, form) in alts {
+                if noun_cats
+                    .iter()
+                    .any(|c| c.numerus == "SIN" && c.kasus == *k && c.genus == *g)
+                {
+                    let f = if first_upper {
+                        uppercase_first_char(form)
+                    } else {
+                        (*form).to_owned()
+                    };
+                    let cand = format!("{f} {}", noun.text);
+                    if !repls.contains(&cand) {
+                        repls.push(cand);
+                    }
+                }
+            }
+            let span = Span {
+                start: prep.span.start,
+                end: noun.span.end,
+            };
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
+            return Some(2);
+        }
+        return None;
+    }
+
+    // Case 2: contracted prep + adj + pure noun (`fürs postmodernen Feminismus`)
+    if let (Some(adj), Some(noun)) = (sent.get(i + 1), sent.get(i + 2))
+        && !adj.immunized
+        && !noun.immunized
+        && is_adj_token(adj)
+        && is_pure_noun_token(noun)
+    {
+        let adj_cats = agreement_categories(adj, true, TokenRole::Adj);
+        let noun_cats = agreement_categories(noun, false, TokenRole::Noun);
+        if !adj_cats.is_empty()
+            && !noun_cats.is_empty()
+            && !cats_agree_triple(&prep_cats, &adj_cats, &noun_cats, "das")
+        {
+            let span = Span {
+                start: prep.span.start,
+                end: noun.span.end,
+            };
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, vec![]);
+            return Some(3);
+        }
+    }
+    None
 }
 
 fn check_agreement_at(
@@ -1215,13 +1363,82 @@ pub(crate) fn verb_agreement(ctx: &RuleCtx<'_>, _data: &DeRuleData, out: &mut Ve
         let sent = &ctx.tokens[range.clone()];
         let mut i = 0;
         while i < sent.len() {
-            if check_de_verb_pair(ctx, sent, i, out) {
+            if check_de_verb_pair(ctx, sent, i, out)
+                || check_de_verb_pronoun_pair(ctx, sent, i, out)
+            {
                 i += 2;
             } else {
                 i += 1;
             }
         }
     }
+}
+
+fn check_de_verb_pronoun_pair(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    out: &mut Vec<Diagnostic>,
+) -> bool {
+    let verb = &sent[i];
+    if is_sent_start(verb) || verb.immunized {
+        return false;
+    }
+    let Some(subj) = sent.get(i + 1) else {
+        return false;
+    };
+    if subj.immunized {
+        return false;
+    }
+    let subj_l: String = fold_case(&subj.text).collect();
+    // Only unambiguously nominative `du`/`ich` in any mid/start position, plus `er`/`es`/`wir`
+    // at sentence-initial position (avoiding dative/accusative clashes like `Gib ihr`, `Hilft ihm`).
+    let at_start = is_sentence_initial_pos(sent, i);
+    let allowed = matches!(subj_l.as_str(), "du" | "ich")
+        || (at_start && matches!(subj_l.as_str(), "er" | "es" | "wir"));
+    if !allowed {
+        return false;
+    }
+    let Some((subj_pns, _)) = pronoun_person_num(subj) else {
+        return false;
+    };
+    // Require a strictly finite verb (not imperative, not infinitive, no noun/adj homograph).
+    let is_strict_finite = is_finite_verb(verb, at_start)
+        && has_only_verb_readings(verb)
+        && verb
+            .tags
+            .iter()
+            .all(|t| t.starts_with("VER:") && !t.contains(":INF") && !t.contains(":IMP"));
+    if !is_strict_finite || verb_matches_subj(verb, subj_pns) {
+        return false;
+    }
+    // Do not flag `es` in expletive constructions like `gibt es` (already matches 3:SIN).
+    if is_expletive_es_verb(subj, verb) {
+        return false;
+    }
+    // Swap suggested `subj verb` pairs back into inverted `verb subj` order.
+    let repls: Vec<String> = suggest_verbs_for_subject(subj, verb, subj_pns, ctx.synthesizer)
+        .into_iter()
+        .filter_map(|r| {
+            let (s, v) = r.split_once(' ')?;
+            Some(format!("{v} {s}"))
+        })
+        .collect();
+    ctx.push(
+        out,
+        Span {
+            start: verb.span.start,
+            end: subj.span.end,
+        },
+        "DE_VERBAGREEMENT",
+        "GRAMMAR",
+        format!(
+            "Möglicherweise keine Übereinstimmung zwischen Verb („{}“) und Subjekt („{}“).",
+            verb.text, subj.text
+        ),
+        repls,
+    );
+    true
 }
 
 fn is_expletive_es_verb(subj: &Token, verb: &Token) -> bool {
@@ -1727,6 +1944,14 @@ fn check_de_case_upper(
         return;
     }
     let prev = (i > 0).then(|| &sent[i - 1]);
+    if prev.is_some_and(|p| {
+        matches!(
+            p.text.as_str(),
+            "\"" | "„" | "“" | "«" | "»" | "(" | "[" | "{" | "'" | "‘" | "‚"
+        )
+    }) {
+        return;
+    }
     let next = sent.get(i + 1);
     let prev_lower = prev.map(|p| fold_case(&p.text).collect::<String>());
     let after_indicator = prev_lower
@@ -1796,5 +2021,118 @@ fn check_de_case_upper(
             "Außer am Satzanfang werden nur Nomen und Eigennamen großgeschrieben.",
             vec![lower],
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COMMA_IN_FRONT_RELATIVE_CLAUSE
+// ---------------------------------------------------------------------------
+
+fn is_genitive_np_after_rel(sent: &[Token], i: usize) -> bool {
+    let starts_upper = |t: &Token| t.text.chars().next().is_some_and(char::is_uppercase);
+    let is_noun_like = |t: &Token| {
+        is_noun_token(t)
+            || has_tag_prefix(t, "SUB:")
+            || (starts_upper(t) && t.tags.iter().any(|tag| tag == "UNKNOWN"))
+    };
+    let is_adj_like = |t: &Token| {
+        is_adj_token(t)
+            || has_tag_prefix(t, "PA1:")
+            || has_tag_prefix(t, "PA2:")
+            || (!starts_upper(t) && t.tags.iter().any(|tag| tag == "UNKNOWN"))
+    };
+    let next = &sent[i + 2];
+    is_noun_like(next)
+        || (is_adj_like(next) && sent.get(i + 3).is_some_and(is_noun_like))
+        || (has_tag_prefix(next, "ADV:")
+            && sent.get(i + 3).is_some_and(is_adj_like)
+            && sent.get(i + 4).is_some_and(is_noun_like))
+}
+
+/// Conservative port of LT 6.8 `COMMA_IN_FRONT_RELATIVE_CLAUSE`:
+/// flags missing commas before relative pronouns (`der/die/das/den/dem/dessen/deren/welch*`
+/// after a noun, or `was` after `alles/etwas/nichts/einzige/...`) when a verb follows in
+/// the same clause and the pronoun is not introducing a genitive noun phrase.
+pub(crate) fn comma_relative_clause(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    const MSG: &str = "Vor einem Relativsatz steht in der Regel ein Komma.";
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 0;
+        while i + 2 < sent.len() {
+            let ant = &sent[i];
+            let rel = &sent[i + 1];
+            let next = &sent[i + 2];
+            if is_sent_start(ant)
+                || ant.immunized
+                || rel.immunized
+                || rel.span.start <= ant.span.end
+                || matches!(
+                    next.text.as_str(),
+                    "." | "," | ";" | ":" | "?" | "!" | ")" | "\"" | "“"
+                )
+            {
+                i += 1;
+                continue;
+            }
+            let rel_text = rel.text.as_str();
+            let ant_l: String = fold_case(&ant.text).collect();
+            let is_was_rel = rel_text == "was"
+                && matches!(
+                    ant_l.as_str(),
+                    "alles"
+                        | "etwas"
+                        | "nichts"
+                        | "einzige"
+                        | "einziges"
+                        | "einzigen"
+                        | "vieles"
+                        | "weniges"
+                        | "manches"
+                );
+            let is_dem_rel = matches!(
+                rel_text,
+                "der"
+                    | "die"
+                    | "das"
+                    | "den"
+                    | "dem"
+                    | "dessen"
+                    | "deren"
+                    | "welcher"
+                    | "welche"
+                    | "welches"
+                    | "welchen"
+                    | "welchem"
+            ) && is_pure_noun_token(ant)
+                && !matches!(ant_l.as_str(), "all" | "alle" | "alles");
+            if (!is_was_rel && !is_dem_rel) || (is_dem_rel && is_genitive_np_after_rel(sent, i)) {
+                i += 1;
+                continue;
+            }
+            // Require a verb (`VER:`) later in the clause before the next punctuation break
+            // (not merely an attributive `PA2:` participle adjective).
+            let has_verb = sent[i + 2..]
+                .iter()
+                .take_while(|t| !matches!(t.text.as_str(), "," | ";" | "." | "?" | "!" | "(" | ")"))
+                .any(|t| has_tag_prefix(t, "VER:"));
+            if has_verb {
+                let span = Span {
+                    start: ant.span.start,
+                    end: rel.span.end,
+                };
+                let suggestion = format!("{}, {}", ant.text, rel.text);
+                ctx.push(
+                    out,
+                    span,
+                    "COMMA_IN_FRONT_RELATIVE_CLAUSE",
+                    "PUNCTUATION",
+                    MSG,
+                    vec![suggestion],
+                );
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
     }
 }

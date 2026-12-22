@@ -851,7 +851,27 @@ fn check_paired_symbols(
             if skip_token(sent, i, s) {
                 continue;
             }
-            if let Some(pidx) = pairs.iter().position(|(open, _)| *open == s) {
+            let close_open_asym = pairs.iter().enumerate().find_map(|(pidx, (open, close))| {
+                if open != close && *close == s {
+                    stack.iter().rposition(|(_, p)| *p == pidx)
+                } else {
+                    None
+                }
+            });
+            if let Some(pos) = close_open_asym {
+                for (inner_span, inner_pidx) in stack.drain(pos + 1..) {
+                    let (_, inner_close) = pairs[inner_pidx];
+                    ctx.push(
+                        out,
+                        inner_span,
+                        code,
+                        "TYPOGRAPHY",
+                        unpaired_msg(ctx.lang, inner_close),
+                        vec![],
+                    );
+                }
+                stack.pop();
+            } else if let Some(pidx) = pairs.iter().position(|(open, _)| *open == s) {
                 let (open, close) = pairs[pidx];
                 if open == close {
                     // Self-closing symmetric quote (`"` or `'`).
@@ -1066,6 +1086,7 @@ pub(crate) fn unpaired_quotes(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                 ("»", "«"),
                 ("‚", "‘"),
                 ("›", "‹"),
+                ("‘", "’"),
                 ("\"", "\""),
                 ("'", "'"),
             ];
@@ -1074,10 +1095,11 @@ pub(crate) fn unpaired_quotes(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                 "DE_UNPAIRED_QUOTES",
                 &pairs,
                 |sent, i, s| {
-                    if s == "'" {
+                    if matches!(s, "'" | "’") {
                         // Skip German elisions / apostrophes inside words (`geht's`, `Hans'`, `D'Artagnan`).
                         let tok = &sent[i];
                         let prev_glued = i > 0
+                            && !sent[i - 1].text.is_empty()
                             && sent[i - 1].span.end == tok.span.start
                             && sent[i - 1].text.chars().any(char::is_alphabetic);
                         let next_glued = sent.get(i + 1).is_some_and(|n| {
@@ -1087,7 +1109,11 @@ pub(crate) fn unpaired_quotes(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                             return true;
                         }
                         if prev_glued && sent[i - 1].text.ends_with(['s', 'ß', 'x', 'z']) {
-                            return true;
+                            let closes_open_single =
+                                s == "’" && sent[..i].iter().any(|t| t.text == "‘");
+                            if !closes_open_single {
+                                return true;
+                            }
                         }
                     }
                     // Skip straight quote used as inch/arcsecond mark after digits (`5"`).
