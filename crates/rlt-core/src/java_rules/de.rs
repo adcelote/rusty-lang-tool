@@ -2145,6 +2145,99 @@ pub(crate) fn mit_freundlichen_spelling(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnos
     }
 }
 
+/// LT 6.8 `EMPFOHLENE_ZUSAMMENSCHREIBUNG` (`de/style.xml`):
+/// flags Duden-recommended German compounds written as separate words (e.g. `kennen lernen`,
+/// `im Stande`, `so dass`, `kennen zu lernen`, `auf Grund`, `so genannte`).
+pub(crate) fn empfohlene_zusammenschreibung(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    const MSG: &str = "Die Zusammenschreibung wird hier empfohlen.";
+    let match_cap = |first: &str, joined: &str| {
+        if first.chars().next().is_some_and(char::is_uppercase) {
+            uppercase_first_char(joined)
+        } else {
+            joined.to_owned()
+        }
+    };
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 0;
+        while i < sent.len() {
+            let t0 = &sent[i];
+            if is_sent_start(t0) || t0.immunized {
+                i += 1;
+                continue;
+            }
+            let l0: String = fold_case(&t0.text).collect();
+            // 3-word pattern: `kennen zu lernen` -> `kennenzulernen`
+            if let (Some(t1), Some(t2)) = (sent.get(i + 1), sent.get(i + 2))
+                && !t1.immunized
+                && !t2.immunized
+                && l0 == "kennen"
+                && t1.text == "zu"
+                && t2.text == "lernen"
+            {
+                let span = Span {
+                    start: t0.span.start,
+                    end: t2.span.end,
+                };
+                ctx.push(
+                    out,
+                    span,
+                    "EMPFOHLENE_ZUSAMMENSCHREIBUNG",
+                    "STYLE",
+                    MSG,
+                    vec![match_cap(&t0.text, "kennenzulernen")],
+                );
+                i += 3;
+                continue;
+            }
+            // 2-word patterns
+            if let Some(t1) = sent.get(i + 1)
+                && !t1.immunized
+            {
+                let joined = match (l0.as_str(), t1.text.as_str()) {
+                    ("kennen", "lernen") => Some("kennenlernen"),
+                    ("kennen", "lernt") => Some("kennenlernt"),
+                    ("kennen", "lernte") => Some("kennenlernte"),
+                    ("kennen", "gelernt") => Some("kennengelernt"),
+                    ("im", "Stande") => Some("imstande"),
+                    ("so", "dass") => Some("sodass"),
+                    ("frei", "haben") => Some("freihaben"),
+                    ("in", "Frage") => Some("infrage"),
+                    ("mit", "Hilfe") => Some("mithilfe"),
+                    ("so", "genannte") => Some("sogenannte"),
+                    ("so", "genannten") => Some("sogenannten"),
+                    ("so", "genannter") => Some("sogenannter"),
+                    ("so", "genanntes") => Some("sogenanntes"),
+                    ("so", "genanntem") => Some("sogenanntem"),
+                    ("auf", "Grund") => Some("aufgrund"),
+                    ("zu", "Gunsten") => Some("zugunsten"),
+                    ("zu", "Grunde") => Some("zugrunde"),
+                    ("zu", "Folge") => Some("zufolge"),
+                    ("auf", "Seiten") => Some("aufseiten"),
+                    _ => None,
+                };
+                if let Some(word) = joined {
+                    let span = Span {
+                        start: t0.span.start,
+                        end: t1.span.end,
+                    };
+                    ctx.push(
+                        out,
+                        span,
+                        "EMPFOHLENE_ZUSAMMENSCHREIBUNG",
+                        "STYLE",
+                        MSG,
+                        vec![match_cap(&t0.text, word)],
+                    );
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // COMMA_IN_FRONT_RELATIVE_CLAUSE
 // ---------------------------------------------------------------------------
