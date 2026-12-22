@@ -147,6 +147,9 @@ impl JavaRules {
                 de::case_rule(&ctx, &self.de_data, &mut out);
                 de::mit_freundlichen_spelling(&ctx, &mut out);
                 de::empfohlene_zusammenschreibung(&ctx, &mut out);
+                de::nach_haus(&ctx, &mut out);
+                de::f_anstatt_ph(&ctx, &mut out);
+                de::erste_person_sin_ohne_e(&ctx, &mut out);
                 de::comma_relative_clause(&ctx, &mut out);
             }
             _ => {}
@@ -692,6 +695,87 @@ mod tests {
                 "imstande",
                 "sodass",
                 "Mithilfe"
+            ]
+        );
+    }
+
+    #[test]
+    fn de_v10_style_rules() {
+        struct MockVerbLex;
+        impl Lexicon for MockVerbLex {
+            fn word_tags(&self, word: &str) -> Vec<String> {
+                match word {
+                    "denke" | "brauche" => vec!["VER:1:SIN:PRÄ:SFT".into()],
+                    _ => vec![],
+                }
+            }
+            fn is_known(&self, _word: &str) -> bool {
+                true
+            }
+            fn similar_words(&self, _word: &str) -> Option<Vec<String>> {
+                None
+            }
+        }
+        let jr = rules("de", &JavaRulesData::default());
+        let lex: Arc<dyn Lexicon> = Arc::new(MockVerbLex);
+        let text = "zu Haus. Phantasie und geographischen. denk ich. ich brauch. Haus zu Haus.";
+        let mut cursor = 0;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, &[]));
+            }
+        };
+        push_sent(&[
+            ("zu", &["PRP:DAT"]),
+            ("Haus", &["SUB:DAT:SIN:NEU"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("Phantasie", &["SUB:NOM:SIN:FEM"]),
+            ("und", &["KON:NEB"]),
+            ("geographischen", &["ADJ:DAT:SIN:FEM:GRU:DEF"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("denk", &["VER:IMP:SIN:SFT"]),
+            ("ich", &["PRO:PER:NOM:SIN:ALG"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("ich", &["PRO:PER:NOM:SIN:ALG"]),
+            ("brauch", &["VER:IMP:SIN:SFT"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("Haus", &["SUB:NOM:SIN:NEU"]),
+            ("zu", &["PRP:DAT"]),
+            ("Haus", &["SUB:DAT:SIN:NEU"]),
+            (".", &["PKT"]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, Some(&lex), None);
+        let pairs: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code.as_str(),
+                    "NACH_HAUS" | "F_ANSTATT_PH" | "ERSTE_PERSON_SIN_OHNE_E"
+                )
+            })
+            .map(|d| (d.code.as_str(), d.suggestions[0].replacement.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("NACH_HAUS", "Hause"),
+                ("F_ANSTATT_PH", "Fantasie"),
+                ("F_ANSTATT_PH", "geografischen"),
+                ("ERSTE_PERSON_SIN_OHNE_E", "denke"),
+                ("ERSTE_PERSON_SIN_OHNE_E", "brauche"),
             ]
         );
     }
