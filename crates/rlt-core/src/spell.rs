@@ -43,27 +43,33 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
 ) -> Vec<Diagnostic> {
     let alphabet: Vec<char> = alphabet.chars().collect();
     let ascii_ok = ascii_mask(&alphabet);
-    let min_len = if engine.checks_two_letter_words() {
-        2
-    } else {
-        MIN_LEN
-    };
+    let has_dedicated_speller = engine.checks_two_letter_words();
+    let min_len = if has_dedicated_speller { 2 } else { MIN_LEN };
     let mut diagnostics = Vec::new();
     for token in &analysis.tokens {
         // LT's spellers pass over immunized or ignore_spelling tokens (`HunspellRule.java:469`,
         // `MorfologikSpellerRule.java:270`, v6.8).
+        let is_plain = is_checkable_with_mask(&token.text, &alphabet, &ascii_ok, min_len);
+        let is_hyphen = !is_plain
+            && has_dedicated_speller
+            && is_checkable_hyphenated(&token.text, &alphabet, &ascii_ok);
         if token.immunized
             || token.ignore_spelling
-            || !is_checkable_with_mask(&token.text, &alphabet, &ascii_ok, min_len)
+            || (!is_plain && !is_hyphen)
             || engine.is_spelled_correctly(&token.text)
         {
             continue;
         }
+        let sugs = if is_hyphen {
+            hyphen_suggestions(engine, &token.text, &alphabet)
+        } else {
+            suggestions(engine, &token.text, &alphabet)
+        };
         diagnostics.push(Diagnostic {
             span: token.span,
             code: "SPELL".to_owned(),
             message: message.to_owned(),
-            suggestions: suggestions(engine, &token.text, &alphabet),
+            suggestions: sugs,
             source: Source::Spelling,
             priority,
         });
@@ -111,6 +117,80 @@ fn is_checkable_with_mask(
         }
     }
     len >= min_len
+}
+
+/// Internal hyphenated compound (`left-right`, no leading/trailing `-`, no empty segments, each
+/// segment checkable with length >= 2).
+fn is_checkable_hyphenated(word: &str, alphabet: &[char], ascii_ok: &[bool; 128]) -> bool {
+    if !word.contains('-') || word.starts_with('-') || word.ends_with('-') {
+        return false;
+    }
+    word.split('-')
+        .all(|part| is_checkable_with_mask(part, alphabet, ascii_ok, 2))
+}
+
+/// Suggestions for an internal hyphenated misspelling: try joining without `-` (or normalizing
+/// capitalization across the compound, e.g. `Neo-Liberalen` -> `Neoliberalen`), and suggest
+/// corrections for each misspelled segment in place (e.g. `IT-Kenntnise` -> `IT-Kenntnisse`).
+fn hyphen_suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Suggestion> {
+    let mut out = Vec::new();
+    let parts: Vec<&str> = word.split('-').collect();
+
+    // 1. Joined compound (`Neo-Liberalen` -> `Neoliberalen`, `Horror-Scenario` -> `Horrorszenario`).
+    let mut joined = String::with_capacity(word.len());
+    for (idx, part) in parts.iter().enumerate() {
+        if idx == 0 {
+            joined.push_str(part);
+        } else {
+            joined.push_str(&part.to_lowercase());
+        }
+    }
+    if engine.is_spelled_correctly(&joined) {
+        out.push(joined.clone());
+    }
+
+    // 2. Per-segment fixes keeping valid segments intact (`IT-Kenntnise` -> `IT-Kenntnisse`).
+    let misspelled: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !engine.is_spelled_correctly(p))
+        .map(|(i, _)| i)
+        .collect();
+    if misspelled.len() == 1 {
+        let bad_idx = misspelled[0];
+        let bad = parts[bad_idx];
+        for s in suggestions(engine, bad, alphabet) {
+            let mut fixed = String::with_capacity(word.len() + 2);
+            for (i, p) in parts.iter().enumerate() {
+                if i > 0 {
+                    fixed.push('-');
+                }
+                if i == bad_idx {
+                    fixed.push_str(&s.replacement);
+                } else {
+                    fixed.push_str(p);
+                }
+            }
+            if fixed != word && !out.contains(&fixed) && out.len() < MAX_SUGGESTIONS {
+                out.push(fixed);
+            }
+        }
+    }
+
+    // 3. Fuzzy joined fallback when neither exact join nor single-segment fix hit (e.g.
+    //    `Horror-Scenario` -> `Horrorszenario`).
+    if out.is_empty() && joined.chars().count() <= 24 {
+        for s in suggestions(engine, &joined, alphabet) {
+            if !out.contains(&s.replacement) && out.len() < MAX_SUGGESTIONS {
+                out.push(s.replacement);
+            }
+        }
+    }
+
+    out.into_iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|replacement| Suggestion { replacement })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1356,5 +1436,33 @@ mod tests {
         assert_eq!(diags.len(), 2);
         assert_eq!(diags[0].suggestions[0].replacement, "und");
         assert_eq!(diags[1].suggestions[0].replacement, "PC");
+    }
+
+    #[test]
+    fn hyphenated_words_when_enabled() {
+        struct HyphenEngine;
+        impl Engine for HyphenEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "IT" | "Kenntnisse" | "Neoliberalen" | "IT-Kenntnisse")
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let analysis = Analysis {
+            tokens: vec![
+                token("IT-Kenntnise"),
+                token("Neo-Liberalen"),
+                token("gesellschaft-"),
+                token("IT-Kenntnisse"),
+            ],
+        };
+        let diags = spelling_diagnostics(&HyphenEngine, &analysis, ASCII_ALPHABET, "m", -10);
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].suggestions[0].replacement, "IT-Kenntnisse");
+        assert_eq!(diags[1].suggestions[0].replacement, "Neoliberalen");
     }
 }
