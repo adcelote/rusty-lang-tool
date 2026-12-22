@@ -388,7 +388,7 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         &mut best,
     );
 
-    if out.is_empty() && best.is_empty() && (5..=24).contains(&word_char_len) {
+    if out.is_empty() && best.is_empty() && (5..=28).contains(&word_char_len) {
         collect_edit2_fallback(
             engine,
             word,
@@ -601,23 +601,30 @@ fn collect_edit2_fallback<E: Engine>(
             }
         }
     }
-    // Deletes
-    for &(s, e, _) in &bounds {
-        buf.clear();
-        buf.push_str(&lower[..s]);
-        buf.push_str(&lower[e..]);
-        hop1.insert(buf.clone());
+    // Deletes (full set up to length 16; on 17..=28 chars keep only duplicate/same-base collapses
+    // such as `Errinnerungsprocess` or `Universitäatskursus` to avoid latency spikes).
+    for (i, &(s, e, ch)) in bounds.iter().enumerate() {
+        let is_dup_or_base = (i > 0 && base_latin(bounds[i - 1].2) == base_latin(ch))
+            || (i + 1 < n && base_latin(bounds[i + 1].2) == base_latin(ch));
+        if word_char_len <= 16 || is_dup_or_base {
+            buf.clear();
+            buf.push_str(&lower[..s]);
+            buf.push_str(&lower[e..]);
+            hop1.insert(buf.clone());
+        }
     }
-    // Transposes
-    for i in 0..n.saturating_sub(1) {
-        let (s1, _, c1) = bounds[i];
-        let (_, e2, c2) = bounds[i + 1];
-        buf.clear();
-        buf.push_str(&lower[..s1]);
-        buf.push(c2);
-        buf.push(c1);
-        buf.push_str(&lower[e2..]);
-        hop1.insert(buf.clone());
+    // Transposes (up to length 16)
+    if word_char_len <= 16 {
+        for i in 0..n.saturating_sub(1) {
+            let (s1, _, c1) = bounds[i];
+            let (_, e2, c2) = bounds[i + 1];
+            buf.clear();
+            buf.push_str(&lower[..s1]);
+            buf.push(c2);
+            buf.push(c1);
+            buf.push_str(&lower[e2..]);
+            hop1.insert(buf.clone());
+        }
     }
     // Targeted vowel / diacritic swaps and double-letter inserts (covers `elagent`, `enormas`,
     // `vacinnation`, `tyrrany`, `disparingly` without blowing up hop-1 on 12-16 char words).
