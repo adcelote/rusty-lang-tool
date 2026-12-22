@@ -1940,10 +1940,47 @@ fn is_adj_noun_prev(p: &Token) -> bool {
             | "oder"
             | "sehr"
             | "zu"
-    ) || p
-        .tags
-        .iter()
-        .any(|t| t.starts_with("ADJ:") || t.starts_with("PRO:POS:") || t.starts_with("PRO:DEM:"))
+    ) || p.tags.iter().any(|t| {
+        t.starts_with("ADJ:")
+            || t.starts_with("PRO:POS:")
+            || t.starts_with("PRO:DEM:")
+            || (t.starts_with("SUB:") && t.ends_with(":ADJ"))
+    })
+}
+
+fn is_de_proper_adj_noun(word: &str, next: Option<&Token>) -> bool {
+    let Some(n) = next.map(|t| t.text.as_str()) else {
+        return false;
+    };
+    matches!(
+        (word, n),
+        ("Süddeutsche" | "Süddeutschen", "Zeitung")
+            | ("Europäische" | "Europäischen", "Union")
+            | ("Gelbe" | "Gelben", "Seiten")
+            | ("Deutsche" | "Deutschen", "Bahn" | "Bank" | "Post" | "Welle")
+            | ("Vereinte" | "Vereinten", "Nationen")
+            | ("Vereinigte" | "Vereinigten", "Staaten")
+            | ("Rote" | "Roten", "Kreuz" | "Kreuzes")
+    )
+}
+
+fn is_de_non_nominal_tag(t: &str, has_aux_or_mod: bool) -> bool {
+    t == "ZUS"
+        || t == "ADV"
+        || t.starts_with("ADV:")
+        || t.starts_with("PRP:")
+        || t.starts_with("KON:")
+        || t.starts_with("PRT:")
+        || t.starts_with("PRO:")
+        || t.starts_with("ART:")
+        || t.starts_with("ADJ:PRD")
+        || t.starts_with("PA1:")
+        || t.starts_with("PA2:")
+        || t.starts_with("VER:PA1:")
+        || t.starts_with("VER:PA2:")
+        || t.starts_with("VER:AUX:")
+        || t.starts_with("VER:MOD:")
+        || (has_aux_or_mod && t.starts_with("VER:"))
 }
 
 fn check_de_case_upper(
@@ -1965,15 +2002,17 @@ fn check_de_case_upper(
         return;
     }
     let prev = (i > 0).then(|| &sent[i - 1]);
+    let next = sent.get(i + 1);
     if prev.is_some_and(|p| {
         matches!(
             p.text.as_str(),
-            "\"" | "„" | "“" | "«" | "»" | "(" | "[" | "{" | "'" | "‘" | "‚"
+            "\"" | "„" | "“" | "«" | "»" | "(" | "[" | "{" | "'" | "‘" | "‚" | "/"
         )
-    }) {
+    }) || next.is_some_and(|n| n.text == "/")
+        || is_de_proper_adj_noun(word, next)
+    {
         return;
     }
-    let next = sent.get(i + 1);
     // Leave `Mit Freundlichen Grüßen/Grüssen` to `MIT_FREUNDLICHEN_SPELLING_RULE`.
     if word == "Freundlichen"
         && prev.is_some_and(|p| matches!(p.text.as_str(), "mit" | "Mit"))
@@ -2011,24 +2050,33 @@ fn check_de_case_upper(
         && next_is_noun
         && prev.is_some_and(is_adj_noun_prev)
         && !has_non_adj_noun;
+    let has_aux_or_mod = lower_tags
+        .iter()
+        .any(|t| t.starts_with("VER:AUX:") || t.starts_with("VER:MOD:"));
+    // Guard against proper names like `Tony Stark` (ADJ:PRD surname after EIG:/UNKNOWN given name)
+    // and `De Panne` (capitalized name particle before capitalized proper name).
+    let prev_is_cap_name_like = prev.is_some_and(|p| {
+        !is_sent_start(p)
+            && p.text.chars().next().is_some_and(char::is_uppercase)
+            && p.tags
+                .iter()
+                .any(|t| t.starts_with("EIG:") || t == "UNKNOWN")
+    });
+    let next_is_cap_name_like = matches!(word, "De" | "Van" | "Von" | "La" | "Le" | "Di" | "Du")
+        && next.is_some_and(|n| {
+            n.text.chars().next().is_some_and(char::is_uppercase)
+                && n.tags
+                    .iter()
+                    .any(|t| t == "UNKNOWN" || t.starts_with("EIG:"))
+        });
+    let looks_like_proper_name = next_is_cap_name_like
+        || (prev_is_cap_name_like && lower_tags.iter().any(|t| t.starts_with("ADJ:PRD")));
     let is_cap_non_nominal = !has_noun_or_name_tag(&tok.tags)
         && !after_indicator
-        && lower_tags.iter().all(|t| {
-            t == "ZUS"
-                || t.starts_with("ADV:")
-                || t.starts_with("PRP:")
-                || t.starts_with("KON:")
-                || t.starts_with("PRT:")
-                || t.starts_with("PRO:")
-                || t.starts_with("ART:")
-                || t.starts_with("ADJ:PRD")
-                || t.starts_with("PA1:")
-                || t.starts_with("PA2:")
-                || t.starts_with("VER:PA1:")
-                || t.starts_with("VER:PA2:")
-                || t.starts_with("VER:AUX:")
-                || t.starts_with("VER:MOD:")
-        });
+        && !looks_like_proper_name
+        && lower_tags
+            .iter()
+            .all(|t| is_de_non_nominal_tag(t, has_aux_or_mod));
     if is_zu_inf || is_cap_adj_before_noun || is_cap_non_nominal {
         ctx.push(
             out,

@@ -570,4 +570,90 @@ mod tests {
             .collect();
         assert_eq!(greet, vec!["Freundlichen", "grüßen"]);
     }
+
+    #[test]
+    fn de_v8_case_proper_names_and_adv() {
+        struct MockLex;
+        impl Lexicon for MockLex {
+            fn word_tags(&self, word: &str) -> Vec<String> {
+                match word {
+                    "stark" => vec!["ADJ:PRD:GRU".into(), "ZUS".into()],
+                    "de" => vec!["PRP:MOD:NOM".into()],
+                    "gelben" => vec!["ADJ:AKK:PLU:FEM:GRU:DEF".into()],
+                    "süddeutschen" => vec!["ADJ:DAT:SIN:FEM:GRU:DEF".into()],
+                    "um" => vec!["PRP:AKK".into()],
+                    "bis" => vec!["ADV".into(), "PRP:AKK".into()],
+                    "ist" => vec!["VER:3:SIN:PRÄ:NON".into(), "VER:AUX:3:SIN:PRÄ".into()],
+                    _ => vec![],
+                }
+            }
+            fn is_known(&self, _word: &str) -> bool {
+                true
+            }
+            fn similar_words(&self, _word: &str) -> Option<Vec<String>> {
+                None
+            }
+        }
+
+        let jr = rules("de", &JavaRulesData::default());
+        let lex: Arc<dyn Lexicon> = Arc::new(MockLex);
+        let text = "für Tony Stark. Gemeinde De Panne. Die Gelben Seiten. der Süddeutschen Zeitung. Irr / Um / Unwege. und Bis bald.";
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut cursor = 0;
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str], &[&str])]| {
+            let sent_off = at(items[0].0, cursor);
+            tokens.push(sent_start(sent_off));
+            for &(s, tags, lemmas) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, lemmas));
+            }
+        };
+        push_sent(&[
+            ("für", &["PRP:AKK"], &["für"]),
+            ("Tony", &["EIG:NOM:SIN:MAS"], &["Tony"]),
+            ("Stark", &["ADJ:PRD:GRU", "ZUS"], &["stark"]),
+            (".", &["PKT"], &["."]),
+        ]);
+        push_sent(&[
+            ("Gemeinde", &["SUB:NOM:SIN:FEM"], &["Gemeinde"]),
+            ("De", &["PRP:MOD:NOM"], &["de"]),
+            ("Panne", &["UNKNOWN"], &[]),
+            (".", &["PKT"], &["."]),
+        ]);
+        push_sent(&[
+            ("Die", &["ART:DEF:NOM:PLU:FEM"], &["der"]),
+            ("Gelben", &["SUB:NOM:PLU:ADJ"], &["gelb"]),
+            ("Seiten", &["SUB:NOM:PLU:FEM"], &["Seite"]),
+            (".", &["PKT"], &["."]),
+        ]);
+        push_sent(&[
+            ("der", &["ART:DEF:DAT:SIN:FEM"], &["der"]),
+            ("Süddeutschen", &["SUB:DAT:SIN:FEM:ADJ"], &["süddeutsch"]),
+            ("Zeitung", &["SUB:DAT:SIN:FEM"], &["Zeitung"]),
+            (".", &["PKT"], &["."]),
+        ]);
+        push_sent(&[
+            ("Irr", &["ADJ:PRD:GRU"], &["irr"]),
+            ("/", &["UNKNOWN"], &[]),
+            ("Um", &["PRP:AKK"], &["um"]),
+            ("/", &["UNKNOWN"], &[]),
+            ("Unwege", &["UNKNOWN"], &[]),
+            (".", &["PKT"], &["."]),
+        ]);
+        push_sent(&[
+            ("und", &["KON:NEB"], &["und"]),
+            ("Bis", &["ADV", "PRP:AKK"], &["bis"]),
+            ("bald", &["ADV:TMP"], &["bald"]),
+            (".", &["PKT"], &["."]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, Some(&lex), None);
+        let case_hits: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "DE_CASE")
+            .map(|d| &text[d.span.start..d.span.end])
+            .collect();
+        assert_eq!(case_hits, vec!["Bis"], "unexpected DE_CASE hits: {diags:?}");
+    }
 }
