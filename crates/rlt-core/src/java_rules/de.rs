@@ -106,7 +106,7 @@ fn norm_genus(s: &str) -> Option<&'static str> {
         "MAS" => Some("MAS"),
         "FEM" => Some("FEM"),
         "NEU" => Some("NEU"),
-        "ALG" => Some("ALG"),
+        "ALG" | "NOG" => Some("ALG"),
         _ => None,
     }
 }
@@ -267,7 +267,7 @@ fn is_noun_token(tok: &Token) -> bool {
 fn is_pure_noun_token(tok: &Token) -> bool {
     is_noun_token(tok)
         && !tok.tags.iter().any(|t| {
-            t.starts_with("VER:")
+            (t.starts_with("VER:") && !t.starts_with("VER:IMP:"))
                 || t.starts_with("ADJ:")
                 || t.starts_with("PRP:")
                 || t.starts_with("KON:")
@@ -1920,6 +1920,32 @@ fn is_de_language_noun(word: &str) -> bool {
     )
 }
 
+fn is_adj_noun_prev(p: &Token) -> bool {
+    let pl: String = fold_case(&p.text).collect();
+    matches!(
+        pl.as_str(),
+        "der"
+            | "die"
+            | "das"
+            | "den"
+            | "dem"
+            | "des"
+            | "ein"
+            | "eine"
+            | "einen"
+            | "einem"
+            | "einer"
+            | "eines"
+            | "und"
+            | "oder"
+            | "sehr"
+            | "zu"
+    ) || p
+        .tags
+        .iter()
+        .any(|t| t.starts_with("ADJ:") || t.starts_with("PRO:POS:") || t.starts_with("PRO:DEM:"))
+}
+
 fn check_de_case_upper(
     ctx: &RuleCtx<'_>,
     sent: &[Token],
@@ -1938,11 +1964,6 @@ fn check_de_case_upper(
     {
         return;
     }
-    let lower = lowercase_first(word);
-    let lower_tags = lexicon_tags(ctx.lexicon, tok, &lower);
-    if lower_tags.is_empty() || !has_non_noun_tag(&lower_tags) {
-        return;
-    }
     let prev = (i > 0).then(|| &sent[i - 1]);
     if prev.is_some_and(|p| {
         matches!(
@@ -1953,6 +1974,19 @@ fn check_de_case_upper(
         return;
     }
     let next = sent.get(i + 1);
+    // Leave `Mit Freundlichen Grüßen/Grüssen` to `MIT_FREUNDLICHEN_SPELLING_RULE`.
+    if word == "Freundlichen"
+        && prev.is_some_and(|p| matches!(p.text.as_str(), "mit" | "Mit"))
+        && next
+            .is_some_and(|n| matches!(n.text.as_str(), "Grüßen" | "Grüssen" | "grüßen" | "grüssen"))
+    {
+        return;
+    }
+    let lower = lowercase_first(word);
+    let lower_tags = lexicon_tags(ctx.lexicon, tok, &lower);
+    if lower_tags.is_empty() || !has_non_noun_tag(&lower_tags) {
+        return;
+    }
     let prev_lower = prev.map(|p| fold_case(&p.text).collect::<String>());
     let after_indicator = prev_lower
         .as_deref()
@@ -1960,10 +1994,11 @@ fn check_de_case_upper(
     let next_is_noun = next.is_some_and(|n| {
         n.text.chars().next().is_some_and(char::is_uppercase) && has_tag_prefix(n, "SUB:")
     });
-    let has_real_noun = tok
-        .tags
-        .iter()
-        .any(|t| t.starts_with("SUB:") || t.starts_with("EIG:") || t.starts_with("ABK"));
+    let has_non_adj_noun = tok.tags.iter().any(|t| {
+        (t.starts_with("SUB:") && !t.ends_with(":ADJ"))
+            || t.starts_with("EIG:")
+            || t.starts_with("ABK")
+    });
     let has_non_inf_noun = tok.tags.iter().any(|t| {
         (t.starts_with("SUB:") && !t.ends_with(":INF"))
             || t.starts_with("EIG:")
@@ -1974,40 +2009,22 @@ fn check_de_case_upper(
         && !has_non_inf_noun;
     let is_cap_adj_before_noun = lower_tags.iter().any(|t| t.starts_with("ADJ:"))
         && next_is_noun
-        && prev.is_some_and(|p| {
-            let pl: String = fold_case(&p.text).collect();
-            matches!(
-                pl.as_str(),
-                "der"
-                    | "die"
-                    | "das"
-                    | "den"
-                    | "dem"
-                    | "des"
-                    | "ein"
-                    | "eine"
-                    | "einen"
-                    | "einem"
-                    | "einer"
-                    | "eines"
-                    | "und"
-                    | "oder"
-                    | "sehr"
-                    | "zu"
-            ) || has_tag_prefix(p, "ADJ:")
-        })
-        && !has_real_noun;
+        && prev.is_some_and(is_adj_noun_prev)
+        && !has_non_adj_noun;
     let is_cap_non_nominal = !has_noun_or_name_tag(&tok.tags)
         && !after_indicator
         && lower_tags.iter().all(|t| {
-            t.starts_with("ADV:")
+            t == "ZUS"
+                || t.starts_with("ADV:")
                 || t.starts_with("PRP:")
                 || t.starts_with("KON:")
                 || t.starts_with("PRT:")
                 || t.starts_with("PRO:")
                 || t.starts_with("ART:")
                 || t.starts_with("ADJ:PRD")
+                || t.starts_with("PA1:")
                 || t.starts_with("PA2:")
+                || t.starts_with("VER:PA1:")
                 || t.starts_with("VER:PA2:")
                 || t.starts_with("VER:AUX:")
                 || t.starts_with("VER:MOD:")
@@ -2021,6 +2038,62 @@ fn check_de_case_upper(
             "Außer am Satzanfang werden nur Nomen und Eigennamen großgeschrieben.",
             vec![lower],
         );
+    }
+}
+
+/// LT 6.8 `MIT_FREUNDLICHEN_SPELLING_RULE` (`de-DE-AT/grammar.xml`):
+/// flags wrong casing in `Mit freundlichen Grüßen` (e.g. `Mit Freundlichen Grüßen`, `Mit freundlichen grüßen`).
+pub(crate) fn mit_freundlichen_spelling(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 0;
+        while i + 2 < sent.len() {
+            let t0 = &sent[i];
+            let t1 = &sent[i + 1];
+            let t2 = &sent[i + 2];
+            if !is_sent_start(t0)
+                && !t0.immunized
+                && !t1.immunized
+                && !t2.immunized
+                && matches!(t0.text.as_str(), "Mit" | "mit")
+            {
+                if t1.text == "Freundlichen"
+                    && matches!(
+                        t2.text.as_str(),
+                        "Grüßen" | "Grüssen" | "grüßen" | "grüssen"
+                    )
+                {
+                    ctx.push(
+                        out,
+                        t1.span,
+                        "MIT_FREUNDLICHEN_SPELLING_RULE",
+                        "CASING",
+                        "In der Grußformel wird „freundlichen“ kleingeschrieben.",
+                        vec!["freundlichen".to_owned()],
+                    );
+                }
+                if matches!(t1.text.as_str(), "freundlichen" | "Freundlichen")
+                    && matches!(t2.text.as_str(), "grüßen" | "grüssen")
+                {
+                    let sugg = if t2.text == "grüssen" {
+                        "Grüssen"
+                    } else {
+                        "Grüßen"
+                    };
+                    ctx.push(
+                        out,
+                        t2.span,
+                        "MIT_FREUNDLICHEN_SPELLING_RULE",
+                        "CASING",
+                        "In der Grußformel wird „Grüßen“ großgeschrieben.",
+                        vec![sugg.to_owned()],
+                    );
+                }
+                i += 3;
+                continue;
+            }
+            i += 1;
+        }
     }
 }
 

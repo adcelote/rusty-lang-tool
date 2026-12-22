@@ -145,6 +145,7 @@ impl JavaRules {
                 de::agreement(&ctx, &self.de_data, &mut out);
                 de::verb_agreement(&ctx, &self.de_data, &mut out);
                 de::case_rule(&ctx, &self.de_data, &mut out);
+                de::mit_freundlichen_spelling(&ctx, &mut out);
                 de::comma_relative_clause(&ctx, &mut out);
             }
             _ => {}
@@ -518,5 +519,55 @@ mod tests {
             .map(|s| s.replacement.as_str())
             .collect();
         assert_eq!(rel_sugs, vec!["Menschen, die"]);
+    }
+
+    #[test]
+    fn de_v7_nog_ver_imp_and_mit_freundlichen() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "das Kosten. ein spezifisches Beruf. Mit Freundlichen grüßen.";
+        let tokens = vec![
+            sent_start(0),
+            tok("das", 0, &["ART:DEF:NOM:SIN:NEU"], &["der"]),
+            tok("Kosten", 4, &["SUB:NOM:PLU:NOG"], &["Kosten"]),
+            tok(".", 10, &["PKT"], &["."]),
+            sent_start(12),
+            tok(
+                "ein",
+                12,
+                &["ART:IND:NOM:SIN:MAS", "ART:IND:NOM:SIN:NEU"],
+                &["ein"],
+            ),
+            tok(
+                "spezifisches",
+                16,
+                &["ADJ:NOM:SIN:NEU:GRU:IND"],
+                &["spezifisch"],
+            ),
+            tok(
+                "Beruf",
+                29,
+                &["SUB:NOM:SIN:MAS", "VER:IMP:SIN:NON"],
+                &["Beruf"],
+            ),
+            tok(".", 34, &["PKT"], &["."]),
+            sent_start(36),
+            tok("Mit", 36, &["PRP:MOD:DAT"], &["mit"]),
+            tok("Freundlichen", 40, &["SUB:DAT:PLU:ADJ"], &["freundlich"]),
+            tok("grüßen", 53, &["VER:INF:SFT"], &["grüßen"]),
+            tok(".", 59, &["PKT"], &["."]),
+        ];
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let agr_spans: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "DE_AGREEMENT")
+            .map(|d| &text[d.span.start..d.span.end])
+            .collect();
+        assert_eq!(agr_spans, vec!["das Kosten", "ein spezifisches Beruf"]);
+        let greet: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "MIT_FREUNDLICHEN_SPELLING_RULE")
+            .map(|d| &text[d.span.start..d.span.end])
+            .collect();
+        assert_eq!(greet, vec!["Freundlichen", "grüßen"]);
     }
 }
