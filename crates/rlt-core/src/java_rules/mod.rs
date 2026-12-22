@@ -386,4 +386,48 @@ mod tests {
         let diags = jr.diagnostics(text, &tokens, None, None);
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
     }
+
+    #[test]
+    fn de_v5_quotes_agreement_and_case_guards() {
+        let jr = rules("de", &JavaRulesData::default());
+
+        // Sentence-start straight quotes must pair (empty SENT_START must not trigger digit skip).
+        let q_text = "\"Ja\".";
+        let q_tokens = vec![
+            sent_start(0),
+            tok("\"", 0, &["UNKNOWN"], &[]),
+            tok("Ja", 1, &["SUB:NOM:SIN:NEU"], &["Ja"]),
+            tok("\"", 3, &["UNKNOWN"], &[]),
+            tok(".", 4, &["PKT"], &["."]),
+        ];
+        assert!(
+            jr.diagnostics(q_text, &q_tokens, None, None).is_empty(),
+            "\"Ja\". must not trigger DE_UNPAIRED_QUOTES"
+        );
+
+        // `:STV`-only `man`, `der einen Seite`, `Sehr geehrte`, `Polnisch` must not fire;
+        // `ein sehr spezielle Gruppe` must trigger DE_AGREEMENT.
+        let text = "man Wege und der einen Seite ein sehr spezielle Gruppe.";
+        let tokens = vec![
+            sent_start(0),
+            tok("man", 0, &["PRO:IND:NOM:SIN:ALG:STV"], &["man"]),
+            tok("Wege", 4, &["SUB:AKK:PLU:MAS"], &["Weg"]),
+            tok("und", 9, &["KON:NEB"], &["und"]),
+            tok("der", 13, &["ART:DEF:DAT:SIN:FEM"], &["der"]),
+            tok("einen", 17, &["ART:IND:AKK:SIN:MAS"], &["ein"]),
+            tok("Seite", 23, &["SUB:DAT:SIN:FEM"], &["Seite"]),
+            tok("ein", 29, &["ART:IND:NOM:SIN:NEU"], &["ein"]),
+            tok("sehr", 33, &["ADV:MOD"], &["sehr"]),
+            tok("spezielle", 38, &["ADJ:AKK:SIN:FEM:GRU:IND"], &["speziell"]),
+            tok("Gruppe", 48, &["SUB:AKK:SIN:FEM"], &["Gruppe"]),
+            tok(".", 54, &["PKT"], &["."]),
+        ];
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let agr: Vec<_> = diags.iter().filter(|d| d.code == "DE_AGREEMENT").collect();
+        assert_eq!(agr.len(), 1, "expected only Det+Adv+Adj+Noun: {diags:?}");
+        assert_eq!(
+            &text[agr[0].span.start..agr[0].span.end],
+            "ein sehr spezielle Gruppe"
+        );
+    }
 }

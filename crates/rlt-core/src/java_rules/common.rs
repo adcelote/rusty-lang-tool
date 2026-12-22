@@ -844,7 +844,7 @@ fn check_paired_symbols(
     for range in ctx.sentences {
         let sent = &ctx.tokens[range.clone()];
         for (i, tok) in sent.iter().enumerate() {
-            if is_sent_start(tok) || tok.immunized {
+            if is_sent_start(tok) {
                 continue;
             }
             let s = tok.text.as_str();
@@ -1051,6 +1051,7 @@ pub(crate) fn unpaired_quotes(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                         && sent[i - 1].text.ends_with('s');
                     // Prime/feet marker after digit (`5'`)
                     let prev_digit = i > 0
+                        && !sent[i - 1].text.is_empty()
                         && sent[i - 1].span.end == tok.span.start
                         && sent[i - 1].text.chars().all(|c| c.is_ascii_digit());
                     (prev_glued_alpha && (next_glued_alpha || next_is_s || prev_ends_s))
@@ -1092,6 +1093,7 @@ pub(crate) fn unpaired_quotes(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                     // Skip straight quote used as inch/arcsecond mark after digits (`5"`).
                     s == "\""
                         && i > 0
+                        && !sent[i - 1].text.is_empty()
                         && sent[i - 1].span.end == sent[i].span.start
                         && sent[i - 1].text.chars().all(|c| c.is_ascii_digit())
                 },
