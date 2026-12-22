@@ -146,6 +146,7 @@ impl JavaRules {
                 de::verb_agreement(&ctx, &self.de_data, &mut out);
                 de::case_rule(&ctx, &self.de_data, &mut out);
                 de::mit_freundlichen_spelling(&ctx, &mut out);
+                de::empfohlene_zusammenschreibung(&ctx, &mut out);
                 de::comma_relative_clause(&ctx, &mut out);
             }
             _ => {}
@@ -655,5 +656,43 @@ mod tests {
             .map(|d| &text[d.span.start..d.span.end])
             .collect();
         assert_eq!(case_hits, vec!["Bis"], "unexpected DE_CASE hits: {diags:?}");
+    }
+
+    #[test]
+    fn de_v9_empfohlene_zusammenschreibung() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "kennen lernen. kennen zu lernen. im Stande. so dass. Mit Hilfe.";
+        let mut cursor = 0;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[&str]| {
+            tokens.push(sent_start(at(items[0], cursor)));
+            for &s in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, &["UNKNOWN"], &[]));
+            }
+        };
+        push_sent(&["kennen", "lernen", "."]);
+        push_sent(&["kennen", "zu", "lernen", "."]);
+        push_sent(&["im", "Stande", "."]);
+        push_sent(&["so", "dass", "."]);
+        push_sent(&["Mit", "Hilfe", "."]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let sugs: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "EMPFOHLENE_ZUSAMMENSCHREIBUNG")
+            .map(|d| d.suggestions[0].replacement.as_str())
+            .collect();
+        assert_eq!(
+            sugs,
+            vec![
+                "kennenlernen",
+                "kennenzulernen",
+                "imstande",
+                "sodass",
+                "Mithilfe"
+            ]
+        );
     }
 }
