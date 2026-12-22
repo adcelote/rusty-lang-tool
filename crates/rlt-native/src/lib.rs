@@ -454,6 +454,12 @@ impl Engine for NativeEngine {
             None => self.words.is_known(candidate),
         }
     }
+
+    fn suggestion_frequency(&self, candidate: &str) -> i32 {
+        self.spelling
+            .as_ref()
+            .map_or(0, |spelling| spelling.word_frequency(candidate))
+    }
 }
 
 /// The POS dictionary as a morfologik automaton, from its `.dict` bytes and `.info` text.

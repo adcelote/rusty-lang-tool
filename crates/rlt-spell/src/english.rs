@@ -88,6 +88,24 @@ impl English {
             .chain(self.plain.as_ref())
             .all(|d| speller_is_misspelled(d, word))
     }
+
+    /// Frequency class 0..=25 from `en_US.dict`, falling back to lowercase if the exact form has
+    /// no entry (e.g. sentence-initial capitalization).
+    pub(crate) fn frequency(&self, word: &str) -> i32 {
+        speller(&self.binary).map_or(0, |s| {
+            let exact = s.frequency(word);
+            if exact > 0 {
+                exact
+            } else {
+                let lower = word.to_lowercase();
+                if lower == word {
+                    0
+                } else {
+                    s.frequency(&lower)
+                }
+            }
+        })
+    }
 }
 
 /// `MorfologikSpeller.isMisspelled` (lines 98-105).

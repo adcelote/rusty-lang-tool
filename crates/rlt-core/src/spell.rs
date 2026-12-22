@@ -400,18 +400,30 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         );
     }
 
-    let mut ranked: Vec<(u8, u8, usize, String)> = best
+    rank_and_take_suggestions(engine, out, best)
+}
+
+fn rank_and_take_suggestions<E: Engine>(
+    engine: &E,
+    mut out: Vec<String>,
+    best: HashMap<String, (u8, u8, usize)>,
+) -> Vec<Suggestion> {
+    let mut ranked: Vec<(u8, u8, i32, usize, String)> = best
         .into_iter()
-        .map(|(cand, (cost, case_mismatch, len_diff))| (cost, case_mismatch, len_diff, cand))
+        .map(|(cand, (cost, case_mismatch, len_diff))| {
+            let freq = engine.suggestion_frequency(&cand);
+            (cost, case_mismatch, freq, len_diff, cand)
+        })
         .collect();
     ranked.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
 
-    for (_, _, _, cand) in ranked {
+    for (_, _, _, _, cand) in ranked {
         if out.len() >= MAX_SUGGESTIONS {
             break;
         }
@@ -1221,5 +1233,43 @@ mod tests {
         assert_eq!(diags[1].suggestions[0].replacement, "Männer");
         assert_eq!(diags[2].suggestions[0].replacement, "Möglichkeiten");
         assert_eq!(diags[3].suggestions[0].replacement, "öffentlichen");
+    }
+
+    #[test]
+    fn frequency_breaks_equal_cost_ties() {
+        struct FreqEngine;
+        impl Engine for FreqEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "subspace" | "substance")
+            }
+            fn suggestion_frequency(&self, candidate: &str) -> i32 {
+                match candidate {
+                    "substance" => 15,
+                    "subspace" => 3,
+                    _ => 0,
+                }
+            }
+        }
+        let diags = spelling_diagnostics(
+            &FreqEngine,
+            &Analysis {
+                tokens: vec![token("substace")],
+            },
+            ASCII_ALPHABET,
+            "misspelled",
+            -10,
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            diags[0]
+                .suggestions
+                .iter()
+                .map(|s| s.replacement.as_str())
+                .collect::<Vec<_>>(),
+            ["substance", "subspace"]
+        );
     }
 }
