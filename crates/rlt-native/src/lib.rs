@@ -460,6 +460,10 @@ impl Engine for NativeEngine {
             .as_ref()
             .map_or(0, |spelling| spelling.word_frequency(candidate))
     }
+
+    fn checks_two_letter_words(&self) -> bool {
+        self.spelling.is_some()
+    }
 }
 
 /// The POS dictionary as a morfologik automaton, from its `.dict` bytes and `.info` text.

@@ -43,13 +43,18 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
 ) -> Vec<Diagnostic> {
     let alphabet: Vec<char> = alphabet.chars().collect();
     let ascii_ok = ascii_mask(&alphabet);
+    let min_len = if engine.checks_two_letter_words() {
+        2
+    } else {
+        MIN_LEN
+    };
     let mut diagnostics = Vec::new();
     for token in &analysis.tokens {
         // LT's spellers pass over immunized or ignore_spelling tokens (`HunspellRule.java:469`,
         // `MorfologikSpellerRule.java:270`, v6.8).
         if token.immunized
             || token.ignore_spelling
-            || !is_checkable_with_mask(&token.text, &alphabet, &ascii_ok)
+            || !is_checkable_with_mask(&token.text, &alphabet, &ascii_ok, min_len)
             || engine.is_spelled_correctly(&token.text)
         {
             continue;
@@ -83,12 +88,17 @@ fn ascii_mask(alphabet: &[char]) -> [bool; 128] {
     ascii_ok
 }
 
-/// A token is checkable if it is a run of at least [`MIN_LEN`] letters all drawn from `alphabet`
+/// A token is checkable if it is a run of at least `min_len` letters all drawn from `alphabet`
 /// (case-insensitively) — this skips numbers, punctuation, URLs and mixed alphanumerics, which a
 /// lexicon would wrongly flag, and tokens in a different script than the active language.
-fn is_checkable_with_mask(word: &str, alphabet: &[char], ascii_ok: &[bool; 128]) -> bool {
+fn is_checkable_with_mask(
+    word: &str,
+    alphabet: &[char],
+    ascii_ok: &[bool; 128],
+    min_len: usize,
+) -> bool {
     if word.is_ascii() {
-        return word.len() >= MIN_LEN && word.bytes().all(|b| ascii_ok[usize::from(b)]);
+        return word.len() >= min_len && word.bytes().all(|b| ascii_ok[usize::from(b)]);
     }
     let mut len = 0;
     for c in word.chars() {
@@ -100,12 +110,12 @@ fn is_checkable_with_mask(word: &str, alphabet: &[char], ascii_ok: &[bool; 128])
             return false;
         }
     }
-    len >= MIN_LEN
+    len >= min_len
 }
 
 #[cfg(test)]
 fn is_checkable(word: &str, alphabet: &[char]) -> bool {
-    is_checkable_with_mask(word, alphabet, &ascii_mask(alphabet))
+    is_checkable_with_mask(word, alphabet, &ascii_mask(alphabet), MIN_LEN)
 }
 
 /// Fuzz/test hook: the count of edit-distance-1 candidates for `word` over `alphabet`. Exercises the
@@ -336,6 +346,12 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         }
     } else if !push_spelled(&mut out, engine, word, &lower) && cap_lower != lower {
         push_spelled(&mut out, engine, word, &cap_lower);
+    }
+    if !word_is_all_upper && word_char_len == 2 && !word.contains('ß') {
+        let upper = word.to_uppercase();
+        if upper != word {
+            push_spelled(&mut out, engine, word, &upper);
+        }
     }
 
     if lower.contains('ß') || lower.contains("ss") {
@@ -1306,5 +1322,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["und", "eng"]
         );
+    }
+
+    #[test]
+    fn two_letter_words_when_enabled() {
+        struct ShortEngine(bool);
+        impl Engine for ShortEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "und" | "PC" | "in")
+            }
+            fn suggestion_frequency(&self, candidate: &str) -> i32 {
+                match candidate {
+                    "und" => 25,
+                    "in" => 15,
+                    _ => 0,
+                }
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                self.0
+            }
+        }
+        let analysis = Analysis {
+            tokens: vec![token("un"), token("Pc"), token("in")],
+        };
+        assert_eq!(
+            spelling_diagnostics(&ShortEngine(false), &analysis, ASCII_ALPHABET, "m", -10),
+            [] as [Diagnostic; 0]
+        );
+        let diags = spelling_diagnostics(&ShortEngine(true), &analysis, ASCII_ALPHABET, "m", -10);
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].suggestions[0].replacement, "und");
+        assert_eq!(diags[1].suggestions[0].replacement, "PC");
     }
 }

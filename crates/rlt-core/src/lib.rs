@@ -256,6 +256,12 @@ pub trait Engine {
     fn suggestion_frequency(&self, _candidate: &str) -> i32 {
         0
     }
+
+    /// Whether L1 spell checking should also inspect 2-letter tokens (safe when backed by a
+    /// dedicated `spell.rkyv` dictionary that accepts valid short words and abbreviations).
+    fn checks_two_letter_words(&self) -> bool {
+        false
+    }
 }
 
 /// L2 — rule-based grammar/style checking seam.
@@ -394,6 +400,9 @@ impl<E: Engine, G: GrammarChecker> Engine for Composite<E, G> {
     fn suggestion_frequency(&self, candidate: &str) -> i32 {
         self.engine.suggestion_frequency(candidate)
     }
+    fn checks_two_letter_words(&self) -> bool {
+        self.engine.checks_two_letter_words()
+    }
 }
 
 impl<E: Engine, G: GrammarChecker> GrammarChecker for Composite<E, G> {
@@ -446,6 +455,9 @@ impl<B: Engine + GrammarChecker, G: GrammarChecker> Engine for WithGrammar<B, G>
     }
     fn suggestion_frequency(&self, candidate: &str) -> i32 {
         self.inner.suggestion_frequency(candidate)
+    }
+    fn checks_two_letter_words(&self) -> bool {
+        self.inner.checks_two_letter_words()
     }
 }
 
