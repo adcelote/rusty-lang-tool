@@ -667,7 +667,7 @@ fn suggest_det_noun_pairs(
     // Otherwise, prioritize minimum edit distance (e.g. `der Ziel -> dem Ziel`, `dem Gesellschaft -> der Gesellschaft`), then case rank.
     let mut ranked: Vec<(usize, usize, String)> = Vec::new();
     let mut push_cand = |c_rank: u8, cand: String| {
-        if cand == orig_pair || ranked.iter().any(|(_, _, existing)| existing == &cand) {
+        if cand == orig_pair {
             return;
         }
         let dist = edit_distance_chars(&cand, &orig_pair);
@@ -676,7 +676,14 @@ fn suggest_det_noun_pairs(
         } else {
             (dist, usize::from(c_rank))
         };
-        ranked.push((key.0, key.1, cand));
+        if let Some(existing) = ranked.iter_mut().find(|(_, _, c)| c == &cand) {
+            if key < (existing.0, existing.1) {
+                existing.0 = key.0;
+                existing.1 = key.1;
+            }
+        } else {
+            ranked.push((key.0, key.1, cand));
+        }
     };
 
     // Option A: inflect determiner to match noun
@@ -776,7 +783,7 @@ fn suggest_det_adjs_for_noun(
         }
         parts.push(noun_tok.text.as_str());
         let cand = parts.join(" ");
-        if cand != orig && !ranked.iter().any(|(_, _, c)| c == &cand) {
+        if cand != orig {
             let c_rank = case_rank(nc.kasus, pref);
             let dist = edit_distance_chars(&cand, &orig);
             let key = if pref.is_some() {
@@ -784,7 +791,14 @@ fn suggest_det_adjs_for_noun(
             } else {
                 (dist, usize::from(c_rank))
             };
-            ranked.push((key.0, key.1, cand));
+            if let Some(existing) = ranked.iter_mut().find(|(_, _, c)| c == &cand) {
+                if key < (existing.0, existing.1) {
+                    existing.0 = key.0;
+                    existing.1 = key.1;
+                }
+            } else {
+                ranked.push((key.0, key.1, cand));
+            }
         }
     }
     ranked.sort_by(|a, b| {
@@ -2234,6 +2248,190 @@ pub(crate) fn empfohlene_zusammenschreibung(ctx: &RuleCtx<'_>, out: &mut Vec<Dia
                 }
             }
             i += 1;
+        }
+    }
+}
+
+/// LT 6.8 `NACH_HAUS` (`de/style.xml`): recommends `nach/zu Hause` over `nach/zu Haus`.
+pub(crate) fn nach_haus(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        for i in 0..sent.len().saturating_sub(1) {
+            let prep = &sent[i];
+            let haus = &sent[i + 1];
+            if is_sent_start(prep)
+                || prep.immunized
+                || haus.immunized
+                || haus.text != "Haus"
+                || !matches!(prep.text.as_str(), "nach" | "Nach" | "zu" | "Zu")
+            {
+                continue;
+            }
+            // Skip `je nach Haus`, `Haus zu Haus`, and noun/genitive continuations (`zu Haus und Hof`).
+            if i > 0
+                && matches!(
+                    fold_case(&sent[i - 1].text).collect::<String>().as_str(),
+                    "je" | "haus"
+                )
+            {
+                continue;
+            }
+            if sent.get(i + 2).is_some_and(|n| {
+                n.tags.iter().any(|t| {
+                    t.starts_with("SUB:")
+                        || t.starts_with("EIG:")
+                        || t == "UNKNOWN"
+                        || t.contains(":GEN:")
+                })
+            }) {
+                continue;
+            }
+            ctx.push(
+                out,
+                haus.span,
+                "NACH_HAUS",
+                "STYLE",
+                "Meinten Sie „Hause“?",
+                vec!["Hause".to_owned()],
+            );
+        }
+    }
+}
+
+/// LT 6.8 `F_ANSTATT_PH` (`de/style.xml`): recommends Duden `f` spellings for common `ph` stems.
+pub(crate) fn f_anstatt_ph(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    const STEMS: &[(&str, &str)] = &[
+        ("phantas", "fantas"),
+        ("geograph", "geograf"),
+        ("biograph", "biograf"),
+        ("photograph", "fotograf"),
+        ("telephon", "telefon"),
+        ("delphin", "delfin"),
+        ("mikrophon", "mikrofon"),
+        ("graphik", "grafik"),
+        ("orthograph", "orthograf"),
+    ];
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let has_en_title = sent.iter().any(|t| {
+            matches!(
+                fold_case(&t.text).collect::<String>().as_str(),
+                "the" | "of"
+            )
+        });
+        if has_en_title {
+            continue;
+        }
+        for tok in sent {
+            if is_sent_start(tok)
+                || tok.immunized
+                || !(tok.text.contains("ph") || tok.text.contains("Ph"))
+            {
+                continue;
+            }
+            let lower: String = fold_case(&tok.text).collect();
+            for &(ph_stem, f_stem) in STEMS {
+                if let Some(rest) = lower.strip_prefix(ph_stem) {
+                    let mut repl = format!("{f_stem}{rest}");
+                    if tok.text.chars().next().is_some_and(char::is_uppercase) {
+                        repl = uppercase_first_char(&repl);
+                    }
+                    ctx.push(
+                        out,
+                        tok.span,
+                        "F_ANSTATT_PH",
+                        "STYLE",
+                        "Die Schreibung mit „f“ wird hier empfohlen.",
+                        vec![repl],
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// LT 6.8 `ERSTE_PERSON_SIN_OHNE_E` (`de/style.xml`): recommends `-e` ending on first-person
+/// singular verbs adjacent to `ich` (e.g. `ich brauch` -> `brauche`, `denk ich` -> `denke`).
+pub(crate) fn erste_person_sin_ohne_e(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    let Some(lex) = ctx.lexicon else {
+        return;
+    };
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        for i in 0..sent.len() {
+            let tok = &sent[i];
+            if is_sent_start(tok) || tok.immunized {
+                continue;
+            }
+            let w = tok.text.as_str();
+            if w.len() < 3
+                || !w.chars().all(char::is_lowercase)
+                || w.ends_with('e')
+                || matches!(
+                    w,
+                    "hab"
+                        | "dank"
+                        | "bin"
+                        | "war"
+                        | "will"
+                        | "kann"
+                        | "muss"
+                        | "soll"
+                        | "darf"
+                        | "mag"
+                        | "weiß"
+                        | "weiss"
+                )
+            {
+                continue;
+            }
+            let prev_ich = i > 0
+                && !is_sent_start(&sent[i - 1])
+                && matches!(sent[i - 1].text.as_str(), "ich" | "Ich");
+            let next_ich = sent
+                .get(i + 1)
+                .is_some_and(|n| matches!(n.text.as_str(), "ich"));
+            if !prev_ich && !next_ich {
+                continue;
+            }
+            // Skip elided forms followed by an apostrophe (`denk' ich`).
+            if sent
+                .get(i + 1)
+                .is_some_and(|n| matches!(n.text.as_str(), "'" | "’"))
+            {
+                continue;
+            }
+            // Only flag verbs that are tagged as imperative singular (`VER:IMP:SIN:*`)
+            // and whose `+ "e"` form is a valid `VER:1:SIN:PRÄ:*` verb.
+            if !tok.tags.iter().any(|t| t.starts_with("VER:IMP:SIN:")) {
+                continue;
+            }
+            if tok.tags.iter().any(|t| {
+                t.starts_with("VER:1:SIN:PRÄ:")
+                    || t.starts_with("VER:MOD:")
+                    || t.starts_with("VER:AUX:")
+                    || t.starts_with("PRP:")
+                    || t.starts_with("ADV:")
+                    || t.starts_with("KON:")
+            }) {
+                continue;
+            }
+            let with_e = format!("{w}e");
+            if lex
+                .word_tags(&with_e)
+                .iter()
+                .any(|t| t.starts_with("VER:1:SIN:PRÄ:"))
+            {
+                ctx.push(
+                    out,
+                    tok.span,
+                    "ERSTE_PERSON_SIN_OHNE_E",
+                    "STYLE",
+                    "In der Standardsprache endet die 1. Person Singular meist auf „-e“.",
+                    vec![with_e],
+                );
+            }
         }
     }
 }
