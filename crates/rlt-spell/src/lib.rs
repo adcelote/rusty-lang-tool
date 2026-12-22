@@ -208,6 +208,18 @@ impl LtSpelling {
         }
     }
 
+    /// Frequency class 0..=25 from the language's binary Morfologik dictionary (`getFrequency`),
+    /// or `0` when unavailable (e.g. German Hunspell artifacts without a Morfologik frequency
+    /// dictionary).
+    #[must_use]
+    pub fn word_frequency(&self, word: &str) -> i32 {
+        match &self.checker {
+            Checker::English(e) => e.frequency(word),
+            Checker::German(_) => 0,
+            Checker::Spanish(s) => s.frequency(word),
+        }
+    }
+
     /// `MultitokenSpeller.getSuggestions(original, accepted_by_speller)`: suggestions for a phrase,
     /// where `accepted_by_speller` says whether the speller accepts all of its tokens.
     #[must_use]

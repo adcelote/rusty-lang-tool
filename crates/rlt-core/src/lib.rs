@@ -250,6 +250,12 @@ pub trait Engine {
     fn is_valid_suggestion(&self, candidate: &str) -> bool {
         self.is_spelled_correctly(candidate)
     }
+
+    /// Relative word frequency (higher is more common) used to rank L1 spelling suggestions.
+    /// Defaults to `0` when the engine has no frequency dictionary.
+    fn suggestion_frequency(&self, _candidate: &str) -> i32 {
+        0
+    }
 }
 
 /// L2 — rule-based grammar/style checking seam.
@@ -385,6 +391,9 @@ impl<E: Engine, G: GrammarChecker> Engine for Composite<E, G> {
     fn is_valid_suggestion(&self, candidate: &str) -> bool {
         self.engine.is_valid_suggestion(candidate)
     }
+    fn suggestion_frequency(&self, candidate: &str) -> i32 {
+        self.engine.suggestion_frequency(candidate)
+    }
 }
 
 impl<E: Engine, G: GrammarChecker> GrammarChecker for Composite<E, G> {
@@ -434,6 +443,9 @@ impl<B: Engine + GrammarChecker, G: GrammarChecker> Engine for WithGrammar<B, G>
     }
     fn is_valid_suggestion(&self, candidate: &str) -> bool {
         self.inner.is_valid_suggestion(candidate)
+    }
+    fn suggestion_frequency(&self, candidate: &str) -> i32 {
+        self.inner.suggestion_frequency(candidate)
     }
 }
 
