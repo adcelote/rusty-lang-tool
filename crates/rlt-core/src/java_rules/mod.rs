@@ -145,6 +145,7 @@ impl JavaRules {
                 de::agreement(&ctx, &self.de_data, &mut out);
                 de::verb_agreement(&ctx, &self.de_data, &mut out);
                 de::case_rule(&ctx, &self.de_data, &mut out);
+                de::comma_relative_clause(&ctx, &mut out);
             }
             _ => {}
         }
@@ -429,5 +430,93 @@ mod tests {
             &text[agr[0].span.start..agr[0].span.end],
             "ein sehr spezielle Gruppe"
         );
+    }
+
+    #[test]
+    fn de_v6_relative_comma_contracted_prep_inverted_verb_and_curly_quotes() {
+        let jr = rules("de", &JavaRulesData::default());
+
+        // Both ‘…’ and ‚…‘ must pair without DE_UNPAIRED_QUOTES.
+        let q1 = "Ein ‘Quick Fix’ und ‚Test‘.";
+        let q1_tokens = vec![
+            sent_start(0),
+            tok("Ein", 0, &["ART:IND:NOM:SIN:MAS"], &["ein"]),
+            tok("‘", 4, &["PKT"], &[]),
+            tok("Quick", 7, &["UNKNOWN"], &[]),
+            tok("Fix", 13, &["UNKNOWN"], &[]),
+            tok("’", 16, &["PKT"], &[]),
+            tok("und", 20, &["KON:NEB"], &["und"]),
+            tok("‚", 24, &["PKT"], &[]),
+            tok("Test", 27, &["SUB:NOM:SIN:MAS"], &["Test"]),
+            tok("‘", 31, &["PKT"], &[]),
+            tok(".", 34, &["PKT"], &["."]),
+        ];
+        let q1_diags = jr.diagnostics(q1, &q1_tokens, None, None);
+        assert!(
+            q1_diags.iter().all(|d| d.code != "DE_UNPAIRED_QUOTES"),
+            "unexpected quote diagnostics: {q1_diags:?}"
+        );
+
+        // Contracted prep (`zur Widerstand` -> `zum Widerstand`) + inverted verb (`Kann du`).
+        let g = "Kann du zur Widerstand? Menschen die an ihm arbeiten. Der Verlust der Arbeit ist groß.";
+        let g_tokens = vec![
+            sent_start(0),
+            tok(
+                "Kann",
+                0,
+                &["VER:MOD:1:SIN:PRÄ", "VER:MOD:3:SIN:PRÄ"],
+                &["können"],
+            ),
+            tok("du", 5, &["PRO:PER:NOM:SIN:ALG:2:B"], &["du"]),
+            tok("zur", 8, &["PRP:LOK+TMP:DAT"], &["zu"]),
+            tok("Widerstand", 12, &["SUB:DAT:SIN:MAS"], &["Widerstand"]),
+            tok("?", 22, &["PKT"], &["?"]),
+            sent_start(24),
+            tok("Menschen", 24, &["SUB:NOM:PLU:MAS"], &["Mensch"]),
+            tok(
+                "die",
+                33,
+                &["ART:DEF:NOM:PLU:MAS", "PRO:REL:NOM:PLU:MAS"],
+                &["der"],
+            ),
+            tok("an", 37, &["PRP:LOK:DAT"], &["an"]),
+            tok("ihm", 40, &["PRO:PER:DAT:SIN:MAS"], &["er"]),
+            tok("arbeiten", 44, &["VER:3:PLU:PRÄ:SFT"], &["arbeiten"]),
+            tok(".", 52, &["PKT"], &["."]),
+            sent_start(54),
+            tok("Der", 54, &["ART:DEF:NOM:SIN:MAS"], &["der"]),
+            tok("Verlust", 58, &["SUB:NOM:SIN:MAS"], &["Verlust"]),
+            tok("der", 66, &["ART:DEF:GEN:SIN:FEM"], &["der"]),
+            tok("Arbeit", 70, &["SUB:GEN:SIN:FEM"], &["Arbeit"]),
+            tok("ist", 77, &["VER:3:SIN:PRÄ:NON"], &["sein"]),
+            tok("groß", 81, &["ADJ:PRD:GRU"], &["groß"]),
+            tok(".", 85, &["PKT"], &["."]),
+        ];
+        let g_diags = jr.diagnostics(g, &g_tokens, None, None);
+        let codes: Vec<_> = g_diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"DE_VERBAGREEMENT"), "{g_diags:?}");
+        assert!(codes.contains(&"DE_AGREEMENT"), "{g_diags:?}");
+        let agr = g_diags.iter().find(|d| d.code == "DE_AGREEMENT").unwrap();
+        let agr_sugs: Vec<&str> = agr
+            .suggestions
+            .iter()
+            .map(|s| s.replacement.as_str())
+            .collect();
+        assert_eq!(agr_sugs, vec!["zum Widerstand"]);
+        let rel: Vec<_> = g_diags
+            .iter()
+            .filter(|d| d.code == "COMMA_IN_FRONT_RELATIVE_CLAUSE")
+            .collect();
+        assert_eq!(
+            rel.len(),
+            1,
+            "expected only relative clause, not genitive NP: {g_diags:?}"
+        );
+        let rel_sugs: Vec<&str> = rel[0]
+            .suggestions
+            .iter()
+            .map(|s| s.replacement.as_str())
+            .collect();
+        assert_eq!(rel_sugs, vec!["Menschen, die"]);
     }
 }
