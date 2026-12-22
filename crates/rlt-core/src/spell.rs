@@ -372,6 +372,7 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         engine,
         word,
         &lower,
+        alphabet,
         word_starts_upper,
         word_char_len,
         &mut best,
@@ -387,7 +388,7 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         &mut best,
     );
 
-    if out.is_empty() && best.is_empty() && (5..=16).contains(&word_char_len) {
+    if out.is_empty() && best.is_empty() && (5..=24).contains(&word_char_len) {
         collect_edit2_fallback(
             engine,
             word,
@@ -502,17 +503,33 @@ fn collect_edit1_candidates<E: Engine>(
     });
 }
 
-/// High-frequency phonetic digraph rewrites (`f↔ph`, e.g. `periferal` -> `peripheral`).
+/// High-frequency phonetic and orthographic digraph rewrites (`f↔ph`, `ie↔ei`, and — when the
+/// language alphabet contains German umlauts — `ae→ä`, `oe→ö`, `ue→ü`, `eu↔äu`, `ai↔ei`, `th→t`).
 fn collect_digraph_candidates<E: Engine>(
     engine: &E,
     word: &str,
     lower: &str,
+    alphabet: &[char],
     word_starts_upper: bool,
     word_char_len: usize,
     best: &mut HashMap<String, (u8, u8, usize)>,
 ) {
+    let has_umlauts = alphabet.contains(&'ä') && alphabet.contains(&'ö') && alphabet.contains(&'ü');
+    let mut rules: Vec<(&str, &str)> = vec![("ph", "f"), ("f", "ph"), ("ie", "ei"), ("ei", "ie")];
+    if has_umlauts {
+        rules.extend_from_slice(&[
+            ("ae", "ä"),
+            ("oe", "ö"),
+            ("ue", "ü"),
+            ("eu", "äu"),
+            ("äu", "eu"),
+            ("ai", "ei"),
+            ("ei", "ai"),
+            ("th", "t"),
+        ]);
+    }
     let mut buf = String::with_capacity(lower.len() + 2);
-    for (from, to) in [("ph", "f"), ("f", "ph")] {
+    for (from, to) in rules {
         for (idx, _) in lower.match_indices(from) {
             buf.clear();
             buf.push_str(&lower[..idx]);
@@ -533,6 +550,19 @@ fn collect_digraph_candidates<E: Engine>(
                     word_char_len,
                     word,
                 );
+            } else if !word_starts_upper {
+                let cap = capitalize_first(&buf);
+                if cap != cand && engine.is_valid_suggestion(&cap) {
+                    record_candidate(
+                        engine,
+                        best,
+                        &cap,
+                        2,
+                        word_starts_upper,
+                        word_char_len,
+                        word,
+                    );
+                }
             }
         }
     }
@@ -558,6 +588,19 @@ fn collect_edit2_fallback<E: Engine>(
     let n = bounds.len();
     let mut hop1 = BTreeSet::new();
     let mut buf = String::with_capacity(lower.len() + 2);
+    // Seed ASCII-umlaut replacements (`ae→ä`, `oe→ö`, `ue→ü`) for long German learner typos
+    // like `oeffentllichen -> öffentlichen`, `Univesitaeten -> Universitäten`.
+    if alphabet.contains(&'ä') && alphabet.contains(&'ö') && alphabet.contains(&'ü') {
+        for (from, to) in [("ae", "ä"), ("oe", "ö"), ("ue", "ü")] {
+            for (idx, _) in lower.match_indices(from) {
+                buf.clear();
+                buf.push_str(&lower[..idx]);
+                buf.push_str(to);
+                buf.push_str(&lower[idx + from.len()..]);
+                hop1.insert(buf.clone());
+            }
+        }
+    }
     // Deletes
     for &(s, e, _) in &bounds {
         buf.clear();
@@ -1142,5 +1185,34 @@ mod tests {
         assert_eq!(diags[1].suggestions[0].replacement, "vaccination");
         assert_eq!(diags[2].suggestions[0].replacement, "elegant");
         assert_eq!(diags[3].suggestions[0].replacement, "tyranny");
+    }
+
+    #[test]
+    fn extended_digraphs_and_umlaut_edit2() {
+        let de_alpha = "abcdefghijklmnopqrstuvwxyzäöüß";
+        let words = &["receive", "Männer", "Möglichkeiten", "öffentlichen"];
+        let engine = CaseSensitiveSpellerEngine {
+            known: words,
+            spelled_ok: words,
+        };
+        let diags = spelling_diagnostics(
+            &engine,
+            &Analysis {
+                tokens: vec![
+                    token("recieve"),
+                    token("maenner"),
+                    token("Moeglichkeiten"),
+                    token("oeffentllichen"),
+                ],
+            },
+            de_alpha,
+            "Tippfehler",
+            -3,
+        );
+        assert_eq!(diags.len(), 4);
+        assert_eq!(diags[0].suggestions[0].replacement, "receive");
+        assert_eq!(diags[1].suggestions[0].replacement, "Männer");
+        assert_eq!(diags[2].suggestions[0].replacement, "Möglichkeiten");
+        assert_eq!(diags[3].suggestions[0].replacement, "öffentlichen");
     }
 }
