@@ -408,22 +408,47 @@ fn rank_and_take_suggestions<E: Engine>(
     mut out: Vec<String>,
     best: HashMap<String, (u8, u8, usize)>,
 ) -> Vec<Suggestion> {
-    let mut ranked: Vec<(u8, u8, i32, usize, String)> = best
+    let mut ranked: Vec<(u8, u8, i32, u8, usize, String)> = best
         .into_iter()
         .map(|(cand, (cost, case_mismatch, len_diff))| {
             let freq = engine.suggestion_frequency(&cand);
-            (cost, case_mismatch, freq, len_diff, cand)
+            // When frequency data is available (Morfologik 0..=25 classes), follow Morfologik's
+            // ranking principle: group single-word edit-1 candidates into one tier so word
+            // frequency overrides hand-tuned edit-1 sub-costs (`ung` -> `und` over `eng`,
+            // `yello` -> `yellow` over `yell`, `prise` -> `price` over `pries`).
+            let is_split = cand.contains(' ');
+            let tier = if cost <= 1 {
+                0
+            } else if cost <= 4 && !is_split {
+                1
+            } else if is_split && cost <= 5 {
+                2
+            } else {
+                3
+            };
+            (tier, case_mismatch, freq, cost, len_diff, cand)
         })
         .collect();
-    ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.3.cmp(&b.3))
-            .then_with(|| a.4.cmp(&b.4))
-    });
+    let has_freq = ranked.iter().any(|r| r.2 > 0);
+    if has_freq {
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| a.5.cmp(&b.5))
+        });
+    } else {
+        ranked.sort_by(|a, b| {
+            a.3.cmp(&b.3)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| a.5.cmp(&b.5))
+        });
+    }
 
-    for (_, _, _, _, cand) in ranked {
+    for (_, _, _, _, _, cand) in ranked {
         if out.len() >= MAX_SUGGESTIONS {
             break;
         }
@@ -1243,12 +1268,14 @@ mod tests {
                 Analysis::default()
             }
             fn is_known(&self, word: &str) -> bool {
-                matches!(word, "subspace" | "substance")
+                matches!(word, "subspace" | "substance" | "und" | "eng")
             }
             fn suggestion_frequency(&self, candidate: &str) -> i32 {
                 match candidate {
                     "substance" => 15,
                     "subspace" => 3,
+                    "und" => 25,
+                    "eng" => 10,
                     _ => 0,
                 }
             }
@@ -1256,13 +1283,13 @@ mod tests {
         let diags = spelling_diagnostics(
             &FreqEngine,
             &Analysis {
-                tokens: vec![token("substace")],
+                tokens: vec![token("substace"), token("ung")],
             },
             ASCII_ALPHABET,
             "misspelled",
             -10,
         );
-        assert_eq!(diags.len(), 1);
+        assert_eq!(diags.len(), 2);
         assert_eq!(
             diags[0]
                 .suggestions
@@ -1270,6 +1297,14 @@ mod tests {
                 .map(|s| s.replacement.as_str())
                 .collect::<Vec<_>>(),
             ["substance", "subspace"]
+        );
+        assert_eq!(
+            diags[1]
+                .suggestions
+                .iter()
+                .map(|s| s.replacement.as_str())
+                .collect::<Vec<_>>(),
+            ["und", "eng"]
         );
     }
 }
