@@ -1408,8 +1408,15 @@ fn check_de_verb_pronoun_pair(
     // Only unambiguously nominative `du`/`ich` in any mid/start position, plus `er`/`es`/`wir`
     // at sentence-initial position (avoiding dative/accusative clashes like `Gib ihr`, `Hilft ihm`).
     let at_start = is_sentence_initial_pos(sent, i);
+    let after_wh = i > 0 && {
+        let prev_l: String = fold_case(&sent[i - 1].text).collect();
+        matches!(
+            prev_l.as_str(),
+            "wie" | "was" | "wo" | "wann" | "warum" | "wieso" | "woher" | "wohin"
+        )
+    };
     let allowed = matches!(subj_l.as_str(), "du" | "ich")
-        || (at_start && matches!(subj_l.as_str(), "er" | "es" | "wir"));
+        || ((at_start || after_wh) && matches!(subj_l.as_str(), "er" | "es" | "wir"));
     if !allowed {
         return false;
     }
@@ -2351,6 +2358,61 @@ pub(crate) fn f_anstatt_ph(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
     }
 }
 
+fn is_erste_person_ohne_e_excluded(w: &str) -> bool {
+    w.len() < 3
+        || !w.chars().all(char::is_lowercase)
+        || w.ends_with('e')
+        || matches!(
+            w,
+            "hab"
+                | "dank"
+                | "bin"
+                | "war"
+                | "will"
+                | "kann"
+                | "muss"
+                | "soll"
+                | "darf"
+                | "mag"
+                | "weiß"
+                | "weis"
+                | "vermag"
+                | "bedarf"
+                | "zweifel"
+                | "zwiebel"
+                | "berg"
+                | "brech"
+                | "befehl"
+                | "empfehl"
+                | "dresch"
+                | "seh"
+                | "stehl"
+                | "durchbrech"
+                | "durchstech"
+                | "fecht"
+                | "fress"
+                | "geb"
+                | "ess"
+                | "melk"
+                | "mess"
+                | "nehm"
+                | "quell"
+                | "schelt"
+                | "schmelz"
+                | "schreck"
+                | "schwell"
+                | "sprech"
+                | "stech"
+                | "treff"
+                | "trett"
+                | "umgeb"
+                | "umwerb"
+                | "werb"
+                | "werf"
+                | "probier"
+        )
+}
+
 /// LT 6.8 `ERSTE_PERSON_SIN_OHNE_E` (`de/style.xml`): recommends `-e` ending on first-person
 /// singular verbs adjacent to `ich` (e.g. `ich brauch` -> `brauche`, `denk ich` -> `denke`).
 pub(crate) fn erste_person_sin_ohne_e(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
@@ -2365,25 +2427,7 @@ pub(crate) fn erste_person_sin_ohne_e(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnosti
                 continue;
             }
             let w = tok.text.as_str();
-            if w.len() < 3
-                || !w.chars().all(char::is_lowercase)
-                || w.ends_with('e')
-                || matches!(
-                    w,
-                    "hab"
-                        | "dank"
-                        | "bin"
-                        | "war"
-                        | "will"
-                        | "kann"
-                        | "muss"
-                        | "soll"
-                        | "darf"
-                        | "mag"
-                        | "weiß"
-                        | "weiss"
-                )
-            {
+            if is_erste_person_ohne_e_excluded(w) {
                 continue;
             }
             let prev_ich = i > 0
@@ -2402,19 +2446,36 @@ pub(crate) fn erste_person_sin_ohne_e(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnosti
             {
                 continue;
             }
-            // Only flag verbs that are tagged as imperative singular (`VER:IMP:SIN:*`)
-            // and whose `+ "e"` form is a valid `VER:1:SIN:PRÄ:*` verb.
-            if !tok.tags.iter().any(|t| t.starts_with("VER:IMP:SIN:")) {
+            // Antipattern from LT style.xml: `... ich entzwei`.
+            if next_ich
+                && sent
+                    .get(i + 2)
+                    .is_some_and(|n| matches!(n.text.as_str(), "entzwei" | "Entzwei"))
+            {
                 continue;
             }
-            if tok.tags.iter().any(|t| {
-                t.starts_with("VER:1:SIN:PRÄ:")
-                    || t.starts_with("VER:MOD:")
+            // Match LT's `VER:1:SIN:PRÄ:(SFT|NON)` (or `VER:IMP:SIN:` when `w + "e"` is a valid
+            // `VER:1:SIN:PRÄ:` verb). Exclude `PRO:POS:`, `ADV:`, `ADJ:`, modals/aux, and (in
+            // inverted `Verb ich` order) `SUB:`.
+            let is_target_verb = tok.tags.iter().any(|t| {
+                t.starts_with("VER:1:SIN:PRÄ:SFT")
+                    || t.starts_with("VER:1:SIN:PRÄ:NON")
+                    || t.starts_with("VER:IMP:SIN:")
+            });
+            if !is_target_verb {
+                continue;
+            }
+            let excluded_pos = tok.tags.iter().any(|t| {
+                t.starts_with("VER:MOD:")
                     || t.starts_with("VER:AUX:")
+                    || t.starts_with("PRO:POS:")
                     || t.starts_with("PRP:")
                     || t.starts_with("ADV:")
+                    || t.starts_with("ADJ:")
                     || t.starts_with("KON:")
-            }) {
+                    || (next_ich && t.starts_with("SUB:"))
+            });
+            if excluded_pos {
                 continue;
             }
             let with_e = format!("{w}e");
@@ -2423,13 +2484,14 @@ pub(crate) fn erste_person_sin_ohne_e(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnosti
                 .iter()
                 .any(|t| t.starts_with("VER:1:SIN:PRÄ:"))
             {
+                let with_apos = format!("{w}’");
                 ctx.push(
                     out,
                     tok.span,
                     "ERSTE_PERSON_SIN_OHNE_E",
                     "STYLE",
                     "In der Standardsprache endet die 1. Person Singular meist auf „-e“.",
-                    vec![with_e],
+                    vec![with_e, with_apos],
                 );
             }
         }

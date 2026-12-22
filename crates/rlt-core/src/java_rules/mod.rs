@@ -779,4 +779,89 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn de_v16_erste_person_and_w_question_verbagreement() {
+        struct MockVerbLex;
+        impl Lexicon for MockVerbLex {
+            fn word_tags(&self, word: &str) -> Vec<String> {
+                match word {
+                    "denke" | "wünsche" | "treffe" => vec!["VER:1:SIN:PRÄ:SFT".into()],
+                    _ => vec![],
+                }
+            }
+            fn is_known(&self, _word: &str) -> bool {
+                true
+            }
+            fn similar_words(&self, _word: &str) -> Option<Vec<String>> {
+                None
+            }
+        }
+        let jr = rules("de", &JavaRulesData::default());
+        let lex: Arc<dyn Lexicon> = Arc::new(MockVerbLex);
+        let text = "Ich wünsch Glück. denk ich mir. Ich treff mich. Wie gehst es dir?";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, &[]));
+            }
+        };
+        push_sent(&[
+            ("Ich", &["PRO:PER:NOM:SIN:ALG"]),
+            ("wünsch", &["VER:1:SIN:PRÄ:NON", "VER:IMP:SIN:NON"]),
+            ("Glück", &["SUB:AKK:SIN:NEU"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("denk", &["VER:1:SIN:PRÄ:SFT", "VER:IMP:SIN:SFT"]),
+            ("ich", &["PRO:PER:NOM:SIN:ALG"]),
+            ("mir", &["PRO:PER:DAT:SIN:ALG"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("Ich", &["PRO:PER:NOM:SIN:ALG"]),
+            ("treff", &["VER:1:SIN:PRÄ:NON"]),
+            ("mich", &["PRO:PER:AKK:SIN:ALG"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("Wie", &["PWAV"]),
+            ("gehst", &["VER:2:SIN:PRÄ:SFT"]),
+            ("es", &["PRO:PER:NOM:SIN:NEU"]),
+            ("dir", &["PRO:PER:DAT:SIN:ALG"]),
+            ("?", &["PKT"]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, Some(&lex), None);
+        let summary: Vec<(&str, Vec<&str>)> = diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code.as_str(),
+                    "ERSTE_PERSON_SIN_OHNE_E" | "DE_VERBAGREEMENT"
+                )
+            })
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("DE_VERBAGREEMENT", vec![]),
+                ("ERSTE_PERSON_SIN_OHNE_E", vec!["wünsche", "wünsch’"]),
+                ("ERSTE_PERSON_SIN_OHNE_E", vec!["denke", "denk’"]),
+            ]
+        );
+    }
 }
