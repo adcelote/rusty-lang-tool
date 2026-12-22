@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet};
 
 use regex::Regex;
+use rlt_morfologik::Dictionary;
+use rlt_morfologik::speller::Speller;
 
 use crate::hunspell::Hunspell;
 use crate::lines::{load_words, read_lines};
@@ -18,6 +20,11 @@ use crate::{SpellError, VerbForms, java};
 pub(crate) const DIC: &str = "de/hunspell/de_DE.dic";
 /// Its affix file.
 pub(crate) const AFF: &str = "de/hunspell/de_DE.aff";
+/// Optional Morfologik dictionary carrying `fsa.dict.frequency-included=true` for suggestion
+/// ranking (absent in older `spell.rkyv` artifacts).
+pub(crate) const FREQ_DICT: &str = "de/hunspell/de_DE.dict";
+/// Metadata for [`FREQ_DICT`].
+pub(crate) const FREQ_INFO: &str = "de/hunspell/de_DE.info";
 /// `getIgnoreFileName()` (`SpellingCheckRule.java:405-407`).
 pub(crate) const IGNORE: &str = "de/hunspell/ignore.txt";
 /// `getSpellingFileName()`, then `getAdditionalSpellingFileNames()` (`SpellingCheckRule.java:414-425`).
@@ -89,6 +96,8 @@ impl Patterns {
 
 pub(crate) struct German {
     hunspell: Hunspell,
+    /// Optional Morfologik frequency dictionary (`de_DE.dict`) for suggestion ranking.
+    freq: Option<Dictionary>,
     /// `wordsToBeIgnored`.
     ignored: HashSet<String>,
     /// `wordsToBeProhibited`.
@@ -105,6 +114,20 @@ type FileFn<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, SpellError>;
 impl German {
     pub(crate) fn new(file: FileFn<'_>, verb_forms: &[VerbForms]) -> Result<Self, SpellError> {
         let hunspell = Hunspell::new(&file(AFF)?, &file(DIC)?)?;
+        let freq = match (file(FREQ_INFO), file(FREQ_DICT)) {
+            (Ok(info_bytes), Ok(dict_bytes)) => {
+                let info = String::from_utf8_lossy(&info_bytes);
+                let meta = rlt_morfologik::parse_info(&info)
+                    .map_err(|e| SpellError::Dictionary(e.to_string()))?;
+                let dict = Dictionary::new(dict_bytes, meta)
+                    .map_err(|e| SpellError::Dictionary(e.to_string()))?;
+                // Validate up front so `frequency()` is infallible.
+                Speller::new(&dict, 1).map_err(|e| SpellError::Dictionary(e.to_string()))?;
+                Some(dict)
+            }
+            (Err(SpellError::MissingFile(_)), _) | (_, Err(SpellError::MissingFile(_))) => None,
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        };
         let verbs: HashMap<&str, &[String]> = verb_forms
             .iter()
             .map(|v| (v.verb.as_str(), v.forms.as_slice()))
@@ -112,6 +135,7 @@ impl German {
         let expander = LineExpander { verbs };
         let mut german = Self {
             hunspell,
+            freq,
             ignored: HashSet::new(),
             prohibited: HashSet::new(),
             prohibited_starts: Vec::new(),
@@ -138,9 +162,31 @@ impl German {
         tracing::debug!(
             ignored = german.ignored.len(),
             prohibited = german.prohibited.len(),
+            has_freq = german.freq.is_some(),
             "loaded the de-DE speller"
         );
         Ok(german)
+    }
+
+    /// Frequency class 0..=25 from the optional `de_DE.dict`, falling back to lowercase if the
+    /// exact form has no entry.
+    pub(crate) fn frequency(&self, word: &str) -> i32 {
+        let Some(dict) = &self.freq else {
+            return 0;
+        };
+        Speller::new(dict, 1).map_or(0, |s| {
+            let exact = s.frequency(word);
+            if exact > 0 {
+                exact
+            } else {
+                let lower = word.to_lowercase();
+                if lower == word {
+                    0
+                } else {
+                    s.frequency(&lower)
+                }
+            }
+        })
     }
 
     /// `GermanSpellerRule.addIgnoreWords(String)` (lines 1898-1911) for de-DE: a `-*` line is only
