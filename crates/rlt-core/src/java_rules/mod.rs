@@ -147,6 +147,7 @@ impl JavaRules {
                 de::case_rule(&ctx, &self.de_data, &mut out);
                 de::mit_freundlichen_spelling(&ctx, &mut out);
                 de::empfohlene_zusammenschreibung(&ctx, &mut out);
+                de::compound_infinitiv(&ctx, &mut out);
                 de::nach_haus(&ctx, &mut out);
                 de::f_anstatt_ph(&ctx, &mut out);
                 de::erste_person_sin_ohne_e(&ctx, &mut out);
@@ -1242,6 +1243,100 @@ mod tests {
                 ("DE_AGREEMENT", "einer Teil"),
                 ("DE_AGREEMENT", "eines fremde Land"),
                 ("DE_AGREEMENT", "eine große Anreize"),
+            ]
+        );
+    }
+
+    #[test]
+    fn de_v35_compound_infinitiv() {
+        struct MockLex;
+        impl Lexicon for MockLex {
+            fn word_tags(&self, word: &str) -> Vec<String> {
+                if word == "zusammenzuarbeiten" {
+                    vec!["VER:EIZ:SFT".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn similar_words(&self, _word: &str) -> Option<Vec<String>> {
+                None
+            }
+            fn is_misspelled(&self, word: &str) -> Option<bool> {
+                Some(!matches!(word, "zusammenzuarbeiten" | "gutzumachen"))
+            }
+        }
+        let jr = rules("de", &JavaRulesData::default());
+        let lex: Arc<dyn Lexicon> = Arc::new(MockLex);
+        let text =
+            "in Gruppen zusammen zu arbeiten. gut zu machen. schnell zu laufen. um zu leben.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str], &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags, lemmas) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, lemmas));
+            }
+        };
+        push_sent(&[
+            ("in", &["PRP:DAT"], &["in"]),
+            ("Gruppen", &["SUB:DAT:PLU:FEM"], &["Gruppe"]),
+            ("zusammen", &["ADV:MOD", "ZUS"], &["zusammen"]),
+            ("zu", &["PRP:DAT", "ZUS"], &["zu"]),
+            ("arbeiten", &["VER:INF:SFT"], &["arbeiten"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("gut", &["ADJ:PRD:GRU", "ZUS"], &["gut"]),
+            ("zu", &["PRP:DAT", "ZUS"], &["zu"]),
+            ("machen", &["VER:INF:SFT"], &["machen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("schnell", &["ADJ:PRD:GRU", "ZUS"], &["schnell"]),
+            ("zu", &["PRP:DAT", "ZUS"], &["zu"]),
+            ("laufen", &["VER:INF:NON"], &["laufen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("um", &["KON:UNT", "ZUS"], &["um"]),
+            ("zu", &["PRP:DAT", "ZUS"], &["zu"]),
+            ("leben", &["VER:INF:SFT"], &["leben"]),
+            (".", &["PKT"], &[]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, Some(&lex), None);
+        let summary: Vec<(&str, &str, Vec<&str>, i32)> = diags
+            .iter()
+            .filter(|d| d.code == "COMPOUND_INFINITIV_RULE")
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                    d.priority,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "COMPOUND_INFINITIV_RULE",
+                    "zusammen zu arbeiten",
+                    vec!["zusammenzuarbeiten"],
+                    -60,
+                ),
+                (
+                    "COMPOUND_INFINITIV_RULE",
+                    "gut zu machen",
+                    vec!["gutzumachen"],
+                    -60,
+                ),
             ]
         );
     }

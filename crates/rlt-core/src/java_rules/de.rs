@@ -2459,6 +2459,73 @@ pub(crate) fn empfohlene_zusammenschreibung(ctx: &RuleCtx<'_>, out: &mut Vec<Dia
     }
 }
 
+/// LT 6.8 `CompoundInfinitivRule` (`COMPOUND_INFINITIV_RULE`): flags separable verb
+/// zu-infinitives written as three words (`zusammen zu arbeiten` -> `zusammenzuarbeiten`,
+/// `gut zu machen` -> `gutzumachen`) when the joined form is valid in the lexicon.
+/// Runs at priority `-60` so overlapping XML/style rules (`INFINITIV_MIT_ZU`,
+/// `EMPFOHLENE_ZUSAMMENSCHREIBUNG` at `-15`) always win.
+pub(crate) fn compound_infinitiv(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    const MSG: &str = "Dieser Infinitiv mit „zu“ wird zusammengeschrieben.";
+    let Some(lexicon) = ctx.lexicon else {
+        return;
+    };
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 0;
+        while i + 2 < sent.len() {
+            let t0 = &sent[i];
+            let t1 = &sent[i + 1];
+            let t2 = &sent[i + 2];
+            if is_sent_start(t0)
+                || t0.immunized
+                || t1.immunized
+                || t2.immunized
+                || t1.text != "zu"
+                || t1.span.start <= t0.span.end
+                || t2.span.start <= t1.span.end
+                || !t0.text.chars().next().is_some_and(char::is_lowercase)
+                || !t2.text.chars().next().is_some_and(char::is_lowercase)
+                || matches!(t0.text.as_str(), "um" | "ohne" | "statt" | "anstatt" | "zu")
+                || !t0.tags.iter().any(|t| t == "ZUS")
+                || t0
+                    .tags
+                    .iter()
+                    .any(|t| t.starts_with("SUB:") || t.starts_with("ART:") || t == "KON:UNT")
+                || !t2.tags.iter().any(|t| t.starts_with("VER:INF:"))
+            {
+                i += 1;
+                continue;
+            }
+            let joined = format!("{}zu{}", t0.text, t2.text);
+            let is_valid_eiz = lexicon
+                .word_tags(&joined)
+                .iter()
+                .any(|t| t.starts_with("VER:EIZ:"))
+                || matches!(lexicon.is_misspelled(&joined), Some(false));
+            if is_valid_eiz {
+                let span = Span {
+                    start: t0.span.start,
+                    end: t2.span.end,
+                };
+                ctx.push(
+                    out,
+                    span,
+                    "COMPOUND_INFINITIV_RULE",
+                    "GRAMMAR",
+                    MSG,
+                    vec![joined],
+                );
+                if let Some(d) = out.last_mut() {
+                    d.priority = d.priority.min(-60);
+                }
+                i += 3;
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
 /// LT 6.8 `NACH_HAUS` (`de/style.xml`): recommends `nach/zu Hause` over `nach/zu Haus`.
 pub(crate) fn nach_haus(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
     for range in ctx.sentences {
