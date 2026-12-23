@@ -2024,4 +2024,75 @@ mod tests {
             .collect();
         assert_eq!(hits, vec![("Hier", vec![" Hier"])]);
     }
+
+    #[test]
+    fn es_v55_unpaired_brackets_suggestions() {
+        let jr_es = rules("es", &JavaRulesData::default());
+        let text = "Dijo “hola y (adios.";
+        let toks = vec![
+            sent_start(0),
+            tok("Dijo", 0, &[], &[]),
+            tok("“", 5, &[], &[]),
+            tok("hola", 8, &[], &[]),
+            tok("y", 13, &[], &[]),
+            tok("(", 15, &[], &[]),
+            tok("adios", 16, &[], &[]),
+            tok(".", 21, &[], &[]),
+        ];
+        let diags = jr_es.diagnostics(text, &toks, None, None);
+        let hits: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == "ES_UNPAIRED_BRACKETS")
+            .map(|d| {
+                (
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(hits, vec![("“", vec!["“”", ""]), ("(", vec!["()", ""])]);
+
+        let jr_es_close = rules("es", &JavaRulesData::default());
+        let close_text = "cántaro’ y listo.";
+        let close_toks = vec![
+            sent_start(0),
+            tok("cántaro", 0, &[], &[]),
+            tok("’", 8, &[], &[]),
+            tok("y", 12, &[], &[]),
+            tok("listo", 14, &[], &[]),
+            tok(".", 19, &[], &[]),
+        ];
+        let close_diags = jr_es_close.diagnostics(close_text, &close_toks, None, None);
+        let close_hits: Vec<_> = close_diags
+            .iter()
+            .filter(|d| d.code == "ES_UNPAIRED_BRACKETS")
+            .map(|d| {
+                d.suggestions
+                    .iter()
+                    .map(|s| s.replacement.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(close_hits, vec![vec!["‘’", ""]]);
+
+        let english = rules("en", &JavaRulesData::default());
+        let en_text = "Hello (world.";
+        let en_toks = vec![
+            sent_start(0),
+            tok("Hello", 0, &[], &[]),
+            tok("(", 6, &[], &[]),
+            tok("world", 7, &[], &[]),
+            tok(".", 12, &[], &[]),
+        ];
+        let en_diags = english.diagnostics(en_text, &en_toks, None, None);
+        let en_hits: Vec<_> = en_diags
+            .iter()
+            .filter(|d| d.code == "EN_UNPAIRED_BRACKETS")
+            .map(|d| d.suggestions.len())
+            .collect();
+        assert_eq!(en_hits, vec![0]);
+    }
 }
