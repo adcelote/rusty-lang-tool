@@ -12,7 +12,7 @@ use crate::string_tools::{is_all_uppercase, is_mixed_case};
 static CLEANUP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^αa-zA-Z0-9.;,:']").expect("valid"));
 static DELIM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"[-"“'‘()\[\]]+"#).expect("valid"));
+    LazyLock::new(|| Regex::new(r#"^[-"“'‘()\[\]]+$"#).expect("valid"));
 static DASH_QUOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-']").expect("valid"));
 static AN_PREFIXES_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(unidentif|uni[mn])[a-z]+$").expect("valid"));

@@ -1583,4 +1583,70 @@ mod tests {
             .collect();
         assert_eq!(summary, vec![("GERMAN_WORD_REPEAT_RULE", "nach nach")]);
     }
+
+    #[test]
+    fn en_v39_a_vs_an_hyphenated_vowel_modifier() {
+        let jr = rules(
+            "en",
+            &JavaRulesData {
+                en_det_a: Some("university\n".to_owned()),
+                en_det_an: Some("hour\n".to_owned()),
+                ..Default::default()
+            },
+        );
+        let text = "That is an environmentally-induced reduction. That is a eco-friendly car. That is an \"apple\" pie.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, &[]));
+            }
+        };
+        push_sent(&[
+            ("That", &["DT"]),
+            ("is", &["VBZ"]),
+            ("an", &["DT"]),
+            ("environmentally-induced", &["JJ"]),
+            ("reduction", &["NN"]),
+            (".", &["."]),
+        ]);
+        push_sent(&[
+            ("That", &["DT"]),
+            ("is", &["VBZ"]),
+            ("a", &["DT"]),
+            ("eco-friendly", &["JJ"]),
+            ("car", &["NN"]),
+            (".", &["."]),
+        ]);
+        push_sent(&[
+            ("That", &["DT"]),
+            ("is", &["VBZ"]),
+            ("an", &["DT"]),
+            ("\"", &["\""]),
+            ("apple", &["NN"]),
+            ("\"", &["\""]),
+            ("pie", &["NN"]),
+            (".", &["."]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let summary: Vec<(&str, &str, Vec<&str>)> = diags
+            .iter()
+            .filter(|d| d.code == "EN_A_VS_AN")
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(summary, vec![("EN_A_VS_AN", "a", vec!["an"])]);
+    }
 }
