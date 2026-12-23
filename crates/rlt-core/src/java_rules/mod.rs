@@ -864,4 +864,79 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn de_v21_prep_adj_sug_slash_and_gen_rel() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "beim privaten Firma. die Student/in geht. die Zahl der während der Zeit hergestellten Teile. alle Studenten der meisten ihrer Zeit lernen.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, &[]));
+            }
+        };
+        push_sent(&[
+            ("beim", &["PRP:DAT"]),
+            ("privaten", &["ADJ:DAT:SIN:MAS:GRU:DEF"]),
+            ("Firma", &["SUB:DAT:SIN:FEM"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("die", &["ART:DEF:NOM:SIN:FEM"]),
+            ("Student", &["SUB:NOM:SIN:MAS"]),
+            ("/", &["PKT"]),
+            ("in", &["PRP:DAT"]),
+            ("geht", &["VER:3:SIN:PRÄ:SFT"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("die", &["ART:DEF:NOM:SIN:FEM"]),
+            ("Zahl", &["SUB:NOM:SIN:FEM"]),
+            ("der", &["ART:DEF:GEN:PLU:ALL"]),
+            ("während", &["PRP:GEN"]),
+            ("der", &["ART:DEF:GEN:SIN:FEM"]),
+            ("Zeit", &["SUB:GEN:SIN:FEM"]),
+            ("hergestellten", &["PA2:GEN:PLU:ALL:GRU:DEF"]),
+            ("Teile", &["SUB:GEN:PLU:NEU"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("alle", &["PRO:IND:NOM:PLU:ALL"]),
+            ("Studenten", &["SUB:NOM:PLU:MAS"]),
+            ("der", &["ART:DEF:GEN:SIN:FEM"]),
+            ("meisten", &["PRO:IND:GEN:SIN:FEM"]),
+            ("ihrer", &["PRO:POS:GEN:SIN:FEM"]),
+            ("Zeit", &["SUB:GEN:SIN:FEM"]),
+            ("lernen", &["VER:3:PLU:PRÄ:NON"]),
+            (".", &["PKT"]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let summary: Vec<(&str, Vec<&str>)> = diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code.as_str(),
+                    "DE_AGREEMENT" | "COMMA_IN_FRONT_RELATIVE_CLAUSE"
+                )
+            })
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("DE_AGREEMENT", vec!["bei der privaten Firma"])]
+        );
+    }
 }

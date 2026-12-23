@@ -357,6 +357,12 @@ fn cats_agree_triple(
 fn is_agreement_exception(sent: &[Token], det_idx: usize, noun_idx: usize) -> bool {
     let det_l: String = fold_case(&sent[det_idx].text).collect();
     let noun_text = sent[noun_idx].text.as_str();
+    if sent
+        .get(noun_idx + 1)
+        .is_some_and(|n| n.text == "/" && n.span.start == sent[noun_idx].span.end)
+    {
+        return true;
+    }
     if matches!(det_l.as_str(), "allen" | "allem" | "aller") && noun_text == "Grund" {
         return true;
     }
@@ -888,6 +894,61 @@ fn contracted_prep_cats(word: &str) -> Option<(Vec<AgreeCat>, &'static [Contract
     }
 }
 
+fn suggest_contracted_prep_adj_noun(
+    prep: &Token,
+    adj: &Token,
+    noun: &Token,
+    prep_cats: &HashSet<AgreeCat>,
+    noun_cats: &HashSet<AgreeCat>,
+    alts: &[ContractedPrepAlt],
+    synth: Option<&dyn Synthesizer>,
+) -> Vec<String> {
+    let mut repls = Vec::new();
+    let first_upper = prep.text.chars().next().is_some_and(char::is_uppercase);
+    let adj_upper = adj.text.chars().next().is_some_and(char::is_uppercase);
+    let match_adj = |nc: AgreeCat| {
+        let raw = synth
+            .and_then(|s| synth_adj_form(adj, nc, "DEF", s))
+            .unwrap_or_else(|| adj.text.clone());
+        if adj_upper {
+            uppercase_first_char(&raw)
+        } else {
+            raw
+        }
+    };
+    // 1. Keep the contracted preposition if it already agrees with the noun (e.g.
+    //    `Im neue Jahr` -> `Im neuen Jahr`).
+    for &pc in prep_cats {
+        if noun_cats.contains(&pc) {
+            let cand = format!("{} {} {}", prep.text, match_adj(pc), noun.text);
+            if !repls.contains(&cand) {
+                repls.push(cand);
+            }
+        }
+    }
+    // 2. Otherwise expand the preposition to an agreeing alternative (e.g.
+    //    `beim privaten Firma` -> `bei der privaten Firma`).
+    if repls.is_empty() {
+        for (k, g, form) in alts {
+            if let Some(&nc) = noun_cats
+                .iter()
+                .find(|c| c.numerus == "SIN" && c.kasus == *k && c.genus == *g)
+            {
+                let f = if first_upper {
+                    uppercase_first_char(form)
+                } else {
+                    (*form).to_owned()
+                };
+                let cand = format!("{f} {} {}", match_adj(nc), noun.text);
+                if !repls.contains(&cand) {
+                    repls.push(cand);
+                }
+            }
+        }
+    }
+    repls
+}
+
 fn check_contracted_prep_agreement(
     ctx: &RuleCtx<'_>,
     sent: &[Token],
@@ -958,11 +1019,20 @@ fn check_contracted_prep_agreement(
             && !noun_cats.is_empty()
             && !cats_agree_triple(&prep_cats, &adj_cats, &noun_cats, "das")
         {
+            let repls = suggest_contracted_prep_adj_noun(
+                prep,
+                adj,
+                noun,
+                &prep_cats,
+                &noun_cats,
+                alts,
+                ctx.synthesizer,
+            );
             let span = Span {
                 start: prep.span.start,
                 end: noun.span.end,
             };
-            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, vec![]);
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
             return Some(3);
         }
     }
@@ -2516,8 +2586,35 @@ fn is_genitive_np_after_rel(sent: &[Token], i: usize) -> bool {
             || (!starts_upper(t) && t.tags.iter().any(|tag| tag == "UNKNOWN"))
     };
     let next = &sent[i + 2];
+    let rel_l: String = fold_case(&sent[i + 1].text).collect();
+    let is_gen_rel = matches!(rel_l.as_str(), "der" | "des" | "dessen" | "deren");
+    let is_participial_pp = is_gen_rel && has_tag_prefix(next, "PRP:") && {
+        let mut has_participle = false;
+        let mut has_finite_verb = false;
+        for t in sent[i + 2..]
+            .iter()
+            .take_while(|t| !matches!(t.text.as_str(), "," | ";" | "." | "?" | "!" | "(" | ")"))
+        {
+            if has_tag_prefix(t, "PA1:") || has_tag_prefix(t, "PA2:") {
+                has_participle = true;
+            }
+            if t.tags
+                .iter()
+                .any(|tag| tag.starts_with("VER:") && !tag.contains("PA1") && !tag.contains("PA2"))
+            {
+                has_finite_verb = true;
+            }
+        }
+        has_participle && !has_finite_verb
+    };
     is_noun_like(next)
         || (is_adj_like(next) && sent.get(i + 3).is_some_and(is_noun_like))
+        || is_participial_pp
+        || (is_gen_rel
+            && (has_tag_prefix(next, "PRO:IND:") || is_adj_like(next))
+            && sent
+                .get(i + 3)
+                .is_some_and(|t| has_tag_prefix(t, "PRO:POS:")))
         || (has_tag_prefix(next, "ADV:")
             && sent.get(i + 3).is_some_and(is_adj_like)
             && sent.get(i + 4).is_some_and(is_noun_like))
