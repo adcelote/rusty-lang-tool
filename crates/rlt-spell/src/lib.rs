@@ -244,9 +244,13 @@ impl LtSpelling {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let word_ends_hyphen = word.ends_with('-');
+        let ok_cand = |cand: &str, word: &str| {
+            cand != word && (word_ends_hyphen || !cand.ends_with('-')) && !self.is_misspelled(cand)
+        };
         if let Ok(mut s1) = rlt_morfologik::speller::Speller::new(dict, 1) {
             for cand in s1.find_replacements(word) {
-                if cand != word && !self.is_misspelled(&cand) && !out.contains(&cand) {
+                if ok_cand(&cand, word) && !out.contains(&cand) {
                     out.push(cand);
                     if out.len() >= 5 {
                         return out;
@@ -257,7 +261,7 @@ impl LtSpelling {
         if out.is_empty() && word.chars().count() >= 5 {
             if let Ok(mut s2) = rlt_morfologik::speller::Speller::new(dict, 2) {
                 for cand in s2.find_replacements(word) {
-                    if cand != word && !self.is_misspelled(&cand) && !out.contains(&cand) {
+                    if ok_cand(&cand, word) && !out.contains(&cand) {
                         out.push(cand);
                         if out.len() >= 5 {
                             return out;
