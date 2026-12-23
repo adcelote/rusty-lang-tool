@@ -74,6 +74,19 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
         {
             continue;
         }
+        // Domain TLDs split from hostnames by the tokenizer (`Letras.com`, `360crbrokers.com`)
+        // and lowercase-initial tech acronyms (`cURL`, `iOS`, `macOS`).
+        let preceded_by_host_dot = i >= 2
+            && analysis.tokens[i - 1].text == "."
+            && analysis.tokens[i - 1].span.end == token.span.start
+            && analysis.tokens[i - 2].span.end == analysis.tokens[i - 1].span.start
+            && analysis.tokens[i - 2]
+                .text
+                .chars()
+                .any(char::is_alphanumeric);
+        if (preceded_by_host_dot && is_domain_tld(&token.text)) || is_camel_tech_word(&token.text) {
+            continue;
+        }
         let sugs = if is_hyphen {
             hyphen_suggestions(engine, &token.text, &alphabet)
         } else {
@@ -89,6 +102,44 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
         });
     }
     diagnostics
+}
+
+fn is_domain_tld(word: &str) -> bool {
+    matches!(
+        word,
+        "com"
+            | "org"
+            | "net"
+            | "edu"
+            | "gov"
+            | "io"
+            | "info"
+            | "biz"
+            | "de"
+            | "es"
+            | "fr"
+            | "uk"
+            | "at"
+            | "ch"
+            | "eu"
+            | "tv"
+            | "me"
+            | "co"
+            | "ai"
+            | "dev"
+    )
+}
+
+fn is_camel_tech_word(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let rest: Vec<char> = chars.collect();
+    first.is_ascii_lowercase()
+        && rest.len() >= 2
+        && rest.iter().all(char::is_ascii_alphabetic)
+        && rest.iter().filter(|c| c.is_ascii_uppercase()).count() >= 2
 }
 
 fn is_de_street_abbrev(word: &str) -> bool {
@@ -1679,5 +1730,55 @@ mod tests {
             .collect();
         // `bzw.` and `Bahnhofstr.` skipped; `usw` without dot and typo `welt.` still flagged.
         assert_eq!(flagged, vec!["usw", "welt"]);
+    }
+
+    #[test]
+    fn skips_domain_tlds_and_camel_tech_words() {
+        struct EmptyEngine;
+        impl Engine for EmptyEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                word == "Letras"
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let mk = |s: &str, start: usize| Token {
+            text: s.to_owned(),
+            span: Span {
+                start,
+                end: start + s.len(),
+            },
+            ..Default::default()
+        };
+        let analysis = Analysis {
+            tokens: vec![
+                mk("Letras", 0),
+                mk(".", 6),
+                mk("com", 7),
+                mk("cURL", 11),
+                mk("iOS", 16),
+                mk("com", 20),
+                mk("hEllo", 24),
+            ],
+        };
+        let diags = spelling_diagnostics(&EmptyEngine, &analysis, ASCII_ALPHABET, "m", -10);
+        let flagged: Vec<&str> = diags
+            .iter()
+            .map(|d| {
+                analysis
+                    .tokens
+                    .iter()
+                    .find(|t| t.span == d.span)
+                    .unwrap()
+                    .text
+                    .as_str()
+            })
+            .collect();
+        // `Letras.com`, `cURL`, `iOS` skipped; bare `com` and single-upper typo `hEllo` flagged.
+        assert_eq!(flagged, vec!["com", "hEllo"]);
     }
 }
