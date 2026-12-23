@@ -224,6 +224,9 @@ pub fn load_java_rules_data(cfg: &rlt_lang::LangConfig) -> rlt_core::JavaRulesDa
         en_det_an: (cfg.code == "en")
             .then(|| read(format!("{rules_dir}/det_an.txt")))
             .flatten(),
+        en_specific_case: (cfg.code == "en")
+            .then(|| read(format!("{res_dir}/specific_case.txt")))
+            .flatten(),
         de_case_exceptions: (cfg.code == "de")
             .then(|| read(format!("{res_dir}/case_rule_exceptions.txt")))
             .flatten(),

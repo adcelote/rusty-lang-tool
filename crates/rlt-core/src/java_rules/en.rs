@@ -1,6 +1,6 @@
 //! English LanguageTool 6.8 Java rules (`EN_A_VS_AN`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -220,6 +220,128 @@ pub(crate) fn contraction_spelling(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>)
                 format!("Possible spelling mistake. Did you mean \"{suggestion}\"?"),
                 vec![suggestion],
             );
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SpecificCaseEntry {
+    lower: Vec<String>,
+    canonical: String,
+    canon_words: Vec<String>,
+}
+
+/// Compiled `resource/en/specific_case.txt` phrases indexed by lower-cased first word (longest
+/// first) for LT 6.8 `EN_SPECIFIC_CASE`.
+#[derive(Debug, Clone)]
+pub(crate) struct SpecificCaseData {
+    by_first: HashMap<String, Vec<SpecificCaseEntry>>,
+}
+
+impl SpecificCaseData {
+    pub(crate) fn parse(raw: &str) -> Self {
+        let mut by_first: HashMap<String, Vec<SpecificCaseEntry>> = HashMap::new();
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let canon_words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            if canon_words.len() < 2 {
+                continue;
+            }
+            let lower: Vec<String> = canon_words
+                .iter()
+                .map(|w| crate::fold_case(w).collect())
+                .collect();
+            let first = lower[0].clone();
+            by_first.entry(first).or_default().push(SpecificCaseEntry {
+                lower,
+                canonical: canon_words.join(" "),
+                canon_words,
+            });
+        }
+        for entries in by_first.values_mut() {
+            entries.sort_unstable_by_key(|a| std::cmp::Reverse(a.canon_words.len()));
+        }
+        Self { by_first }
+    }
+}
+
+/// LT 6.8 `EN_SPECIFIC_CASE`: flags multi-word proper-noun phrases listed in `specific_case.txt`
+/// when their capitalization differs from the canonical form (e.g. `discovery channel` ->
+/// `Discovery Channel`, `Vietnam war` -> `Vietnam War`, `northern Europe` -> `Northern Europe`).
+pub(crate) fn specific_case(ctx: &RuleCtx<'_>, data: &SpecificCaseData, out: &mut Vec<Diagnostic>) {
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let folded: Vec<String> = sent
+            .iter()
+            .map(|t| crate::fold_case(&t.text).collect())
+            .collect();
+        let mut i = 0;
+        while i < sent.len() {
+            if is_sent_start(&sent[i]) || sent[i].immunized {
+                i += 1;
+                continue;
+            }
+            let Some(entries) = data.by_first.get(&folded[i]) else {
+                i += 1;
+                continue;
+            };
+            let mut matched_len = 0;
+            for entry in entries {
+                let n = entry.lower.len();
+                if i + n > sent.len() {
+                    continue;
+                }
+                let mut ok = true;
+                let mut exact = true;
+                let mut all_upper = true;
+                for k in 0..n {
+                    let tok = &sent[i + k];
+                    if tok.immunized || folded[i + k] != entry.lower[k] {
+                        ok = false;
+                        break;
+                    }
+                    if k > 0 {
+                        let between = ctx
+                            .text
+                            .get(sent[i + k - 1].span.end..tok.span.start)
+                            .unwrap_or("");
+                        if between.is_empty() || !between.chars().all(char::is_whitespace) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if tok.text != entry.canon_words[k] {
+                        exact = false;
+                    }
+                    if !is_all_uppercase(&tok.text) {
+                        all_upper = false;
+                    }
+                }
+                // Skip exact canonical matches and all-caps spans (e.g. headlines).
+                if ok && !exact && !all_upper {
+                    let span = crate::Span {
+                        start: sent[i].span.start,
+                        end: sent[i + n - 1].span.end,
+                    };
+                    ctx.push(
+                        out,
+                        span,
+                        "EN_SPECIFIC_CASE",
+                        "CASING",
+                        format!(
+                            "If the term is a proper noun, use initial capitals: “{}”.",
+                            entry.canonical
+                        ),
+                        vec![entry.canonical.clone()],
+                    );
+                    matched_len = n;
+                    break;
+                }
+            }
+            i += matched_len.max(1);
         }
     }
 }
