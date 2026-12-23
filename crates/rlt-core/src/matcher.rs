@@ -4832,14 +4832,56 @@ fn render(
     if suggestions.is_empty() && !allow_empty {
         return None;
     }
-    Some(Diagnostic {
+    Some(finalize_diagnostic(
+        rule,
+        text,
+        tokens,
+        sentence.start,
+        mtok_start,
+        span,
+        msg,
+        suggestions,
+    ))
+}
+
+/// Mirror LT 6.8 `PatternRuleMatcher`: when a rule's suggestions start with `,` (e.g.
+/// `<suggestion>, pero</suggestion>`, `<suggestion>, and</suggestion>`, `<suggestion>, ob</suggestion>`),
+/// extend `span.start` back over the preceding whitespace to the previous token's end so
+/// replacing `span` produces `", word"` instead of `" , word"`.
+#[allow(clippy::too_many_arguments)]
+fn finalize_diagnostic(
+    rule: &CompiledRule,
+    text: &str,
+    tokens: &[Token],
+    sentence_start: usize,
+    mtok_start: usize,
+    mut span: Span,
+    message: String,
+    suggestions: Vec<Suggestion>,
+) -> Diagnostic {
+    if mtok_start > sentence_start
+        && span.start == tokens[mtok_start].span.start
+        && !suggestions.is_empty()
+        && suggestions.iter().all(|s| s.replacement.starts_with(','))
+    {
+        let prev = &tokens[mtok_start - 1];
+        if prev.span.start < prev.span.end
+            && prev.span.end < span.start
+            && text
+                .get(prev.span.end..span.start)
+                .is_some_and(|gap| gap.chars().all(char::is_whitespace))
+        {
+            span.start = prev.span.end;
+        }
+    }
+    Diagnostic {
         span,
         code: rule.id.clone(),
-        message: msg,
+        message,
         suggestions,
         source: Source::Grammar,
         priority: rule.priority,
-    })
+    }
 }
 
 fn apply_post_filter(
@@ -10302,6 +10344,58 @@ mod tests {
                 &mut scratch
             ),
             "same-sentence antipattern must still suppress"
+        );
+    }
+
+    #[test]
+    fn leading_comma_suggestion_includes_preceding_space() {
+        let rule = Rule {
+            id: "COMMA_PERO".to_owned(),
+            pattern: vec![lit("pero")],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Text(", pero".to_owned())],
+            }],
+            priority: 0,
+        };
+        let matcher = IrMatcher::new(&[rule]);
+        let w = |t: &str, s: usize| Token {
+            text: t.to_owned(),
+            span: Span {
+                start: s,
+                end: s + t.len(),
+            },
+            ..Default::default()
+        };
+        let sent_start = |pos| Token {
+            text: String::new(),
+            span: Span {
+                start: pos,
+                end: pos,
+            },
+            tags: vec!["SENT_START".to_owned()],
+            ..Default::default()
+        };
+        let text = "algo pero no";
+        let analysis = Analysis {
+            tokens: vec![sent_start(0), w("algo", 0), w("pero", 5), w("no", 10)],
+        };
+        let diags = matcher.grammar_diagnostics(text, &analysis);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(&text[diags[0].span.start..diags[0].span.end], " pero");
+        assert_eq!(diags[0].suggestions[0].replacement, ", pero");
+
+        // No whitespace before token (`(pero`) -> keep original span untouched.
+        let tight_text = "(pero no";
+        let tight = Analysis {
+            tokens: vec![sent_start(0), w("(", 0), w("pero", 1), w("no", 6)],
+        };
+        let tight_diags = matcher.grammar_diagnostics(tight_text, &tight);
+        assert_eq!(tight_diags.len(), 1);
+        assert_eq!(
+            &tight_text[tight_diags[0].span.start..tight_diags[0].span.end],
+            "pero"
         );
     }
 }
