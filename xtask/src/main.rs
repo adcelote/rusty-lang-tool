@@ -389,9 +389,7 @@ fn main() -> Result<()> {
             bench::summarise_all(&dir, &langs).map(|t| print!("{t}"))
         }
         Task::FetchNgrams => fetch_ngrams(),
-        Task::BuildConfusion { lang, .. } if lang == "en" => {
-            run("cargo", &["run", "-p", "rlt-cli", "--", "build-confusion"])
-        }
+        Task::BuildConfusion { lang, .. } if lang == "en" => build_confusion_en(),
         Task::BuildConfusion { lang, source } => build_confusion(lang_cfg(&lang)?, &source),
         Task::BuildWasm => build_wasm(),
         Task::RunOracle => run(
@@ -2486,6 +2484,21 @@ fn confusion_corpus(code: &str) -> Option<(Option<&'static str>, &'static str)> 
 /// others from [`confusion_corpus`].
 fn has_confusion_build(code: &str) -> bool {
     code == "en" || confusion_corpus(code).is_some()
+}
+
+/// Build English's L3 confusion model from Norvig's counts using the native tagger when available,
+/// falling back to the legacy nlprule-backed `rlt-cli build-confusion` command otherwise.
+fn build_confusion_en() -> Result<()> {
+    let cfg = lang_cfg("en")?;
+    if Path::new(&cfg.tagger_path()).exists() {
+        build_confusion_from_counts(
+            cfg,
+            &format!("{NGRAM_DIR}/count_1w.txt"),
+            &format!("{NGRAM_DIR}/count_2w.txt"),
+        )
+    } else {
+        run("cargo", &["run", "-p", "rlt-cli", "--", "build-confusion"])
+    }
 }
 
 /// Build a language's L3 confusion model, dispatching by language. de/fr/es have LanguageTool's own
