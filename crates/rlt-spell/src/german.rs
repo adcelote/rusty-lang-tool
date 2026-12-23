@@ -289,6 +289,12 @@ impl German {
         self.is_ignored_no_case(word)
     }
 
+    /// Exact membership check against the plain-text ignore/spelling lists (`spelling_global.txt`,
+    /// `de/hunspell/spelling.txt`, etc.).
+    pub(crate) fn is_known_multiword(&self, phrase: &str) -> bool {
+        self.ignored.contains(phrase)
+    }
+
     /// `HunspellRule.isInIgnoredSet` (lines 579-586).
     fn is_in_ignored_set(&self, word: &str) -> bool {
         self.ignored.contains(word) || word == "LanguageTool" || word == "LanguageTooler"

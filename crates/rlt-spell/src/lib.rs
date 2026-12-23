@@ -218,6 +218,18 @@ impl LtSpelling {
         }
     }
 
+    /// Whether `phrase` is an exact entry in the language's plain-text spelling/ignore lists
+    /// (such as multi-word proper names in `spelling_global.txt`), bypassing single-token
+    /// heuristics like `ignore_numbers`, `ignore_camel_case`, and `ignore_all_uppercase`.
+    #[must_use]
+    pub fn is_known_multiword(&self, phrase: &str) -> bool {
+        match &self.checker {
+            Checker::English(e) => e.is_known_multiword(phrase),
+            Checker::German(g) => g.is_known_multiword(phrase),
+            Checker::Spanish(s) => s.is_known_multiword(phrase),
+        }
+    }
+
     /// Frequency class 0..=25 from the language's binary Morfologik dictionary (`getFrequency`),
     /// or `0` when unavailable (e.g. older German `spell.rkyv` artifacts without `de_DE.dict`).
     #[must_use]

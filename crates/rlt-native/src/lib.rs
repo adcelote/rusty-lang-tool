@@ -470,6 +470,12 @@ impl Engine for NativeEngine {
             .as_ref()
             .map_or_else(Vec::new, |spelling| spelling.fallback_suggestions(word))
     }
+
+    fn is_known_multiword(&self, phrase: &str) -> bool {
+        self.spelling
+            .as_ref()
+            .is_some_and(|spelling| spelling.is_known_multiword(phrase))
+    }
 }
 
 /// The POS dictionary as a morfologik automaton, from its `.dict` bytes and `.info` text.

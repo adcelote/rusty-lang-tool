@@ -84,7 +84,10 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
                 .text
                 .chars()
                 .any(char::is_alphanumeric);
-        if (preceded_by_host_dot && is_domain_tld(&token.text)) || is_camel_tech_word(&token.text) {
+        if (preceded_by_host_dot && is_domain_tld(&token.text))
+            || is_camel_tech_word(&token.text)
+            || (has_dedicated_speller && is_in_known_multiword_phrase(engine, &analysis.tokens, i))
+        {
             continue;
         }
         let sugs = if is_hyphen {
@@ -102,6 +105,51 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
         });
     }
     diagnostics
+}
+
+/// Checks whether `tokens[idx]` participates in a 2- or 3-word space-separated phrase present
+/// verbatim in the language's plain-text spelling/ignore lists (e.g. `spelling_global.txt` entries
+/// such as `"Google Maps"`, `"Britney Spears"`, `"Jean-Pierre Jeunet"`, `"Diana Krall"`,
+/// `"Fatih Akin"`).
+fn is_in_known_multiword_phrase<E: Engine>(
+    engine: &E,
+    tokens: &[crate::Token],
+    idx: usize,
+) -> bool {
+    let is_word_tok = |t: &crate::Token| t.span.start < t.span.end && !t.text.is_empty();
+    let n = tokens.len();
+    for len in 2..=3usize {
+        let lo = idx.saturating_sub(len - 1);
+        for start in lo..=idx {
+            let end = start + len;
+            if end > n {
+                break;
+            }
+            let window = &tokens[start..end];
+            if !window.iter().all(is_word_tok) {
+                continue;
+            }
+            let single_spaced = window
+                .windows(2)
+                .all(|w| w[0].span.end.saturating_add(1) == w[1].span.start);
+            if !single_spaced {
+                continue;
+            }
+            let mut phrase = String::with_capacity(
+                window.iter().map(|t| t.text.len()).sum::<usize>() + (len - 1),
+            );
+            for (k, tok) in window.iter().enumerate() {
+                if k > 0 {
+                    phrase.push(' ');
+                }
+                phrase.push_str(&tok.text);
+            }
+            if engine.is_known_multiword(&phrase) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_domain_tld(word: &str) -> bool {
@@ -1980,5 +2028,69 @@ mod tests {
             .map(|s| s.replacement)
             .collect();
         assert_eq!(sugs, vec!["Específicamente"]);
+    }
+
+    #[test]
+    fn skips_tokens_in_known_multiword_phrase() {
+        struct PhraseEngine;
+        impl Engine for PhraseEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "Google" | "y")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                // Simulate Morfologik accepting any digit-bearing string via `ignore_numbers`.
+                self.is_known(word) || word.chars().any(char::is_numeric)
+            }
+            fn is_known_multiword(&self, phrase: &str) -> bool {
+                matches!(phrase, "Google Maps" | "Britney Spears")
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let mk = |s: &str, start: usize| Token {
+            text: s.to_owned(),
+            span: Span {
+                start,
+                end: start + s.len(),
+            },
+            ..Default::default()
+        };
+        let analysis = Analysis {
+            tokens: vec![
+                mk("Google", 0),
+                mk("Maps", 7),
+                mk("y", 12),
+                mk("Britney", 14),
+                mk("Spears", 22),
+                mk("y", 29),
+                mk("Britney", 31),
+                mk("y", 39),
+                mk("cannto", 41),
+                mk("37", 48),
+            ],
+        };
+        let diags = spelling_diagnostics(&PhraseEngine, &analysis, ASCII_ALPHABET, "m", -10);
+        let flagged: Vec<(usize, &str)> = diags
+            .iter()
+            .map(|d| {
+                (
+                    d.span.start,
+                    analysis
+                        .tokens
+                        .iter()
+                        .find(|t| t.span == d.span)
+                        .unwrap()
+                        .text
+                        .as_str(),
+                )
+            })
+            .collect();
+        // `Google Maps` and `Britney Spears` are suppressed; standalone `Britney` and digit-adjacent
+        // typo `cannto 37` are still flagged.
+        assert_eq!(flagged, vec![(31, "Britney"), (41, "cannto")]);
     }
 }
