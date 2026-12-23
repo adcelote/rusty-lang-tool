@@ -2167,10 +2167,11 @@ fn check_de_case_lower(
         return;
     }
     let next_is_noun = next.is_some_and(|n| {
-        n.text.chars().next().is_some_and(char::is_uppercase)
+        (n.text.chars().next().is_some_and(char::is_uppercase)
             && (has_noun_or_name_tag(&n.tags)
                 || n.tags.is_empty()
-                || n.tags.iter().any(|t| t == "UNKNOWN" || t.is_empty()))
+                || n.tags.iter().any(|t| t == "UNKNOWN" || t.is_empty())))
+            || n.text == "mal"
     });
     if next_is_noun {
         return;

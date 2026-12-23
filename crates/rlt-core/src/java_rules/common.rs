@@ -397,9 +397,13 @@ fn de_ignore_repeat(sent: &[Token], i: usize) -> bool {
     if cur.chars().count() == 1 && prev.eq_ignore_ascii_case("a") {
         return true;
     }
-    // `sie sie` preceded by subordinating conjunction (`KON:UNT`) already caught above.
-    let _ = (prev, sent);
-    false
+    // German noun + verb figura etymologica (`mein Leben leben`, `Fragen fragen`).
+    let prev_tok = &sent[i - 1];
+    let cur_tok = &sent[i];
+    prev.chars().next().is_some_and(char::is_uppercase)
+        && cur.chars().next().is_some_and(char::is_lowercase)
+        && prev_tok.tags.iter().any(|t| t.starts_with("SUB:"))
+        && cur_tok.tags.iter().any(|t| t.starts_with("VER:"))
 }
 
 fn es_ignore_repeat(sent: &[Token], i: usize) -> bool {

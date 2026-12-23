@@ -1553,4 +1553,34 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn de_v38_leben_leben_and_ersten_mal() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "mein Leben leben. zum ersten mal. nach nach dem.";
+        let tokens = vec![
+            sent_start(0),
+            tok("mein", 0, &["PRO:POS:AKK:SIN:NEU:BEG"], &["mein"]),
+            tok("Leben", 5, &["SUB:AKK:SIN:NEU"], &["Leben"]),
+            tok("leben", 11, &["VER:INF:SFT"], &["leben"]),
+            tok(".", 16, &["PKT"], &[]),
+            sent_start(18),
+            tok("zum", 18, &["PRP:DAT"], &["zu"]),
+            tok("ersten", 22, &["ADJ:DAT:SIN:NEU:GRU:DEF"], &["erst"]),
+            tok("mal", 29, &["ADV:MOD"], &["mal"]),
+            tok(".", 32, &["PKT"], &[]),
+            sent_start(34),
+            tok("nach", 34, &["PRP:DAT"], &["nach"]),
+            tok("nach", 39, &["PRP:DAT"], &["nach"]),
+            tok("dem", 44, &["ART:DEF:DAT:SIN:NEU"], &["der"]),
+            tok(".", 47, &["PKT"], &[]),
+        ];
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let summary: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|d| d.code != "UPPERCASE_SENTENCE_START")
+            .map(|d| (d.code.as_str(), &text[d.span.start..d.span.end]))
+            .collect();
+        assert_eq!(summary, vec![("GERMAN_WORD_REPEAT_RULE", "nach nach")]);
+    }
 }
