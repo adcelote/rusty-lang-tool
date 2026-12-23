@@ -492,7 +492,13 @@ fn collect_split_candidates<E: Engine>(
 
     for i in 1..=word_char_len.saturating_sub(2) {
         if word_char_len == 4 && i != 1 {
-            continue;
+            let split = lower_bounds[i].0;
+            let (left, right) = (&lower[..split], &lower[split..]);
+            let lf = engine.suggestion_frequency(left);
+            let rf = engine.suggestion_frequency(right);
+            if lf < 13 || rf < 13 || lf + rf < 34 {
+                continue;
+            }
         }
         let mut pushed_exact = false;
         let min_part = i.min(word_char_len - i);
@@ -796,27 +802,33 @@ fn rank_and_take_suggestions<E: Engine>(
         .into_iter()
         .map(|(cand, (cost, case_mismatch, len_diff))| {
             let is_split = cand.contains(' ');
-            let freq = if let Some((l, r)) = cand.split_once(' ') {
+            let (freq, high_freq_split) = if let Some((l, r)) = cand.split_once(' ') {
                 let lf = engine.suggestion_frequency(l);
                 let rf = engine.suggestion_frequency(r);
-                if lf >= 10 && rf >= 10 { lf.min(rf) } else { 0 }
+                let min_f = if lf >= 10 && rf >= 10 { lf.min(rf) } else { 0 };
+                (min_f, lf >= 13 && rf >= 13 && lf + rf >= 34)
             } else {
-                engine.suggestion_frequency(&cand)
+                (engine.suggestion_frequency(&cand), false)
             };
             // When frequency data is available (Morfologik 0..=25 classes), follow Morfologik's
             // ranking principle: group single-word edit-1 candidates into one tier so word
             // frequency overrides hand-tuned edit-1 sub-costs (`ung` -> `und` over `eng`,
             // `yello` -> `yellow` over `yell`, `prise` -> `price` over `pries`).
-            let tier = if cost <= 1 {
-                0
+            // Promote ultra-frequent two-word run-ons (`a lot`, `up to`, `as well`, `in fact`)
+            // into tier 1 at cost 3 so they compete against single-word edits without beating
+            // tier-0 diacritic fixes.
+            let (tier, eff_cost) = if cost <= 1 {
+                (0, cost)
             } else if cost <= 4 && !is_split {
-                1
+                (1, cost)
+            } else if is_split && high_freq_split && cost <= 5 {
+                (1, 3)
             } else if is_split && cost <= 5 {
-                2
+                (2, cost)
             } else {
-                3
+                (3, cost)
             };
-            (tier, case_mismatch, freq, cost, len_diff, cand)
+            (tier, case_mismatch, freq, eff_cost, len_diff, cand)
         })
         .collect();
     let has_freq = ranked.iter().any(|r| r.2 > 0);
@@ -2217,15 +2229,30 @@ mod tests {
                 Analysis::default()
             }
             fn is_known(&self, word: &str) -> bool {
-                matches!(word, "a" | "lot" | "in" | "In" | "order" | "chance" | "of")
+                matches!(
+                    word,
+                    "a" | "lot"
+                        | "alto"
+                        | "up"
+                        | "to"
+                        | "unto"
+                        | "in"
+                        | "In"
+                        | "order"
+                        | "chance"
+                        | "of"
+                )
             }
             fn is_spelled_correctly(&self, word: &str) -> bool {
                 self.is_known(word)
             }
             fn suggestion_frequency(&self, candidate: &str) -> i32 {
                 match candidate {
-                    "a" | "in" | "In" | "of" => 25,
-                    "lot" | "order" | "chance" => 20,
+                    "a" | "in" | "In" | "of" | "to" => 21,
+                    "up" => 16,
+                    "lot" | "order" | "chance" => 13,
+                    "unto" => 10,
+                    "alto" => 9,
                     "Insider" => 12,
                     _ => 0,
                 }
@@ -2252,6 +2279,12 @@ mod tests {
             .into_iter()
             .map(|s| s.replacement)
             .collect();
-        assert!(alot.contains(&"a lot".to_owned()), "got {alot:?}");
+        assert_eq!(alot[0], "a lot", "got {alot:?}");
+
+        let upto: Vec<String> = suggestions(&SplitFreqEngine, "upto", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(upto[0], "up to", "got {upto:?}");
     }
 }
