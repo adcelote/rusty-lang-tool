@@ -2133,4 +2133,31 @@ mod tests {
             .collect();
         assert_eq!(en_hits, vec![0]);
     }
+
+    #[test]
+    fn simple_replace_skips_ignore_spelling() {
+        let data = JavaRulesData {
+            replace_rules: Some("Lopez=López\n".to_owned()),
+            ..JavaRulesData::default()
+        };
+        let jr = rules("es", &data);
+        let text = "Jennifer Lopez y Lopez.";
+        let mut ignored_lopez = tok("Lopez", 9, &[], &[]);
+        ignored_lopez.ignore_spelling = true;
+        let toks = vec![
+            sent_start(0),
+            tok("Jennifer", 0, &[], &[]),
+            ignored_lopez,
+            tok("y", 15, &[], &[]),
+            tok("Lopez", 17, &[], &[]),
+            tok(".", 22, &[], &[]),
+        ];
+        let diags = jr.diagnostics(text, &toks, None, None);
+        let hits: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == "ES_SIMPLE_REPLACE_SIMPLE_LOPEZ")
+            .map(|d| (d.span.start, d.span.end))
+            .collect();
+        assert_eq!(hits, vec![(17, 22)]);
+    }
 }
