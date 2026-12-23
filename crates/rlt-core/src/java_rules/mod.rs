@@ -1165,4 +1165,84 @@ mod tests {
             vec![("DE_AGREEMENT", "diese System", vec!["dieses System"])]
         );
     }
+
+    #[test]
+    fn de_v34_stv_det_and_neb_verb_noun() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "wurde ihrer Bruder. nur einer Teil. In eines fremde Land. eine große Anreize. wenn einer Hunger hat. wenn man konkrete Fächer studiert.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str], &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags, lemmas) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, lemmas));
+            }
+        };
+        push_sent(&[
+            ("wurde", &["VER:AUX:3:SIN:PRT"], &["werden"]),
+            ("ihrer", &["PRO:POS:NOM:SIN:MAS:STV"], &["ihr"]),
+            ("Bruder", &["SUB:NOM:SIN:MAS"], &["Bruder"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("nur", &["ADV:MOD"], &["nur"]),
+            ("einer", &["PRO:IND:NOM:SIN:MAS:STV"], &["ein"]),
+            ("Teil", &["SUB:NOM:SIN:MAS"], &["Teil"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("In", &["PRP:LOK+TMP+MOD:DAT+AKK"], &["in"]),
+            ("eines", &["PRO:IND:AKK:SIN:NEU:STV"], &["ein"]),
+            ("fremde", &["ADJ:AKK:SIN:NEU:GRU:DEF"], &["fremd"]),
+            ("Land", &["SUB:AKK:SIN:NEU"], &["Land"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("eine", &["ART:IND:NOM:SIN:FEM"], &["ein"]),
+            ("große", &["ADJ:NOM:SIN:FEM:GRU:IND"], &["groß"]),
+            (
+                "Anreize",
+                &["SUB:NOM:PLU:MAS", "VER:3:SIN:KJ1:SFT:NEB"],
+                &["Anreiz"],
+            ),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("wenn", &["KON:UNT"], &["wenn"]),
+            ("einer", &["PRO:IND:NOM:SIN:MAS:STV"], &["ein"]),
+            (
+                "Hunger",
+                &["SUB:NOM:SIN:MAS", "SUB:AKK:SIN:MAS"],
+                &["Hunger"],
+            ),
+            ("hat", &["VER:3:SIN:PRÄ:NON"], &["haben"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("wenn", &["KON:UNT"], &["wenn"]),
+            ("man", &["PRO:IND:NOM:SIN:ALG:STV"], &["man"]),
+            ("konkrete", &["ADJ:AKK:PLU:NEU:GRU:SOL"], &["konkret"]),
+            ("Fächer", &["SUB:AKK:PLU:NEU"], &["Fach"]),
+            ("studiert", &["VER:3:SIN:PRÄ:SFT"], &["studieren"]),
+            (".", &["PKT"], &[]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let spans: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|d| d.code == "DE_AGREEMENT")
+            .map(|d| (d.code.as_str(), &text[d.span.start..d.span.end]))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                ("DE_AGREEMENT", "ihrer Bruder"),
+                ("DE_AGREEMENT", "einer Teil"),
+                ("DE_AGREEMENT", "eines fremde Land"),
+                ("DE_AGREEMENT", "eine große Anreize"),
+            ]
+        );
+    }
 }
