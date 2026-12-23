@@ -555,16 +555,26 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         &mut best,
     );
 
-    if out.is_empty() && best.is_empty() && (5..=28).contains(&word_char_len) {
-        collect_edit2_fallback(
-            engine,
-            word,
-            &lower,
-            alphabet,
-            word_starts_upper,
-            word_char_len,
-            &mut best,
-        );
+    if out.is_empty() && best.is_empty() {
+        for cand in engine.fallback_suggestions(word) {
+            if !out.contains(&cand) {
+                out.push(cand);
+                if out.len() >= MAX_SUGGESTIONS {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() && (5..=28).contains(&word_char_len) {
+            collect_edit2_fallback(
+                engine,
+                word,
+                &lower,
+                alphabet,
+                word_starts_upper,
+                word_char_len,
+                &mut best,
+            );
+        }
     }
 
     rank_and_take_suggestions(engine, word, out, best)
@@ -620,19 +630,7 @@ fn rank_and_take_suggestions<E: Engine>(
     best: HashMap<String, (u8, u8, usize)>,
 ) -> Vec<Suggestion> {
     if out.is_empty() && best.is_empty() {
-        for cand in engine.fallback_suggestions(word) {
-            if !out.contains(&cand) {
-                out.push(cand);
-                if out.len() >= MAX_SUGGESTIONS {
-                    break;
-                }
-            }
-        }
-        return out
-            .into_iter()
-            .take(MAX_SUGGESTIONS)
-            .map(|replacement| Suggestion { replacement })
-            .collect();
+        return Vec::new();
     }
     let mut ranked: Vec<(u8, u8, i32, u8, usize, String)> = best
         .into_iter()
@@ -945,7 +943,7 @@ fn collect_edit2_fallback<E: Engine>(
             }
             if word_starts_upper {
                 capitalize_into(cand, &mut cap_buf);
-                if engine.is_known(&cap_buf) && engine.is_valid_suggestion(&cap_buf) {
+                if engine.is_valid_suggestion(&cap_buf) {
                     record_candidate(
                         engine,
                         best,
@@ -956,7 +954,7 @@ fn collect_edit2_fallback<E: Engine>(
                         word,
                     );
                 }
-            } else if engine.is_known(cand) && engine.is_valid_suggestion(cand) {
+            } else if engine.is_valid_suggestion(cand) {
                 record_candidate(
                     engine,
                     best,
@@ -1780,5 +1778,44 @@ mod tests {
             .collect();
         // `Letras.com`, `cURL`, `iOS` skipped; bare `com` and single-upper typo `hEllo` flagged.
         assert_eq!(flagged, vec!["com", "hEllo"]);
+    }
+
+    #[test]
+    fn prefers_fallback_suggestions_over_edit2() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingFallbackEngine {
+            fallback_calls: AtomicUsize,
+            edit_probes: AtomicUsize,
+        }
+        impl Engine for CountingFallbackEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                self.edit_probes.fetch_add(1, Ordering::Relaxed);
+                word == "correct"
+            }
+            fn is_valid_suggestion(&self, candidate: &str) -> bool {
+                self.edit_probes.fetch_add(1, Ordering::Relaxed);
+                candidate == "correct"
+            }
+            fn fallback_suggestions(&self, _word: &str) -> Vec<String> {
+                self.fallback_calls.fetch_add(1, Ordering::Relaxed);
+                vec!["fallback".to_owned()]
+            }
+        }
+        let eng = CountingFallbackEngine {
+            fallback_calls: AtomicUsize::new(0),
+            edit_probes: AtomicUsize::new(0),
+        };
+        let alpha: Vec<char> = ASCII_ALPHABET.chars().collect();
+        let sugs = suggestions(&eng, "zzzzzz", &alpha);
+        assert_eq!(
+            sugs.iter()
+                .map(|s| s.replacement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fallback"]
+        );
+        assert_eq!(eng.fallback_calls.load(Ordering::Relaxed), 1);
     }
 }
