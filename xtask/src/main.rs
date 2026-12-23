@@ -1179,23 +1179,33 @@ fn build_tagger(cfg: &'static rlt_lang::LangConfig) -> Result<()> {
     Ok(())
 }
 
-/// Build the grammar IR blob for `cfg` (grammar.xml → `resources/<lang>/grammar.rkyv`) via `rlt convert`.
+/// Build the grammar IR blob for `cfg` (`grammar.xml` + `style.xml`/variant XMLs →
+/// `resources/<lang>/grammar.rkyv`) via `rlt convert`.
 fn build_blob(cfg: &'static rlt_lang::LangConfig) -> Result<()> {
     std::fs::create_dir_all(cfg.resource_dir())?;
-    run(
-        "cargo",
-        &[
-            "run",
-            "-p",
-            "rlt-cli",
-            "--",
-            "convert",
-            "--grammar",
-            &cfg.grammar_xml_path(),
-            "--out",
-            &cfg.grammar_blob_path(),
-        ],
-    )
+    let grammar = cfg.grammar_xml_path();
+    let blob = cfg.grammar_blob_path();
+    let extras: Vec<String> = cfg
+        .extra_grammar_xml_paths()
+        .into_iter()
+        .filter(|p| Path::new(p).exists())
+        .collect();
+    let mut args = vec![
+        "run",
+        "-p",
+        "rlt-cli",
+        "--",
+        "convert",
+        "--grammar",
+        &grammar,
+    ];
+    for extra in &extras {
+        args.push("--extra");
+        args.push(extra);
+    }
+    args.push("--out");
+    args.push(&blob);
+    run("cargo", &args)
 }
 
 /// Read triples straight from LanguageTool's morfologik POS dictionary for `cfg`, fetching the

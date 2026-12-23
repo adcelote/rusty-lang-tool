@@ -64,6 +64,9 @@ enum Command {
         /// Path to LanguageTool's English `grammar.xml`.
         #[arg(long, default_value = rlt_convert::DEFAULT_GRAMMAR)]
         grammar: PathBuf,
+        /// Additional rule XML files (`style.xml`, variant `grammar.xml`/`style.xml`) to append.
+        #[arg(long = "extra")]
+        extra: Vec<PathBuf>,
         /// Output artifact path.
         #[arg(long, default_value = rlt_convert::DEFAULT_OUT)]
         out: PathBuf,
@@ -142,16 +145,11 @@ fn main() -> Result<()> {
             matcher,
             engine,
         } => run_check(&file, matcher, engine, resolve_lang(&lang)?),
-        Command::Convert { grammar, out } => {
-            let report = rlt_convert::convert(&grammar, &out)?;
-            tracing::info!(
-                rules_total = report.rules_total,
-                rules_opaque = report.rules_opaque,
-                covered = format!("{:.1}%", report.covered_fraction() * 100.0),
-                "conversion complete",
-            );
-            Ok(())
-        }
+        Command::Convert {
+            grammar,
+            extra,
+            out,
+        } => run_convert(&grammar, &extra, &out),
         Command::BuildConfusion {
             confusion_sets,
             unigrams,
@@ -231,6 +229,19 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn run_convert(grammar: &std::path::Path, extra: &[PathBuf], out: &std::path::Path) -> Result<()> {
+    let mut paths: Vec<&std::path::Path> = vec![grammar];
+    paths.extend(extra.iter().map(PathBuf::as_path));
+    let report = rlt_convert::convert_many(&paths, out)?;
+    tracing::info!(
+        rules_total = report.rules_total,
+        rules_opaque = report.rules_opaque,
+        covered = format!("{:.1}%", report.covered_fraction() * 100.0),
+        "conversion complete",
+    );
+    Ok(())
 }
 
 /// Resolve an ISO language code to its static config, erroring on unknown codes.

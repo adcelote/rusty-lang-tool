@@ -353,8 +353,29 @@ impl ConversionReport {
 /// Returns an error if the grammar file is missing, fails to parse, or the artifact cannot be
 /// serialized or written.
 pub fn convert(grammar_path: &Path, out: &Path) -> Result<ConversionReport> {
-    let doc = parse_grammar(grammar_path)?;
-    let rules = lower_document(&doc);
+    convert_many(&[grammar_path], out)
+}
+
+/// Convert one or more LanguageTool rule XML files (`grammar.xml`, optionally followed by
+/// `style.xml` and variant `grammar.xml`/`style.xml`) into a single rkyv artifact at `out`.
+///
+/// Rules from later files are appended in order so rule indices for the first file stay stable
+/// for the differential oracle.
+///
+/// # Errors
+/// Returns an error if any file is missing, fails to parse, or the artifact cannot be written.
+pub fn convert_many(grammar_paths: &[&Path], out: &Path) -> Result<ConversionReport> {
+    let mut rules = Vec::new();
+    for path in grammar_paths {
+        let doc = parse_grammar(path)?;
+        let lowered = lower_document(&doc);
+        tracing::info!(
+            rules = lowered.len(),
+            path = %path.display(),
+            "lowered grammar XML",
+        );
+        rules.extend(lowered);
+    }
     let rules_opaque = rules.iter().filter(|r| r.is_opaque()).count();
     let report = ConversionReport {
         rules_total: rules.len(),
@@ -535,8 +556,9 @@ fn lower_document(doc: &rules::RulesElementType) -> Vec<Rule> {
     let picky = |t: Option<&rules::Tags>| matches!(t, Some(rules::Tags::Picky));
     // `Language.getRulePriority` by the rule's (or its group's) id and its category; tags add up
     // over category, group and rule (`PatternRuleHandler.java:773-776`).
+    let base_lang = doc.lang.split('-').next().unwrap_or(&doc.lang);
     let prioritized = |mut rule: Rule, cat: &rules::CategoryElementType, picky: bool| {
-        rule.priority = rlt_lang::rule_priority(&doc.lang, &rule.id, &cat.id);
+        rule.priority = rlt_lang::rule_priority(base_lang, &rule.id, &cat.id);
         if picky {
             rule.priority = rule.priority.saturating_add(rlt_lang::PICKY_OFFSET);
         }
