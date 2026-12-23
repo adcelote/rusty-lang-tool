@@ -1387,7 +1387,7 @@ pub(crate) fn word_repeat_beginning(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>
         ) || (is_en_the && lower == "it");
         let is_repeat = !skip
             && !first.immunized
-            && word.chars().count() >= 2
+            && (word.chars().count() >= 2 || (is_en_the && word == "I"))
             && lower == prev_word
             && lower == last_word;
         // Require a minimum of 3 sentences and do not flag very short fragments
