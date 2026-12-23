@@ -2847,7 +2847,7 @@ pub(crate) fn comma_relative_clause(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>
             let rel_text = rel.text.as_str();
             let ant_l: String = fold_case(&ant.text).collect();
             let is_was_rel = rel_text == "was"
-                && matches!(
+                && (matches!(
                     ant_l.as_str(),
                     "alles"
                         | "etwas"
@@ -2858,7 +2858,8 @@ pub(crate) fn comma_relative_clause(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>
                         | "vieles"
                         | "weniges"
                         | "manches"
-                );
+                ) || (ant_l == "das" && i > 0 && has_tag_prefix(&sent[i - 1], "PRP:"))
+                    || (is_pure_noun_token(ant) && ant.tags.iter().any(|t| t.contains(":NEU"))));
             let is_dem_rel = matches!(
                 rel_text,
                 "der"
@@ -2903,6 +2904,131 @@ pub(crate) fn comma_relative_clause(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>
                 continue;
             }
             i += 1;
+        }
+    }
+}
+
+fn is_finite_rel_end_verb(tok: &Token) -> bool {
+    !tok.tags.iter().any(|t| {
+        t.starts_with("VER:INF:")
+            || t.starts_with("VER:MOD:INF")
+            || t.starts_with("ADJ:")
+            || t.starts_with("SUB:")
+            || t.starts_with("PRP:")
+            || t.starts_with("KON:")
+    }) && tok.tags.iter().any(|t| {
+        t.starts_with("VER:1:")
+            || t.starts_with("VER:2:")
+            || t.starts_with("VER:3:")
+            || t.starts_with("VER:AUX:1:")
+            || t.starts_with("VER:AUX:2:")
+            || t.starts_with("VER:AUX:3:")
+            || t.starts_with("VER:MOD:1:")
+            || t.starts_with("VER:MOD:2:")
+            || t.starts_with("VER:MOD:3:")
+    })
+}
+
+fn is_strict_finite_main_verb(tok: &Token) -> bool {
+    !tok.tags.is_empty()
+        && is_finite_rel_end_verb(tok)
+        && tok
+            .tags
+            .iter()
+            .all(|t| t.starts_with("VER:") && !t.contains(":INF") && !t.contains(":PA2"))
+}
+
+fn is_pa2_aux_pair(t: &Token, next: &Token) -> bool {
+    t.tags
+        .iter()
+        .any(|tag| tag.starts_with("PA2:") || tag.starts_with("VER:PA2:"))
+        && next.tags.iter().any(|tag| tag.starts_with("VER:AUX:"))
+}
+
+/// Conservative port of LT 6.8 `COMMA_BEHIND_RELATIVE_CLAUSE`:
+/// flags two adjacent finite verbs closing a relative clause introduced by
+/// `, (der|die|das|den|dem|dessen|deren|welch*|was)` or `<indef/neuter> was`
+/// (e.g. `Das, was man lernt sollte der Student...`, `alles was passiert könnte wert ist`).
+pub(crate) fn comma_behind_relative_clause(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    const MSG: &str = "Nach einem Relativsatz steht in der Regel ein Komma.";
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 1;
+        while i + 2 < sent.len() {
+            let prev = &sent[i - 1];
+            let rel = &sent[i];
+            if is_sent_start(rel) || rel.immunized {
+                i += 1;
+                continue;
+            }
+            let rel_is_after_comma = prev.text == ","
+                && (matches!(
+                    rel.text.as_str(),
+                    "der"
+                        | "die"
+                        | "das"
+                        | "den"
+                        | "dem"
+                        | "dessen"
+                        | "deren"
+                        | "welcher"
+                        | "welche"
+                        | "welches"
+                        | "welchen"
+                        | "welchem"
+                        | "was"
+                ));
+            let prev_l: String = fold_case(&prev.text).collect();
+            let rel_is_bare_was = rel.text == "was"
+                && (matches!(
+                    prev_l.as_str(),
+                    "alles" | "etwas" | "nichts" | "einzige" | "einziges" | "einzigen"
+                ) || (prev_l == "das" && i >= 2 && has_tag_prefix(&sent[i - 2], "PRP:"))
+                    || (is_pure_noun_token(prev) && prev.tags.iter().any(|t| t.contains(":NEU"))));
+            if !rel_is_after_comma && !rel_is_bare_was {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut emitted = false;
+            while j + 1 < sent.len() {
+                let t = &sent[j];
+                if matches!(t.text.as_str(), "," | ";" | "." | "?" | "!" | "(" | ")") {
+                    break;
+                }
+                let next = &sent[j + 1];
+                let after_als = j > 0 && sent[j - 1].text.eq_ignore_ascii_case("als");
+                if !t.immunized
+                    && !next.immunized
+                    && !after_als
+                    && next.span.start > t.span.end
+                    && is_finite_rel_end_verb(t)
+                    && is_strict_finite_main_verb(next)
+                    && !is_pa2_aux_pair(t, next)
+                    && !t.text.eq_ignore_ascii_case(&next.text)
+                {
+                    let span = Span {
+                        start: t.span.start,
+                        end: next.span.end,
+                    };
+                    let suggestion = format!("{}, {}", t.text, next.text);
+                    ctx.push(
+                        out,
+                        span,
+                        "COMMA_BEHIND_RELATIVE_CLAUSE",
+                        "PUNCTUATION",
+                        MSG,
+                        vec![suggestion],
+                    );
+                    i = j + 2;
+                    emitted = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !emitted {
+                i += 1;
+            }
         }
     }
 }
