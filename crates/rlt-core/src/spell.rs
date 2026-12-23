@@ -46,7 +46,8 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
     let has_dedicated_speller = engine.checks_two_letter_words();
     let min_len = if has_dedicated_speller { 2 } else { MIN_LEN };
     let mut diagnostics = Vec::new();
-    for token in &analysis.tokens {
+    let is_de = alphabet.contains(&'ß');
+    for (i, token) in analysis.tokens.iter().enumerate() {
         // LT's spellers pass over immunized or ignore_spelling tokens (`HunspellRule.java:469`,
         // `MorfologikSpellerRule.java:270`, v6.8).
         let is_plain = is_checkable_with_mask(&token.text, &alphabet, &ascii_ok, min_len);
@@ -57,6 +58,19 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
             || token.ignore_spelling
             || (!is_plain && !is_hyphen)
             || engine.is_spelled_correctly(&token.text)
+        {
+            continue;
+        }
+        // Abbreviations split from their trailing period by the tokenizer (`bzw.`, `usw.`, `ca.`,
+        // `ff.`, `Prof.`, `Bahnhofstr.`): accept when `word.` is known or a German `*str.` street
+        // abbreviation.
+        let followed_by_dot = analysis
+            .tokens
+            .get(i + 1)
+            .is_some_and(|n| n.span.start == token.span.end && n.text == ".");
+        if followed_by_dot
+            && (engine.is_spelled_correctly(&format!("{}.", token.text))
+                || (is_de && is_de_street_abbrev(&token.text)))
         {
             continue;
         }
@@ -75,6 +89,12 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
         });
     }
     diagnostics
+}
+
+fn is_de_street_abbrev(word: &str) -> bool {
+    word.chars().count() >= 6
+        && word.chars().next().is_some_and(char::is_uppercase)
+        && (word.ends_with("str") || word.ends_with("STR"))
 }
 
 fn ascii_mask(alphabet: &[char]) -> [bool; 128] {
@@ -1603,5 +1623,61 @@ mod tests {
         assert_eq!(repls[0], "intela");
         assert_eq!(repls[1], "Intela");
         assert!(repls.contains(&"intul"));
+    }
+
+    #[test]
+    fn skips_abbreviations_with_glued_trailing_dot() {
+        struct AbbrevEngine;
+        impl Engine for AbbrevEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "bzw." | "usw.")
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let mk = |s: &str, start: usize| Token {
+            text: s.to_owned(),
+            span: Span {
+                start,
+                end: start + s.len(),
+            },
+            ..Default::default()
+        };
+        let analysis = Analysis {
+            tokens: vec![
+                mk("bzw", 0),
+                mk(".", 3),
+                mk("Bahnhofstr", 5),
+                mk(".", 15),
+                mk("usw", 17),
+                mk("welt", 21),
+                mk(".", 25),
+            ],
+        };
+        let diags = spelling_diagnostics(
+            &AbbrevEngine,
+            &analysis,
+            "abcdefghijklmnopqrstuvwxyzß",
+            "m",
+            -10,
+        );
+        let flagged: Vec<&str> = diags
+            .iter()
+            .map(|d| {
+                analysis
+                    .tokens
+                    .iter()
+                    .find(|t| t.span == d.span)
+                    .unwrap()
+                    .text
+                    .as_str()
+            })
+            .collect();
+        // `bzw.` and `Bahnhofstr.` skipped; `usw` without dot and typo `welt.` still flagged.
+        assert_eq!(flagged, vec!["usw", "welt"]);
     }
 }
