@@ -88,6 +88,10 @@ impl Spanish {
             }
         })
     }
+
+    pub(crate) fn binary_dict(&self) -> &Dictionary {
+        &self.binary
+    }
 }
 
 fn speller_is_misspelled(dict: &Dictionary, word: &str) -> bool {

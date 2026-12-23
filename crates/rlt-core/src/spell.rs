@@ -496,14 +496,30 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         );
     }
 
-    rank_and_take_suggestions(engine, out, best)
+    rank_and_take_suggestions(engine, word, out, best)
 }
 
 fn rank_and_take_suggestions<E: Engine>(
     engine: &E,
+    word: &str,
     mut out: Vec<String>,
     best: HashMap<String, (u8, u8, usize)>,
 ) -> Vec<Suggestion> {
+    if out.is_empty() && best.is_empty() {
+        for cand in engine.fallback_suggestions(word) {
+            if !out.contains(&cand) {
+                out.push(cand);
+                if out.len() >= MAX_SUGGESTIONS {
+                    break;
+                }
+            }
+        }
+        return out
+            .into_iter()
+            .take(MAX_SUGGESTIONS)
+            .map(|replacement| Suggestion { replacement })
+            .collect();
+    }
     let mut ranked: Vec<(u8, u8, i32, u8, usize, String)> = best
         .into_iter()
         .map(|(cand, (cost, case_mismatch, len_diff))| {
@@ -1472,5 +1488,31 @@ mod tests {
         assert_eq!(diags.len(), 2);
         assert_eq!(diags[0].suggestions[0].replacement, "IT-Kenntnisse");
         assert_eq!(diags[1].suggestions[0].replacement, "Neoliberalen");
+    }
+
+    #[test]
+    fn fallback_suggestions_used_on_empty_primary() {
+        struct FallbackEngine;
+        impl Engine for FallbackEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, _word: &str) -> bool {
+                false
+            }
+            fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+                if word == "Ignorirung" {
+                    vec!["Ignorierung".to_owned()]
+                } else {
+                    vec![]
+                }
+            }
+        }
+        let analysis = Analysis {
+            tokens: vec![token("Ignorirung")],
+        };
+        let diags = spelling_diagnostics(&FallbackEngine, &analysis, ASCII_ALPHABET, "m", -10);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].suggestions[0].replacement, "Ignorierung");
     }
 }
