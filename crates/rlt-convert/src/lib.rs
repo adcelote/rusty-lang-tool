@@ -123,12 +123,27 @@ pub fn build_confusion_model(
 /// binary-search bigrams without a string-keyed hash map.
 fn intern_confusion(
     pairs: Vec<rlt_ir::ConfusionPair>,
-    unigrams: &[(String, u32)],
-    bigrams: &[(String, String, u32)],
-    left_pos: &[(String, String, u32)],
-    right_pos: &[(String, String, u32)],
+    unigrams: &[(String, u64)],
+    bigrams: &[(String, String, u64)],
+    left_pos: &[(String, String, u64)],
+    right_pos: &[(String, String, u64)],
 ) -> rlt_ir::ConfusionModel {
     use std::collections::HashMap;
+    let max_count = unigrams
+        .iter()
+        .map(|(_, c)| *c)
+        .chain(
+            bigrams
+                .iter()
+                .chain(left_pos)
+                .chain(right_pos)
+                .map(|(_, _, c)| *c),
+        )
+        .max()
+        .unwrap_or(0);
+    let scale = max_count.div_ceil(u64::from(u32::MAX)).max(1);
+    let to_u32 = |c: u64| u32::try_from(c / scale).unwrap_or(u32::MAX);
+
     let mut freq: HashMap<&str, u64> = HashMap::new();
     for (w, _) in unigrams {
         *freq.entry(w.as_str()).or_default() += 1;
@@ -152,13 +167,16 @@ fn intern_confusion(
 
     let mut unigrams: Vec<(u32, u32)> = unigrams
         .iter()
-        .map(|(w, c)| (idx[w.as_str()], *c))
+        .map(|(w, c)| (idx[w.as_str()], to_u32(*c)))
         .collect();
     unigrams.sort_unstable();
-    let intern3 = |t: &[(String, String, u32)]| -> Vec<(u32, u32, u32)> {
+    let intern3 = |t: &[(String, String, u64)]| -> Vec<(u32, u32, u32)> {
         let mut v: Vec<(u32, u32, u32)> = t
             .iter()
-            .map(|(a, b, c)| (idx[a.as_str()], idx[b.as_str()], *c))
+            .filter_map(|(a, b, c)| {
+                let sc = to_u32(*c);
+                (sc > 0).then_some((idx[a.as_str()], idx[b.as_str()], sc))
+            })
             .collect();
         v.sort_unstable();
         v
@@ -211,36 +229,39 @@ fn parse_confusion_sets(path: &Path) -> Result<Vec<rlt_ir::ConfusionPair>> {
     Ok(pairs)
 }
 
-/// Keep `word\tcount` unigram lines whose word is a confusion word (lower-cased).
+/// Keep `word\tcount` unigram lines whose word is a confusion word (lower-cased), summing counts
+/// across casing variants and parsing as `u64` so high-frequency words (`the`, `of`, `to`, …) are
+/// never dropped above `u32::MAX`.
 fn prune_unigrams(
     path: &Path,
     words: &std::collections::HashSet<String>,
-) -> Result<Vec<(String, u32)>> {
+) -> Result<Vec<(String, u64)>> {
+    use std::collections::HashMap;
     let text = std::fs::read_to_string(path)?;
-    let mut out = Vec::new();
+    let mut out: HashMap<String, u64> = HashMap::new();
     for line in text.lines() {
         let Some((w, c)) = line.split_once('\t') else {
             continue;
         };
         let w = w.to_lowercase();
         if words.contains(&w) {
-            if let Ok(count) = c.trim().parse::<u32>() {
-                out.push((w, count));
+            if let Ok(count) = c.trim().parse::<u64>() {
+                *out.entry(w).or_default() += count;
             }
         }
     }
-    Ok(out)
+    Ok(out.into_iter().collect())
 }
 
 /// The pruned bigrams plus the POS-context aggregations derived from them, as un-interned string
 /// components (`build_confusion_model` interns them into the artifact's shared vocab).
 struct Bigrams {
     /// `(w1, w2, count)`.
-    counts: Vec<(String, String, u32)>,
+    counts: Vec<(String, String, u64)>,
     /// `(left_pos, member, count)`.
-    left_pos: Vec<(String, String, u32)>,
+    left_pos: Vec<(String, String, u64)>,
     /// `(member, right_pos, count)`.
-    right_pos: Vec<(String, String, u32)>,
+    right_pos: Vec<(String, String, u64)>,
 }
 
 /// Keep `"w1 w2"\tcount` bigram lines touching a confusion word, and aggregate POS-context counts:
@@ -253,9 +274,9 @@ fn prune_bigrams(
 ) -> Result<Bigrams> {
     use std::collections::HashMap;
     let text = std::fs::read_to_string(path)?;
-    let mut out = Vec::new();
-    let mut left_pos: HashMap<(String, String), u32> = HashMap::new();
-    let mut right_pos: HashMap<(String, String), u32> = HashMap::new();
+    let mut out: HashMap<(String, String), u64> = HashMap::new();
+    let mut left_pos: HashMap<(String, String), u64> = HashMap::new();
+    let mut right_pos: HashMap<(String, String), u64> = HashMap::new();
     let mut pos_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut primary_pos = |w: &str| -> Option<String> {
         pos_cache
@@ -276,7 +297,7 @@ fn prune_bigrams(
         if !(words.contains(&w1) || words.contains(&w2)) {
             continue;
         }
-        let Ok(count) = c.trim().parse::<u32>() else {
+        let Ok(count) = c.trim().parse::<u64>() else {
             continue;
         };
         if words.contains(&w2) {
@@ -291,10 +312,11 @@ fn prune_bigrams(
                 *e = e.saturating_add(count);
             }
         }
-        out.push((w1, w2, count));
+        let e = out.entry((w1, w2)).or_default();
+        *e = e.saturating_add(count);
     }
     Ok(Bigrams {
-        counts: out,
+        counts: out.into_iter().map(|((a, b), c)| (a, b, c)).collect(),
         left_pos: left_pos.into_iter().map(|((p, m), c)| (p, m, c)).collect(),
         right_pos: right_pos.into_iter().map(|((m, p), c)| (m, p, c)).collect(),
     })
@@ -2439,5 +2461,56 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn confusion_builder_sums_case_variants_and_scales_over_u32() {
+        let dir = std::env::temp_dir().join(format!("rlt_conf_u64_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sets = dir.join("sets.txt");
+        let uni = dir.join("uni.txt");
+        let bi = dir.join("bi.txt");
+        let out = dir.join("conf.rkyv");
+        std::fs::write(&sets, "the; to; 1000\n").unwrap();
+        std::fs::write(&uni, "the\t20000000000\nThe\t3000000000\nto\t12000000000\n").unwrap();
+        std::fs::write(&bi, "the cat\t1000000\nThe cat\t2000000\nto cat\t600000\n").unwrap();
+        super::build_confusion_model(&sets, &uni, &bi, &out, |_| vec!["NN".to_owned()]).unwrap();
+        let model = rlt_ir::deserialize_confusion(&std::fs::read(&out).unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let idx = |w: &str| {
+            model
+                .vocab
+                .iter()
+                .position(|s| s == w)
+                .map(|i| u32::try_from(i).unwrap())
+                .unwrap()
+        };
+        let u_the = model
+            .unigrams
+            .iter()
+            .find(|(i, _)| *i == idx("the"))
+            .unwrap()
+            .1;
+        let u_to = model
+            .unigrams
+            .iter()
+            .find(|(i, _)| *i == idx("to"))
+            .unwrap()
+            .1;
+        // 23B / 12B ≈ 1.9167 preserved after uniform downscaling into u32.
+        let ratio = f64::from(u_the) / f64::from(u_to);
+        assert!(
+            (ratio - 23.0 / 12.0).abs() < 0.01,
+            "expected ~1.9167, got {ratio} (u_the={u_the}, u_to={u_to})"
+        );
+        // "the cat" + "The cat" summed into one entry (no duplicate keys).
+        let the_cat: Vec<u32> = model
+            .bigrams
+            .iter()
+            .filter(|(a, b, _)| *a == idx("the") && *b == idx("cat"))
+            .map(|(_, _, c)| *c)
+            .collect();
+        assert_eq!(the_cat.len(), 1);
+        assert_eq!(the_cat[0], 500_000); // (1M + 2M) / scale(6) = 500k
     }
 }
