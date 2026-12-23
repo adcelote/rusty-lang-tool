@@ -939,4 +939,99 @@ mod tests {
             vec![("DE_AGREEMENT", vec!["bei der privaten Firma"])]
         );
     }
+
+    #[test]
+    fn de_v25_casing_finite_verb_kon_unt_and_de_panne() {
+        struct MockCaseLex;
+        impl Lexicon for MockCaseLex {
+            fn word_tags(&self, word: &str) -> Vec<String> {
+                match word {
+                    "klingt" => vec!["VER:3:SIN:PRÄ:NON".into(), "VER:2:PLU:PRÄ:NON".into()],
+                    "teilnehme" => vec!["VER:1:SIN:PRÄ:NON:NEB".into()],
+                    "ökologische" => vec!["ADJ:NOM:SIN:FEM:GRU:SOL".into()],
+                    "herzliche" => vec!["ADJ:NOM:PLU:MAS:GRU:SOL".into()],
+                    "de" => vec!["FM".into()],
+                    _ => vec![],
+                }
+            }
+            fn is_known(&self, _word: &str) -> bool {
+                true
+            }
+            fn similar_words(&self, _word: &str) -> Option<Vec<String>> {
+                None
+            }
+        }
+        let jr = rules("de", &JavaRulesData::default());
+        let lex: Arc<dyn Lexicon> = Arc::new(MockCaseLex);
+        let text = "Sprachen Klingt hart. Ich will Teilnehme heute. weil Ökologische Landwirtschaft hilft. Bis bald Herzliche Grüße M. Die Gemeinde De Panne.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, &[]));
+            }
+        };
+        push_sent(&[
+            ("Sprachen", &["SUB:NOM:PLU:FEM"]),
+            ("Klingt", &["UNKNOWN"]),
+            ("hart", &["ADJ:PRD:GRU"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("Ich", &["PRO:PER:NOM:SIN:ALG"]),
+            ("will", &["VER:MOD:1:SIN:PRÄ"]),
+            ("Teilnehme", &["UNKNOWN"]),
+            ("heute", &["ADV:TMP"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("weil", &["KON:UNT"]),
+            ("Ökologische", &["SUB:NOM:SIN:FEM:ADJ"]),
+            ("Landwirtschaft", &["SUB:NOM:SIN:FEM"]),
+            ("hilft", &["VER:3:SIN:PRÄ:NON"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("Bis", &["PRP:AKK"]),
+            ("bald", &["ADV:TMP"]),
+            ("Herzliche", &["SUB:NOM:SIN:FEM:ADJ"]),
+            ("Grüße", &["SUB:NOM:PLU:MAS"]),
+            ("M", &["UNKNOWN"]),
+            (".", &["PKT"]),
+        ]);
+        push_sent(&[
+            ("Die", &["ART:DEF:NOM:SIN:FEM"]),
+            ("Gemeinde", &["SUB:NOM:SIN:FEM"]),
+            ("De", &["UNKNOWN"]),
+            ("Panne", &["SUB:NOM:SIN:FEM"]),
+            (".", &["PKT"]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, Some(&lex), None);
+        let summary: Vec<(&str, Vec<&str>)> = diags
+            .iter()
+            .filter(|d| d.code == "DE_CASE")
+            .map(|d| {
+                (
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Klingt", vec!["klingt"]),
+                ("Teilnehme", vec!["teilnehme"]),
+                ("Ökologische", vec!["ökologische"]),
+                ("Herzliche", vec!["herzliche"]),
+            ]
+        );
+    }
 }
