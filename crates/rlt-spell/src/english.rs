@@ -106,6 +106,10 @@ impl English {
             }
         })
     }
+
+    pub(crate) fn binary_dict(&self) -> &Dictionary {
+        &self.binary
+    }
 }
 
 /// `MorfologikSpeller.isMisspelled` (lines 98-105).

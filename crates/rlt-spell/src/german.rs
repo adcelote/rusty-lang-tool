@@ -189,6 +189,10 @@ impl German {
         })
     }
 
+    pub(crate) fn freq_dict(&self) -> Option<&Dictionary> {
+        self.freq.as_ref()
+    }
+
     /// `GermanSpellerRule.addIgnoreWords(String)` (lines 1898-1911) for de-DE: a `-*` line is only
     /// for hyphenated compounds (not consulted by `isMisspelled`); every other line is expanded and
     /// each form goes through `SpellingCheckRule.addIgnoreWords` (lines 512-535), where a form that

@@ -229,6 +229,46 @@ impl LtSpelling {
         }
     }
 
+    /// Fallback suggestions from the language's binary Morfologik dictionary (using LT's
+    /// `replacement-pairs`, `equivalent-chars`, and frequency classes) filtered through
+    /// [`Self::is_misspelled`]. Intended for words where the primary edit-1/edit-2 search yields
+    /// zero candidates (e.g. words absent from `tagger.rkyv` or needing LT replacement pairs).
+    #[must_use]
+    pub fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+        let dict = match &self.checker {
+            Checker::English(e) => Some(e.binary_dict()),
+            Checker::German(g) => g.freq_dict(),
+            Checker::Spanish(s) => Some(s.binary_dict()),
+        };
+        let Some(dict) = dict else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(mut s1) = rlt_morfologik::speller::Speller::new(dict, 1) {
+            for cand in s1.find_replacements(word) {
+                if cand != word && !self.is_misspelled(&cand) && !out.contains(&cand) {
+                    out.push(cand);
+                    if out.len() >= 5 {
+                        return out;
+                    }
+                }
+            }
+        }
+        if out.is_empty() && word.chars().count() >= 5 {
+            if let Ok(mut s2) = rlt_morfologik::speller::Speller::new(dict, 2) {
+                for cand in s2.find_replacements(word) {
+                    if cand != word && !self.is_misspelled(&cand) && !out.contains(&cand) {
+                        out.push(cand);
+                        if out.len() >= 5 {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// `MultitokenSpeller.getSuggestions(original, accepted_by_speller)`: suggestions for a phrase,
     /// where `accepted_by_speller` says whether the speller accepts all of its tokens.
     #[must_use]

@@ -464,6 +464,12 @@ impl Engine for NativeEngine {
     fn checks_two_letter_words(&self) -> bool {
         self.spelling.is_some()
     }
+
+    fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+        self.spelling
+            .as_ref()
+            .map_or_else(Vec::new, |spelling| spelling.fallback_suggestions(word))
+    }
 }
 
 /// The POS dictionary as a morfologik automaton, from its `.dict` bytes and `.info` text.

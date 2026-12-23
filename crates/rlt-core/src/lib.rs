@@ -262,6 +262,12 @@ pub trait Engine {
     fn checks_two_letter_words(&self) -> bool {
         false
     }
+
+    /// Fallback suggestions from a dedicated spelling dictionary when the primary edit search
+    /// yields zero candidates. Defaults to empty.
+    fn fallback_suggestions(&self, _word: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// L2 — rule-based grammar/style checking seam.
@@ -403,6 +409,9 @@ impl<E: Engine, G: GrammarChecker> Engine for Composite<E, G> {
     fn checks_two_letter_words(&self) -> bool {
         self.engine.checks_two_letter_words()
     }
+    fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+        self.engine.fallback_suggestions(word)
+    }
 }
 
 impl<E: Engine, G: GrammarChecker> GrammarChecker for Composite<E, G> {
@@ -458,6 +467,9 @@ impl<B: Engine + GrammarChecker, G: GrammarChecker> Engine for WithGrammar<B, G>
     }
     fn checks_two_letter_words(&self) -> bool {
         self.inner.checks_two_letter_words()
+    }
+    fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+        self.inner.fallback_suggestions(word)
     }
 }
 
