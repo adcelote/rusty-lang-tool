@@ -622,6 +622,19 @@ impl LangConfig {
     pub fn grammar_xml_path(&self) -> String {
         format!("{}/grammar.xml", self.lt_rules_dir())
     }
+    /// Additional LT XML rule files loaded after `grammar.xml` (`style.xml`, plus default-variant
+    /// `en-US/{grammar,style}.xml` for English). Appended in order so `grammar.xml` rule indices
+    /// used by the oracle stay unchanged.
+    #[must_use]
+    pub fn extra_grammar_xml_paths(&self) -> Vec<String> {
+        let dir = self.lt_rules_dir();
+        let mut paths = vec![format!("{dir}/style.xml")];
+        if self.code == "en" {
+            paths.push(format!("{dir}/en-US/grammar.xml"));
+            paths.push(format!("{dir}/en-US/style.xml"));
+        }
+        paths
+    }
     /// Path of this language's `disambiguation.xml` in the LT checkout.
     #[must_use]
     pub fn disambiguation_xml_path(&self) -> String {
