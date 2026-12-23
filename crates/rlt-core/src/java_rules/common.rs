@@ -1298,7 +1298,7 @@ pub(crate) fn simple_replace(
         let lowered: Vec<String> = sent.iter().map(|t| fold_case(&t.text).collect()).collect();
         let mut i = 0;
         while i < sent.len() {
-            if is_sent_start(&sent[i]) || sent[i].immunized {
+            if is_sent_start(&sent[i]) || sent[i].immunized || sent[i].ignore_spelling {
                 i += 1;
                 continue;
             }
@@ -1309,7 +1309,10 @@ pub(crate) fn simple_replace(
             let mut matched = false;
             let hi = max_len.min(sent.len() - i);
             for len in (1..=hi).rev() {
-                if sent[i..i + len].iter().any(|t| t.immunized) {
+                if sent[i..i + len]
+                    .iter()
+                    .any(|t| t.immunized || t.ignore_spelling)
+                {
                     continue;
                 }
                 let key = lowered[i..i + len].join(" ");
