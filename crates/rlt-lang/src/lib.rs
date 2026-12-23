@@ -623,8 +623,8 @@ impl LangConfig {
         format!("{}/grammar.xml", self.lt_rules_dir())
     }
     /// Additional LT XML rule files loaded after `grammar.xml` (`style.xml`, plus default-variant
-    /// `en-US/{grammar,style}.xml` for English). Appended in order so `grammar.xml` rule indices
-    /// used by the oracle stay unchanged.
+    /// `en-US/{grammar,style}.xml` for English and `de-DE-AT/grammar.xml` for German). Appended in
+    /// order so `grammar.xml` rule indices used by the oracle stay unchanged.
     #[must_use]
     pub fn extra_grammar_xml_paths(&self) -> Vec<String> {
         let dir = self.lt_rules_dir();
@@ -632,6 +632,8 @@ impl LangConfig {
         if self.code == "en" {
             paths.push(format!("{dir}/en-US/grammar.xml"));
             paths.push(format!("{dir}/en-US/style.xml"));
+        } else if self.code == "de" {
+            paths.push(format!("{dir}/de-DE-AT/grammar.xml"));
         }
         paths
     }
