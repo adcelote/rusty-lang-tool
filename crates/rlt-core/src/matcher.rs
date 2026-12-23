@@ -2004,6 +2004,9 @@ fn compile_suggestions(
     suggestions: &[IrSuggestion],
     synthesis: bool,
 ) -> Option<Vec<Option<CompiledSuggestion>>> {
+    if suggestions.is_empty() {
+        return Some(Vec::new());
+    }
     let compiled: Vec<Option<CompiledSuggestion>> = suggestions
         .iter()
         .map(|s| compile_suggestion(s, synthesis))
@@ -2189,7 +2192,7 @@ impl CompiledRegexpRule {
                         t.as_ref().is_some_and(CompiledSuggestion::deletes),
                     )
                 }));
-            if suggestions.is_empty() {
+            if suggestions.is_empty() && !self.suggestions.is_empty() {
                 continue;
             }
             out.push((
@@ -4699,6 +4702,14 @@ fn substitute(text: &str, subst: &[(&str, String)]) -> String {
         .fold(text.to_owned(), |t, (from, to)| t.replace(from, to))
 }
 
+fn allows_empty(rule: &CompiledRule) -> bool {
+    rule.suggestions.is_empty()
+        && rule
+            .filter
+            .as_ref()
+            .is_none_or(|f| !f.supplies_suggestions())
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the match, its analysis and the filter's verdict all feed one diagnostic"
@@ -4779,7 +4790,7 @@ fn render(
         _ => (span, suggestions),
     };
     let mut msg = message(subst);
-    let mut allow_empty = false;
+    let mut allow_empty = allows_empty(rule);
     if let Some(f) = rule.filter.as_ref().filter(|f| f.is_post_render()) {
         let lasts = last_tokens(captures);
         let outcome = apply_post_filter(
