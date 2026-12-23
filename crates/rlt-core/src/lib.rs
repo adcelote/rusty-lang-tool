@@ -356,6 +356,7 @@ impl<B: Engine + GrammarChecker> Checker<B> {
         );
         diagnostics.extend(self.backend.grammar_diagnostics(text, &analysis));
         strip_noop_suggestions(text, &mut diagnostics);
+        suppress_statistical_next_to_errors(text, &mut diagnostics);
         diagnostics.sort_by_key(|d| d.span.start);
         overlap::clean_overlapping(text, diagnostics)
     }
@@ -381,6 +382,38 @@ fn strip_noop_suggestions(text: &str, diagnostics: &mut Vec<Diagnostic>) {
         let spanned = text.get(d.span.start..d.span.end).unwrap_or_default();
         d.suggestions.retain(|s| s.replacement != spanned);
         !d.suggestions.is_empty()
+    });
+}
+
+/// Drop L3 bigram-based [`Source::Statistical`] alerts immediately adjacent (only whitespace
+/// between spans) to a non-picky L1/L2 diagnostic: when a neighbour is itself flagged as an error
+/// (e.g. German `Mit dieses Probleme`, `mit meine Familie`, `wir habe`, or English
+/// `the do's and don'ts`), L3 is conditioning on corrupted context and produces false positives.
+fn suppress_statistical_next_to_errors(text: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if !diagnostics.iter().any(|d| d.source == Source::Statistical) {
+        return;
+    }
+    let det_spans: Vec<Span> = diagnostics
+        .iter()
+        .filter(|d| d.source != Source::Statistical && d.priority >= i32::MIN / 2)
+        .map(|d| d.span)
+        .collect();
+    if det_spans.is_empty() {
+        return;
+    }
+    let ws_between = |a: usize, b: usize| {
+        a <= b
+            && text
+                .get(a..b)
+                .is_some_and(|s| s.chars().all(char::is_whitespace))
+    };
+    diagnostics.retain(|d| {
+        if d.source != Source::Statistical {
+            return true;
+        }
+        !det_spans
+            .iter()
+            .any(|o| ws_between(o.end, d.span.start) || ws_between(d.span.end, o.start))
     });
 }
 
@@ -562,6 +595,26 @@ mod noop_guard_tests {
         let mut d = vec![diag(0, 5, &[])];
         strip_noop_suggestions(text, &mut d);
         assert_eq!(d.len(), 1);
+    }
+
+    #[test]
+    fn suppresses_l3_adjacent_to_l1_or_l2_error() {
+        let text = "mit meine Familie, und form it";
+        let mut l3_adj = diag(0, 3, &["mir"]);
+        l3_adj.source = Source::Statistical;
+        l3_adj.priority = -100;
+        let l2_right = diag(4, 9, &["meiner"]);
+        let mut l3_far = diag(23, 27, &["from"]);
+        l3_far.source = Source::Statistical;
+        l3_far.priority = -100;
+        let mut picky_adj = diag(28, 30, &["it"]);
+        picky_adj.priority = i32::MIN + 10;
+
+        let mut d = vec![l3_adj, l2_right, l3_far, picky_adj];
+        suppress_statistical_next_to_errors(text, &mut d);
+        let kept: Vec<(usize, usize)> = d.iter().map(|x| (x.span.start, x.span.end)).collect();
+        // Adjacent L3 ("mit") dropped; distant L3 ("form") kept even next to a picky rule.
+        assert_eq!(kept, vec![(4, 9), (23, 27), (28, 30)]);
     }
 }
 

@@ -248,8 +248,13 @@ impl GrammarChecker for ConfusionChecker {
             let Some(alts) = self.alternatives.get(word) else {
                 continue;
             };
-            // Only plain words, and skip contraction heads (the "they" of a "they"+"'re" split).
-            if !is_word(word) || tokens.get(i + 1).is_some_and(|t| t.text.starts_with('\'')) {
+            // Only plain words, and skip contraction heads (the "they" of a "they"+"'re" split,
+            // including curly apostrophes `’` and backticks `` ` `` used by learner corpora).
+            if !is_word(word)
+                || tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.text.starts_with(['\'', '’', '`']))
+            {
                 continue;
             }
             // Word-only neighbours (punctuation contributes no usable word context).
