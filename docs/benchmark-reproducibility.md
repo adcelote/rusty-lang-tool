@@ -1,0 +1,255 @@
+# Benchmark Reproducibility & Validation Guide
+
+This document defines the **exact** benchmark suite, dataset fingerprints, LanguageTool version,
+build commands, CLI flags, scoring definitions, and reference scores used to validate changes on
+`adcelote/rusty-lang-tool` (stacked fork chain through **`de-es-en-v56` @ `b5b04ba`, PR #63**).
+
+If another agent or contributor validates a follow-up change, use **these exact inputs, flags, and
+artifacts**. Do not compare numbers produced with different subsets, different detokenization,
+different LT versions, or without `--exclude-picky --no-confusion`.
+
+---
+
+## 1. License & Hygiene Rules (Never Violate)
+
+Never commit any of the following to git:
+- LanguageTool LGPL checkout or runtime jars (`resources/lt/`, `tools/lt-runtime/`, `tools/lib/`, `tools/out/`)
+- Built runtime artifacts (`resources/*/*.rkyv`, `resources/*/ngrams/`)
+- Benchmark outputs or caches (`target/`, `target/eval-real/`)
+- External corpora (`/tmp/cowsl2h/`, `/tmp/jfleg/`, `/tmp/fm/`, `/tmp/en_spell/`, `/tmp/bench_*.jsonl`)
+
+All datasets and LT 6.8 caches live locally outside git (under `/tmp/` and gitignored `target/` /
+`resources/`).
+
+---
+
+## 2. Reference Environment
+
+Recorded on the reference run (`de-es-en-v56` @ `b5b04ba`):
+
+| Component | Reference Value |
+|---|---|
+| `LT_VERSION` | `v6.8` (pinned in `xtask/src/main.rs`) |
+| `rustc` | `rustc 1.102.0-nightly (61893d563 2026-12-04)` |
+| `java` | `openjdk version "21.0.13.0.3" 2026-10-24` |
+| CPUs (`nproc`) | `2` (latencies below are single-process wall time on 2 vCPU; compare latency deltas on the same machine, never cross-host absolute ms) |
+
+---
+
+## 3. Building Identical Runtime Artifacts
+
+Build the pinned LanguageTool 6.8 checkout and per-language artifacts for `en`, `de`, and `es`:
+
+```bash
+cargo xtask fetch-lt
+cargo xtask build-lang --lang en
+cargo xtask build-lang --lang de
+cargo xtask build-lang --lang es
+cargo xtask build-spell --lang en
+cargo xtask build-spell --lang de
+cargo xtask build-spell --lang es
+```
+
+`crates/rlt-lang/src/lib.rs::extra_grammar_xml_paths()` automatically folds in:
+- **all languages:** `<rules>/style.xml`
+- **`en`:** `<rules>/en-US/grammar.xml`, `<rules>/en-US/style.xml`
+- **`de`:** `<rules>/de-DE-AT/grammar.xml`
+
+(Optional, for L3 oracle runs only — **disabled** in the main `eval-real` scoreboard via
+`--no-confusion`:)
+
+```bash
+cargo xtask fetch-ngrams
+cargo xtask build-confusion --lang en
+cargo xtask build-confusion --lang de --source lt-ngrams
+cargo xtask build-confusion --lang es --source lt-ngrams
+```
+
+Reference artifact sizes on disk (`resources/*/*.rkyv`):
+
+| Language | `grammar.rkyv` | `spell.rkyv` | `confusion.rkyv` (optional) |
+|---|---|---|---|
+| `de` | `5.7M` | `15M` | `9.5M` |
+| `en` | `14M` | `1.3M` | `959K` |
+| `es` | `2.6M` | `3.4M` | `170K` |
+
+> **Runtime-injected Java rule tables:** `EN_SPECIFIC_CASE` (`resource/en/specific_case.txt`, PR #52)
+> and `OLD_SPELLING_RULE` (`resource/de/alt_neu.csv`, PR #53) are loaded dynamically from the LT 6.8
+> checkout at runtime in `crates/rlt-cli/src/oracle_score.rs` (zero LGPL data committed).
+
+---
+
+## 4. Canonical Benchmark Suite (9 Suites, 6,628 Sentences)
+
+All files are JSONL (one JSON object per line). Verify **exact SHA-256** before comparing numbers:
+
+| Suite label | Lang | Local path | Lines | Words | Chars | JSONL keys | GEC | Source / Notes |
+|---|---|---|---:|---:|---:|---|---|---|
+| `cows-es-800` | `es` | `/tmp/cowsl2h/cows_es_all.jsonl` | 800 | 10,115 | 55,725 | `id, src, tgt` | yes | `ucdaviscl/cowsl2h` (`terrible.S19`, `chaplin.S21`, `famous.S17`), IDs `cows-201268-0`..`cows-170086-7` |
+| `bench_es` | `es` | `/tmp/bench_es.jsonl` | 330 | 3,604 | 20,362 | `id, kind, text` | no | 300 sentences + 30 paragraphs (`s0`..`p29`) |
+| `bench_de` | `de` | `/tmp/bench_de.jsonl` | 330 | 4,232 | 25,810 | `id, kind, text` | no | 300 sentences + 30 paragraphs (`s0`..`p29`) |
+| `bench_en` | `en` | `/tmp/bench_en.jsonl` | 330 | 5,880 | 32,446 | `id, kind, text` | no | 300 sentences + 30 paragraphs (`s0`..`p29`) |
+| `fm-dev-500` | `de` | `/tmp/fm/fm_dev_detok_500.jsonl` | 500 | 8,083 | 52,506 | `id, text, tgt` | yes | Falko-MERLIN dev, detokenized, 500 items (`fm-dev-0`..`fm-dev-499`) |
+| `fm-test-all-lt` | `de` | `/tmp/fm/fm_test_detok_all.jsonl` | 2,337 | 31,948 | 202,768 | `id, text, tgt` | yes | Falko-MERLIN test, detokenized, full (`fm-test-0`..`fm-test-2336`) |
+| `jfleg-dev` | `en` | `/tmp/jfleg/jfleg_dev_detok.jsonl` | 754 | 12,703 | 69,911 | `id, src, tgt` | yes | JFLEG dev, detokenized, single ref `dev.ref0` (`jfleg-dev-0`..`jfleg-dev-753`) |
+| `jfleg-test` | `en` | `/tmp/jfleg/jfleg_test_detok.jsonl` | 747 | 12,732 | 70,573 | `id, src, tgt` | yes | JFLEG test, detokenized, single ref `test.ref0` (`jfleg-test-0`..`jfleg-test-746`) |
+| `en-spell-500` | `en` | `/tmp/en_spell/en_spell_500.jsonl` | 500 | 2,500 | 15,096 | `id, text, tgt` | yes | Norvig `spell-errors.txt`, 500 items (`en-sp-0`..`en-sp-499`) |
+
+### Exact Input SHA-256 Checksums
+
+```text
+ce1870452ad8cd578e516933171c35cf83c9effd49f248fc3e27ebcade2ee404  /tmp/cowsl2h/cows_es_all.jsonl
+fee5b958308b98d7ac9e442a45c75c8dcb65e4f91f22e72036fa816508d24b3d  /tmp/bench_es.jsonl
+7b8980123c5c275be1c5952120c20082ab21a2124b0bbf52ea95a0ef6ddb7ab0  /tmp/bench_de.jsonl
+1631e0813358512a93856db9c86c3978cf3d0e40e9d1cc013718deaac42ed614  /tmp/bench_en.jsonl
+189dd89e15844b2a50138b8e60ecd97b2cd4c5b9771b4b9a831482cef0f79ccc  /tmp/fm/fm_dev_detok_500.jsonl
+52ec9a515a4eb8a0920be89c472ff3ac9dc3109d2ccb06dac4a767eaee1c863b  /tmp/fm/fm_test_detok_all.jsonl
+3125972ad6da79df124198d02fe8be714331740587f1c567de88fd7c475b6de7  /tmp/jfleg/jfleg_dev_detok.jsonl
+f48c7af80410d65cc701e77d56297b5d0edbab4a62fe5cdc98f5ebec86654734  /tmp/jfleg/jfleg_test_detok.jsonl
+67abd9500536b475a637a548535144cbae20a6bff209930b9f0b785b4bb3e5a3  /tmp/en_spell/en_spell_500.jsonl
+```
+
+### Corresponding LanguageTool 6.8 Cache Files (`target/eval-real/lt-cache/`)
+
+`xtask eval-real` keys LT 6.8 probe caches by `sha256(<version> + <lang> + <probe_in>)[..16]`
+(see `xtask/src/eval_real.rs`). If your inputs match identically, `eval-real` will hit or recreate
+these exact filenames:
+
+| Suite label | Cache file | SHA-256 |
+|---|---|---|
+| `cows-es-800` | `es-6.8-cdd92a105c2e60eb.jsonl` | `cdcf965ad790bfa9bea45b609a12ecff080fb4d4db20e7aa0d381d75889ebcfe` |
+| `bench_es` | `es-6.8-cc82e8bc7e76d733.jsonl` | `4caba4d1a2cb1b836bbdd5060b4720fc7e63b393604e9008870865e95d6fe76c` |
+| `bench_de` | `de-6.8-0721fcec8222d3ad.jsonl` | `e5ec50561871b4598ff00bff31fb6f0a15887395eb78f880e5252bca5fcea81e` |
+| `bench_en` | `en-6.8-503907ecda0f5f0b.jsonl` | `38c217cf3fec748537fd09578428c16f069f4b05ef97e83605adba9e2c2c3e55` |
+| `fm-dev-500` | `de-6.8-b2fb52b5d85cbffd.jsonl` | `bd28f4e0c4de8b028b8e2a7bf777ea372a3b7fb66b56dcc1152766b81762d6ae` |
+| `fm-test-all-lt` | `de-6.8-c7d9066c5aa11198.jsonl` | `8117f5938713c38711d9f75079879869bbd4ced0afb39a9b14aa3f64145285b9` |
+| `jfleg-dev` | `en-6.8-393bb550220245d3.jsonl` | `0c8da4986416b879ab520299ad7b7e4010065b649278a38953065ab12853a504` |
+| `jfleg-test` | `en-6.8-c202ec4e4a978f62.jsonl` | `81c224692adefed2abb928810e7a5ec60d4ea48258b8e08922288512b2bd292d` |
+| `en-spell-500` | `en-6.8-9017f96f67b569ce.jsonl` | `45d2abc6d8c9ebd7728b37e93e5410905efc742540055b61cf491a3913e4d48` |
+
+---
+
+## 5. Exact Evaluation Commands
+
+Always compile `xtask` in `--release` mode and pass **`--exclude-picky --no-confusion`** for
+apples-to-apples comparisons against LT 6.8 default level:
+
+```bash
+set -e
+cargo build --locked --release -p xtask
+
+OUT=target/eval-real/run-$(git rev-parse --short HEAD)
+mkdir -p "$OUT"
+
+./target/release/xtask eval-real --lang es --input /tmp/cowsl2h/cows_es_all.jsonl     --exclude-picky --no-confusion --out "$OUT/cows-es"
+./target/release/xtask eval-real --lang es --input /tmp/bench_es.jsonl                --exclude-picky --no-confusion --out "$OUT/es"
+./target/release/xtask eval-real --lang de --input /tmp/bench_de.jsonl                --exclude-picky --no-confusion --out "$OUT/de"
+./target/release/xtask eval-real --lang en --input /tmp/bench_en.jsonl                --exclude-picky --no-confusion --out "$OUT/en"
+./target/release/xtask eval-real --lang de --input /tmp/fm/fm_dev_detok_500.jsonl     --exclude-picky --no-confusion --out "$OUT/fm-dev"
+./target/release/xtask eval-real --lang de --input /tmp/fm/fm_test_detok_all.jsonl    --exclude-picky --no-confusion --out "$OUT/fm-test"
+./target/release/xtask eval-real --lang en --input /tmp/jfleg/jfleg_dev_detok.jsonl   --exclude-picky --no-confusion --out "$OUT/jfleg-dev"
+./target/release/xtask eval-real --lang en --input /tmp/jfleg/jfleg_test_detok.jsonl  --exclude-picky --no-confusion --out "$OUT/jfleg-test"
+./target/release/xtask eval-real --lang en --input /tmp/en_spell/en_spell_500.jsonl   --exclude-picky --no-confusion --out "$OUT/en-spell"
+```
+
+Standard verification checks before opening a PR:
+
+```bash
+cargo fmt --check
+cargo test --locked -p rlt-core
+cargo test --locked -p rlt-spell --lib
+cargo clippy --locked -p rlt-core -p rlt-spell -p rlt-native --tests -- -D warnings
+cargo check --locked --target wasm32-unknown-unknown -p rlt-core -p rlt-spell
+```
+
+Full differential `<example>` + L3 oracle suite (run periodically after matcher / disambig / L3
+changes):
+
+```bash
+cargo test --locked --release -p rlt-cli --test oracle -- --ignored
+```
+
+> Note: `Cargo.toml` currently emits 6 pre-existing `cargo::unused_workspace_dependencies` warnings
+> (`aho-corasick`, `datatest-stable`, `insta`, `regex-automata`, `xsd-parser`, `zerocopy`). Do not
+> suppress them or mix cleanup into unrelated PRs.
+
+---
+
+## 6. Scoring Definitions (`xtask/src/eval_real.rs`)
+
+- **`--exclude-picky`**: drops RLT diagnostics with `priority < i32::MIN / 2` so rule level matches
+  LT 6.8's default (non-picky) output.
+- **`--no-confusion`**: disables L3 (`confusion.rkyv`) so the 9-suite scoreboard isolates L1 + L2
+  XML + L2 Java + compound parity. Always evaluate L3 changes separately (omitting `--no-confusion`
+  plus the L3 oracle tests in `crates/rlt-cli/tests/oracle.rs`).
+- **Span metrics**:
+  - `l1_spelling_exact`: exact `(start, end)` match against LT spelling rule.
+  - `l2_xml_overlap`: overlapping span against LT XML rules.
+  - `l2_java_exact` / `l2_java_overlap`: exact or overlapping span against LT non-spell Java rules.
+  - `all_span_overlap` (AO): overlapping span across all layers combined (`TP / RLT-only / LT-only`).
+- **Suggestion metrics**: measured over agreed spans where LT emitted at least one replacement;
+  `top1_exact` compares `rlt[0] == lt[0]`, `top1_in_lt` checks `rlt[0] in lt_repl`.
+- **GEC F0.5**: applies **top-1** replacements to produce a hypothesis string, extracts token-level
+  edits via `extract_token_edits(src, hyp)` vs **single reference** `extract_token_edits(src, tgt)`,
+  computes exact multiset match `TP / FP / FN`, and scores
+  `F0.5 = 1.25 * P * R / (0.25 * P + R)` (note: JFLEG uses single reference `dev.ref0` / `test.ref0`,
+  so absolute F0.5 differs from 4-reference ERRANT scores in the literature — only compare deltas on
+  the exact same files above).
+
+---
+
+## 7. Reference Scoreboard (`de-es-en-v56` @ `b5b04ba`, PR #63)
+
+All runs below used `--exclude-picky --no-confusion`, `spell.rkyv=true`, `confusion.rkyv=false`,
+`LT_VERSION=v6.8`, and the exact SHA-256 inputs in Section 4.
+
+### Detection & Agreement vs LT 6.8
+
+| Suite | L1 Exact (TP/RLT/LT, F1) | L2 XML Overlap (TP/RLT/LT, R) | L2 Java Exact (TP/RLT/LT) | All Overlap (TP/RLT/LT, F1) | L1 top1-exact (in-LT) | L2 Java top1-exact | All top1-exact (in-LT) | Latency mean / p50 / p95 (ms) |
+|---|---|---|---|---|---|---|---|---|
+| `cows-es-800` | `161/3/3` (`98.2%`) | `256/15/0` (`100.0%`) | `41/3/18` | `477/2/2` (`99.6%`) | `78.0%` (`99.4%`) | `97.6%` (`41/42`) | `91.8%` (`98.9%`) | `2.50 / 1.64 / 5.66` |
+| `bench_es` | `18/2/2` (`90.0%`) | `285/0/3` (`99.0%`, `100%` P) | `32/3/0` | `339/1/1` (`99.7%`) | `75.0%` (`87.5%`) | `100.0%` (`32/32`) | `97.9%` (`98.5%`) | `2.56 / 1.05 / 11.30` |
+| `bench_de` | `26/0/2` (`96.3%`) | `418/8/0` (`100.0%`) | `20/1/12` | `472/1/6` (`99.3%`) | `41.7%` (`91.7%`) | `100.0%` (`17/17`) | `96.1%` (`98.7%`) | `11.32 / 3.63 / 39.28` |
+| `bench_en` | `56/0/6` (`94.9%`) | `267/1/0` (`100.0%`) | `23/4/2` | `346/5/8` (`98.2%`) | `57.1%` (`75.0%`) | `94.7%` (`18/19`) | `92.1%` (`95.6%`) | `7.42 / 2.65 / 34.09` |
+| `fm-dev-500` | `232/6/2` (`98.3%`) | `72/10/0` (`100.0%`) | `101/22/16` | `421/22/2` (`97.2%`) | `81.2%` (`98.2%`) | `89.1%` (`90/101`) | `85.7%` (`96.3%`) | `12.91 / 8.42 / 38.98` |
+| `fm-test-all-lt` | `1189/23/21` (`98.2%`) | `450/31/15` (`96.8%`) | `502/152/68` | `2204/143/41` (`96.0%`) | `75.0%` (`96.1%`) | `89.0%` (`445/500`) | `82.8%` (`95.4%`) | `12.45 / 7.46 / 35.27` |
+| `jfleg-dev` | `430/3/8` (`98.7%`) | `260/6/0` (`100.0%`) | `114/4/10` | `815/2/7` (`99.5%`) | `82.7%` (`95.0%`) | `98.2%` (`110/112`) | `90.3%` (`96.8%`) | `6.79 / 4.00 / 27.95` |
+| `jfleg-test` | `447/4/4` (`99.1%`) | `223/10/0` (`100.0%`) | `99/3/12` | `785/1/0` (`99.9%`) | `85.4%` (`95.5%`) | `98.0%` (`97/99`) | `90.9%` (`96.7%`) | `6.42 / 4.17 / 26.21` |
+| `en-spell-500` | `425/5/5` (`98.8%`) | `8/0/0` (`100.0%`) | `1/0/0` | `439/0/0` (`100.0%`) | `82.5%` (`96.9%`) | `100.0%` (`1/1`) | `81.9%` (`95.9%`) | `4.86 / 1.79 / 26.04` |
+
+### GEC Top-1 Token-Edit Scores (Single Reference)
+
+| Suite | RLT TP / FP / FN | RLT P / R / F0.5 | LT 6.8 TP / FP / FN | LT 6.8 P / R / F0.5 |
+|---|---|---|---|---|
+| `cows-es-800` | `138 / 303 / 849` | `31.3% / 14.0% / 25.08%` | `155 / 281 / 832` | `35.6% / 15.7% / 28.38%` |
+| `fm-dev-500` | `179 / 234 / 813` | `43.3% / 18.0% / 33.85%` | `174 / 216 / 818` | `44.6% / 17.5% / 34.09%` |
+| `fm-test-all-lt` | `810 / 1294 / 3637` | `38.5% / 18.2% / 31.49%` | `776 / 1250 / 3671` | `38.3% / 17.4% / 30.91%` |
+| `jfleg-dev` | `258 / 493 / 1772` | `34.4% / 12.7% / 25.63%` | `271 / 484 / 1759` | `35.9% / 13.3% / 26.83%` |
+| `jfleg-test` | `302 / 433 / 1454` | `41.1% / 17.2% / 32.16%` | `312 / 430 / 1444` | `42.0% / 17.8% / 33.02%` |
+| `en-spell-500` | `279 / 152 / 221` | `64.7% / 55.8% / 62.72%` | `250 / 187 / 250` | `57.2% / 50.0% / 55.60%` |
+
+### Latest Historical Oracle Checks (Not Re-run on `b5b04ba`)
+
+- **`de_native` / `es_native` (last recorded on `de-es-en-v52` / `v49`):**
+  - `de_native`: `5908 / 6708` (`88.1%`), FP `43 / 3516` (`1.2%`)
+  - `es_native`: `2312 / 2927` (`79.0%`), FP `36 / 3472` (`1.0%`)
+- **L3 confusion oracles (last recorded on `de-es-en-v49`):**
+  - `de_l3`: `2185 / 2920` (`74.8%`), `35` FP
+  - `es_l3`: `73 / 79` (`92.4%`), `2` FP
+
+---
+
+## 8. Validation Checklist for Follow-Up Changes
+
+Before claiming an improvement or opening a PR:
+
+1. Verify input SHA-256 checksums match Section 4 and `target/eval-real/lt-cache/` filenames match.
+2. Confirm `spell_artifact_loaded: true` and `confusion_loaded: false` in every `report.json`.
+3. Rebuild `xtask` in `--release` after **any** change to `rlt-core`, `rlt-spell`, `rlt-native`,
+   `rlt-tagger`, `rlt-ir`, or `rlt-lang`.
+4. Always report **before vs after on the exact same commit/hardware** using separate `--out`
+   directories (e.g., `target/eval-real/<tag>-before/` and `target/eval-real/<tag>-after/`).
+5. Report all regressions honestly alongside gains (for example, spelling ranking changes can move
+   `top1-exact` vs LT down while moving real learner GEC F0.5 up, as seen on `fm-test` in PR #61).
+6. When adding a new corpus (such as a larger COWS-L2H split), add it as a **new row** in Section 4
+   with its own SHA-256 checksum — do not replace or overwrite existing suite filenames.
