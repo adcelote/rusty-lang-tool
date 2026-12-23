@@ -22,6 +22,8 @@ pub struct JavaRulesData {
     pub en_det_a: Option<String>,
     /// Contents of `rules/en/det_an.txt` (for `EN_A_VS_AN`).
     pub en_det_an: Option<String>,
+    /// Contents of `resource/en/specific_case.txt` (for `EN_SPECIFIC_CASE`).
+    pub en_specific_case: Option<String>,
     /// Contents of `resource/de/case_rule_exceptions.txt` (for `DE_CASE`).
     pub de_case_exceptions: Option<String>,
     /// Contents of `resource/de/ambiguous_case.txt` (for `DE_CASE`).
@@ -41,6 +43,7 @@ pub struct JavaRules {
     priority: PriorityFn,
     simple_replace: Option<common::SimpleReplaceData>,
     en_avs_an: Option<en::AvsAnData>,
+    en_specific_case: Option<en::SpecificCaseData>,
     de_data: de::DeRuleData,
 }
 
@@ -50,6 +53,7 @@ impl std::fmt::Debug for JavaRules {
             .field("lang", &self.lang)
             .field("has_simple_replace", &self.simple_replace.is_some())
             .field("has_en_avs_an", &self.en_avs_an.is_some())
+            .field("has_en_specific_case", &self.en_specific_case.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -71,6 +75,10 @@ impl JavaRules {
         } else {
             None
         };
+        let en_specific_case = (lang == "en")
+            .then_some(data.en_specific_case.as_deref())
+            .flatten()
+            .map(en::SpecificCaseData::parse);
         let de_data = if lang == "de" {
             de::DeRuleData::parse(data)
         } else {
@@ -81,6 +89,7 @@ impl JavaRules {
             priority,
             simple_replace,
             en_avs_an,
+            en_specific_case,
             de_data,
         }
     }
@@ -136,6 +145,9 @@ impl JavaRules {
             "en" => {
                 if let Some(data) = &self.en_avs_an {
                     en::a_vs_an(&ctx, data, &mut out);
+                }
+                if let Some(data) = &self.en_specific_case {
+                    en::specific_case(&ctx, data, &mut out);
                 }
                 en::contraction_spelling(&ctx, &mut out);
             }
@@ -1718,5 +1730,77 @@ mod tests {
             .collect();
         // Both quotes in `" ballast water "` are flagged; normal `"hello"` is clean.
         assert_eq!(spans, vec![(10, 11), (26, 27)]);
+    }
+
+    #[test]
+    fn en_v45_specific_case() {
+        let jr = rules(
+            "en",
+            &JavaRulesData {
+                en_specific_case: Some(
+                    "# comment\nDiscovery Channel\nVietnam War\nNorthern Europe\n".to_owned(),
+                ),
+                ..JavaRulesData::default()
+            },
+        );
+        let text = "On the discovery channel during the Vietnam war in northern Europe and VIETNAM WAR or Discovery Channel.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = vec![sent_start(0)];
+        for s in [
+            "On",
+            "the",
+            "discovery",
+            "channel",
+            "during",
+            "the",
+            "Vietnam",
+            "war",
+            "in",
+            "northern",
+            "Europe",
+            "and",
+            "VIETNAM",
+            "WAR",
+            "or",
+            "Discovery",
+            "Channel",
+            ".",
+        ] {
+            let start = at(s, cursor);
+            cursor = start + s.len();
+            tokens.push(tok(s, start, &[], &[]));
+        }
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let hits: Vec<(&str, &str, Vec<&str>)> = diags
+            .iter()
+            .filter(|d| d.code == "EN_SPECIFIC_CASE")
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hits,
+            vec![
+                (
+                    "EN_SPECIFIC_CASE",
+                    "discovery channel",
+                    vec!["Discovery Channel"]
+                ),
+                ("EN_SPECIFIC_CASE", "Vietnam war", vec!["Vietnam War"]),
+                (
+                    "EN_SPECIFIC_CASE",
+                    "northern Europe",
+                    vec!["Northern Europe"]
+                ),
+            ]
+        );
     }
 }
