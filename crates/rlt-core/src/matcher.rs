@@ -730,10 +730,11 @@ impl IrMatcher {
             }
         }
         let skip_first = self.first_group[ri].is_some();
+        let sent_tokens = &ctx.tokens[..ctx.sentence.end];
         let Some(end) = (if rule.is_fixed_linear {
             match_fixed_linear(
                 &rule.elements,
-                ctx.tokens,
+                sent_tokens,
                 start,
                 skip_first,
                 true,
@@ -745,7 +746,7 @@ impl IrMatcher {
             bufs.scratch.skip_immunized = true;
             match_elements_inner(
                 &rule.elements,
-                ctx.tokens,
+                sent_tokens,
                 start,
                 &mut bufs.scratch,
                 synth,
@@ -4545,17 +4546,29 @@ fn antipatterns_suppress(
     scratch: &mut MatchScratch,
 ) -> bool {
     scratch.skip_immunized = false;
+    let is_sent_start = |t: &Token| t.text.is_empty() && t.span.start == t.span.end;
+    let sent_lo = (0..=start.min(tokens.len().saturating_sub(1)))
+        .rev()
+        .find(|&k| is_sent_start(&tokens[k]))
+        .unwrap_or(0);
+    let sent_hi = (start.saturating_add(1)..tokens.len())
+        .find(|&k| is_sent_start(&tokens[k]))
+        .unwrap_or(tokens.len());
+    let sent_tokens = &tokens[..sent_hi];
     antipatterns.iter().any(|ap| {
         // Overlap requires the antipattern to start before the rule match ends, and to end after
         // it starts. A match from `from` ends by `from + reach` (every element at its longest run
-        // and skip), so it must start after `start - reach`. Trying every position from the text's
-        // start instead made long texts quadratic (64 000 characters took 4.5 s, 2026-11-24).
+        // and skip), so it must start after `start - reach`. Clamp to the enclosing sentence so
+        // `skip` antipatterns never suppress matches in the next sentence (matching LT's
+        // per-sentence `match(AnalyzedSentence)`), and avoid quadratic scans on long texts.
         let reach: usize = ap.elements.iter().map(|e| e.max + e.skip).sum();
-        (start.saturating_sub(reach)..end).any(|from| {
+        let lo = start.saturating_sub(reach).max(sent_lo);
+        let hi = end.min(sent_hi);
+        (lo..hi).any(|from| {
             let stop = if ap.is_fixed_linear {
                 match_fixed_linear(
                     &ap.elements,
-                    tokens,
+                    sent_tokens,
                     from,
                     false,
                     false,
@@ -4564,7 +4577,7 @@ fn antipatterns_suppress(
                 )
             } else {
                 scratch.reset(ap.elements.len());
-                match_elements_inner(&ap.elements, tokens, from, scratch, synth, false)
+                match_elements_inner(&ap.elements, sent_tokens, from, scratch, synth, false)
             };
             let Some(stop) = stop else {
                 return false;
@@ -10216,5 +10229,79 @@ mod tests {
         assert_eq!(tokens[1].tags, ["SENT_END", "UNKNOWN"]);
         assert_eq!(tokens[2].tags, ["JJ"]);
         assert_eq!(tokens[3].tags, ["UNKNOWN"]);
+    }
+
+    #[test]
+    fn antipattern_does_not_cross_sentence_boundary() {
+        let mut ap_first = lit("ist");
+        if let Construct::Token(ref mut tp) = ap_first {
+            tp.skip = Some(5);
+        }
+        let ap = compile_antipattern(&[ap_first, lit("das"), lit("beste")])
+            .expect("compile antipattern");
+        let sent_start = |pos| Token {
+            text: String::new(),
+            span: Span {
+                start: pos,
+                end: pos,
+            },
+            tags: vec!["SENT_START".to_owned()],
+            ..Default::default()
+        };
+        let w = |t: &str, s: usize| Token {
+            text: t.to_owned(),
+            span: Span {
+                start: s,
+                end: s + t.len(),
+            },
+            ..Default::default()
+        };
+        let mut scratch = MatchScratch::default();
+
+        // Cross-sentence: "ist" is in sentence 1, "das beste" is in sentence 2 -> NOT suppressed.
+        let cross = vec![
+            sent_start(0),
+            w("ist", 0),
+            w("weg", 4),
+            w(".", 7),
+            sent_start(9),
+            w("das", 9),
+            w("beste", 13),
+            w(".", 18),
+        ];
+        assert!(
+            !antipatterns_suppress(
+                std::slice::from_ref(&ap),
+                &cross,
+                5,
+                7,
+                &[Some((5, 7))],
+                None,
+                &mut scratch
+            ),
+            "antipattern must not cross SENT_START boundary"
+        );
+
+        // Same-sentence: "ist ... das beste" within sentence 1 -> suppressed.
+        let same = vec![
+            sent_start(0),
+            w("ist", 0),
+            w("doch", 4),
+            w("das", 9),
+            w("beste", 13),
+            w(".", 18),
+        ];
+        assert!(
+            antipatterns_suppress(
+                std::slice::from_ref(&ap),
+                &same,
+                3,
+                5,
+                &[Some((3, 5))],
+                None,
+                &mut scratch
+            ),
+            "same-sentence antipattern must still suppress"
+        );
     }
 }
