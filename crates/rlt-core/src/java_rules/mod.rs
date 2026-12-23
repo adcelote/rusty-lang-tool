@@ -359,6 +359,44 @@ mod tests {
             .find(|d| d.code == "ES_QUESTION_MARK")
             .expect("expected ES_QUESTION_MARK");
         assert_eq!(q.suggestions[0].replacement, "¿no");
+
+        // Bare `, CC` without following PT*/DT* or no/sí must place `¡` at sentence start.
+        let excl_text = "Nosotros cantamos mal, pero fue divertido!";
+        let excl_tokens = vec![
+            sent_start(0),
+            tok("Nosotros", 0, &["PP1MP000"], &["yo"]),
+            tok("cantamos", 9, &["VMIP1P0"], &["cantar"]),
+            tok("mal", 18, &["RG"], &["mal"]),
+            tok(",", 21, &["Fc"], &[","]),
+            tok("pero", 23, &["CC"], &["pero"]),
+            tok("fue", 28, &["VSIS3S0"], &["ser"]),
+            tok("divertido", 32, &["AQ0MS0"], &["divertido"]),
+            tok("!", 41, &["Fat"], &["!"]),
+        ];
+        let excl_diags = jr.diagnostics(excl_text, &excl_tokens, None, None);
+        let q_excl = excl_diags
+            .iter()
+            .find(|d| d.code == "ES_QUESTION_MARK")
+            .expect("expected ES_QUESTION_MARK on exclamation");
+        assert_eq!(q_excl.suggestions[0].replacement, "¡Nosotros");
+
+        // `, CC PT*` places `¿` before the conjunction.
+        let cc_pt_text = "Bueno, y qué pasa?";
+        let cc_pt_tokens = vec![
+            sent_start(0),
+            tok("Bueno", 0, &["AQ0MS0"], &["bueno"]),
+            tok(",", 5, &["Fc"], &[","]),
+            tok("y", 7, &["CC"], &["y"]),
+            tok("qué", 9, &["PT0CS000"], &["qué"]),
+            tok("pasa", 13, &["VMIP3S0"], &["pasar"]),
+            tok("?", 17, &["Fit"], &["?"]),
+        ];
+        let cc_pt_diags = jr.diagnostics(cc_pt_text, &cc_pt_tokens, None, None);
+        let q_cc_pt = cc_pt_diags
+            .iter()
+            .find(|d| d.code == "ES_QUESTION_MARK")
+            .expect("expected ES_QUESTION_MARK on CC+PT");
+        assert_eq!(q_cc_pt.suggestions[0].replacement, "¿y");
     }
 
     #[test]
