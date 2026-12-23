@@ -2190,4 +2190,66 @@ mod tests {
             .collect();
         assert_eq!(hits, vec![(12, 15, vec!["' ", " '"])]);
     }
+
+    #[test]
+    fn de_verbagreement_du_weiss_and_er_lieb_dich() {
+        let jr = rules("de", &JavaRulesData::default());
+        let t1 = "Du weiß dass es stimmt.";
+        let toks1 = vec![
+            sent_start(0),
+            tok("Du", 0, &["PRO:PER:2:SIN:NOM"], &["du"]),
+            tok(
+                "weiß",
+                3,
+                &["VER:1:SIN:PRÄ", "VER:3:SIN:PRÄ", "ADJ:PRD:GRU"],
+                &["wissen", "weiß"],
+            ),
+            tok("dass", 8, &["KON:UNT"], &["dass"]),
+            tok("es", 13, &["PRO:PER:3:SIN:NOM:NEU"], &["es"]),
+            tok("stimmt", 16, &["VER:3:SIN:PRÄ"], &["stimmen"]),
+            tok(".", 22, &["PKT"], &["."]),
+        ];
+        let d1 = jr.diagnostics(t1, &toks1, None, None);
+        assert!(
+            d1.iter()
+                .any(|d| d.code == "DE_VERBAGREEMENT" && d.span.start == 0 && d.span.end == 8),
+            "{d1:?}"
+        );
+
+        let t2 = "Bist du weiß?";
+        let toks2 = vec![
+            sent_start(0),
+            tok("Bist", 0, &["VER:AUX:2:SIN:PRÄ"], &["sein"]),
+            tok("du", 5, &["PRO:PER:2:SIN:NOM"], &["du"]),
+            tok(
+                "weiß",
+                8,
+                &["VER:1:SIN:PRÄ", "VER:3:SIN:PRÄ", "ADJ:PRD:GRU"],
+                &["wissen", "weiß"],
+            ),
+            tok("?", 12, &["PKT"], &["?"]),
+        ];
+        let d2 = jr.diagnostics(t2, &toks2, None, None);
+        assert!(d2.iter().all(|d| d.code != "DE_VERBAGREEMENT"), "{d2:?}");
+
+        let t3 = "Er lieb dich.";
+        let toks3 = vec![
+            sent_start(0),
+            tok("Er", 0, &["PRO:PER:3:SIN:NOM:MAS"], &["er"]),
+            tok(
+                "lieb",
+                3,
+                &["VER:IMP:SIN", "ADJ:PRD:GRU"],
+                &["lieben", "lieb"],
+            ),
+            tok("dich", 8, &["PRO:PER:2:SIN:AKK"], &["du"]),
+            tok(".", 12, &["PKT"], &["."]),
+        ];
+        let d3 = jr.diagnostics(t3, &toks3, None, None);
+        assert!(
+            d3.iter()
+                .any(|d| d.code == "DE_VERBAGREEMENT" && d.span.start == 0 && d.span.end == 7),
+            "{d3:?}"
+        );
+    }
 }

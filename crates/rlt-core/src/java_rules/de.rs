@@ -1983,7 +1983,27 @@ fn check_de_verb_pair(
             .iter()
             .any(|x| x.starts_with("VER:MOD:") || x.starts_with("VER:AUX:"))
     });
-    let is_strict_verb = is_finite_verb(verb, false)
+    let is_du_weiss = subj.text.eq_ignore_ascii_case("du")
+        && verb.text.eq_ignore_ascii_case("weiß")
+        && is_finite_verb(verb, false)
+        && !sent[..i].iter().any(|t| {
+            matches!(
+                t.text.to_lowercase().as_str(),
+                "bist" | "warst" | "wirst" | "bleibst" | "scheinst" | "wärst"
+            )
+        });
+    let is_pron_lieb_obj = matches!(
+        subj.text.to_lowercase().as_str(),
+        "er" | "sie" | "es" | "ich" | "du" | "wir" | "ihr"
+    ) && verb.text.eq_ignore_ascii_case("lieb")
+        && verb.tags.iter().any(|t| t.starts_with("VER:"))
+        && sent.get(i + 2).is_some_and(|n| {
+            matches!(
+                n.text.to_lowercase().as_str(),
+                "dich" | "mich" | "ihn" | "sie" | "es" | "uns" | "euch"
+            )
+        });
+    let is_strict_verb = (is_finite_verb(verb, false)
         && (has_only_verb_readings(verb)
             || verb
                 .tags
@@ -1995,7 +2015,9 @@ fn check_de_verb_pair(
                     || subj_pns
                         .iter()
                         .any(|p| p.plural && matches!(p.person, 1 | 3)))
-        });
+        }))
+        || is_du_weiss
+        || is_pron_lieb_obj;
     let is_inf_mismatch = !is_sie
         && subj_pns.iter().all(|p| !p.plural)
         && verb.tags.iter().any(|t| t.starts_with("VER:INF:"))
