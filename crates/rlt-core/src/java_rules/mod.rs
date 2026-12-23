@@ -1945,4 +1945,46 @@ mod tests {
             .collect();
         assert_eq!(a3, vec![("eines fremde Land", vec!["ein fremdes Land"])]);
     }
+
+    #[test]
+    fn de_v48_plural_contracted_preps() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "im Straßen und vom Kneipen.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut toks = vec![sent_start(0)];
+        for (s, tags, lemmas) in [
+            ("im", &["PRP:LOK:DAT"][..], &[][..]),
+            ("Straßen", &["SUB:DAT:PLU:FEM"][..], &["Straße"][..]),
+            ("und", &["KON:NEB"][..], &[][..]),
+            ("vom", &["PRP:LOK:DAT"][..], &[][..]),
+            ("Kneipen", &["SUB:DAT:PLU:FEM"][..], &["Kneipe"][..]),
+            (".", &[][..], &[][..]),
+        ] {
+            let start = at(s, cursor);
+            cursor = start + s.len();
+            toks.push(tok(s, start, tags, lemmas));
+        }
+        let diags = jr.diagnostics(text, &toks, None, None);
+        let hits: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == "DE_AGREEMENT")
+            .map(|d| {
+                (
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hits,
+            vec![
+                ("im Straßen", vec!["in Straßen", "in den Straßen"]),
+                ("vom Kneipen", vec!["von Kneipen", "von den Kneipen"]),
+            ]
+        );
+    }
 }
