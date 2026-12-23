@@ -483,16 +483,49 @@ fn collect_split_candidates<E: Engine>(
     word_char_len: usize,
     best: &mut HashMap<String, (u8, u8, usize)>,
 ) {
-    if word_char_len < 5 {
+    if word_char_len < 4 {
         return;
     }
     let orig_bounds: Vec<(usize, char)> = word.char_indices().collect();
     let lower_bounds: Vec<(usize, char)> = lower.char_indices().collect();
     let same_len = orig_bounds.len() == lower_bounds.len();
 
-    for i in 2..=word_char_len.saturating_sub(2) {
+    for i in 1..=word_char_len.saturating_sub(2) {
+        if word_char_len == 4 && i != 1 {
+            continue;
+        }
         let mut pushed_exact = false;
         let min_part = i.min(word_char_len - i);
+        if i == 1 {
+            let split = lower_bounds[1].0;
+            let (left, right) = (&lower[..split], &lower[split..]);
+            // Only split off single-letter `a` (EN indefinite article / ES preposition) when the
+            // remaining word is at least 3 chars (`alot` -> `a lot`, `aveces` -> `a veces`).
+            if left == "a"
+                && right.chars().count() >= 3
+                && engine.is_valid_suggestion(left)
+                && engine.is_valid_suggestion(right)
+            {
+                let mut joined = String::with_capacity(lower.len() + 1);
+                if word_starts_upper {
+                    joined.push_str(&capitalize_first(left));
+                } else {
+                    joined.push_str(left);
+                }
+                joined.push(' ');
+                joined.push_str(right);
+                record_candidate(
+                    engine,
+                    best,
+                    &joined,
+                    5,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+            }
+            continue;
+        }
         if same_len {
             let split = orig_bounds[i].0;
             let (left, right) = (&word[..split], &word[split..]);
@@ -762,12 +795,18 @@ fn rank_and_take_suggestions<E: Engine>(
     let mut ranked: Vec<(u8, u8, i32, u8, usize, String)> = best
         .into_iter()
         .map(|(cand, (cost, case_mismatch, len_diff))| {
-            let freq = engine.suggestion_frequency(&cand);
+            let is_split = cand.contains(' ');
+            let freq = if let Some((l, r)) = cand.split_once(' ') {
+                let lf = engine.suggestion_frequency(l);
+                let rf = engine.suggestion_frequency(r);
+                if lf >= 10 && rf >= 10 { lf.min(rf) } else { 0 }
+            } else {
+                engine.suggestion_frequency(&cand)
+            };
             // When frequency data is available (Morfologik 0..=25 classes), follow Morfologik's
             // ranking principle: group single-word edit-1 candidates into one tier so word
             // frequency overrides hand-tuned edit-1 sub-costs (`ung` -> `und` over `eng`,
             // `yello` -> `yellow` over `yell`, `prise` -> `price` over `pries`).
-            let is_split = cand.contains(' ');
             let tier = if cost <= 1 {
                 0
             } else if cost <= 4 && !is_split {
@@ -2168,5 +2207,51 @@ mod tests {
             -10,
         );
         assert_eq!(de_diags[0].suggestions[0].replacement, "because");
+    }
+
+    #[test]
+    fn splits_a_prefix_and_scores_split_frequency() {
+        struct SplitFreqEngine;
+        impl Engine for SplitFreqEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "a" | "lot" | "in" | "In" | "order" | "chance" | "of")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn suggestion_frequency(&self, candidate: &str) -> i32 {
+                match candidate {
+                    "a" | "in" | "In" | "of" => 25,
+                    "lot" | "order" | "chance" => 20,
+                    "Insider" => 12,
+                    _ => 0,
+                }
+            }
+            fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+                if word == "Inorder" {
+                    vec!["Insider".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let alpha: Vec<char> = ASCII_ALPHABET.chars().collect();
+        let inorder: Vec<String> = suggestions(&SplitFreqEngine, "Inorder", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(inorder, vec!["In order"]);
+
+        let alot: Vec<String> = suggestions(&SplitFreqEngine, "alot", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert!(alot.contains(&"a lot".to_owned()), "got {alot:?}");
     }
 }
