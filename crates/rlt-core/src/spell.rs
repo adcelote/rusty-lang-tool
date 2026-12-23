@@ -490,38 +490,15 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
     let word_char_len = lower.chars().count();
 
     let mut out = Vec::new();
-    let cap_lower = capitalize_first(&lower);
-    if word_starts_upper {
-        if !push_spelled(&mut out, engine, word, &cap_lower) {
-            push_spelled(&mut out, engine, word, &lower);
-        }
-    } else if !push_spelled(&mut out, engine, word, &lower) && cap_lower != lower {
-        push_spelled(&mut out, engine, word, &cap_lower);
-    }
-    if !word_is_all_upper && word_char_len == 2 && !word.contains('ß') {
-        let upper = word.to_uppercase();
-        if upper != word {
-            push_spelled(&mut out, engine, word, &upper);
-        }
-    }
-
-    if lower.contains('ß') || lower.contains("ss") {
-        let mut buf = String::with_capacity(lower.len() + 1);
-        for (idx, _) in lower.match_indices('ß') {
-            buf.clear();
-            buf.push_str(&lower[..idx]);
-            buf.push_str("ss");
-            buf.push_str(&lower[idx + 'ß'.len_utf8()..]);
-            push_digraph_variant(&mut out, engine, word, word_starts_upper, &buf);
-        }
-        for (idx, _) in lower.match_indices("ss") {
-            buf.clear();
-            buf.push_str(&lower[..idx]);
-            buf.push('ß');
-            buf.push_str(&lower[idx + 2..]);
-            push_digraph_variant(&mut out, engine, word, word_starts_upper, &buf);
-        }
-    }
+    let (cap_fallback, upper_fallback) = collect_exact_fallbacks(
+        engine,
+        word,
+        &lower,
+        word_starts_upper,
+        word_is_all_upper,
+        word_char_len,
+        &mut out,
+    );
 
     let mut best: HashMap<String, (u8, u8, usize)> = HashMap::new();
     collect_edit1_candidates(
@@ -555,9 +532,10 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         &mut best,
     );
 
-    if out.is_empty() && best.is_empty() {
-        for cand in engine.fallback_suggestions(word) {
-            if !out.contains(&cand) {
+    if out.is_empty() && cap_fallback.is_none() && best.is_empty() {
+        for raw_cand in engine.fallback_suggestions(word) {
+            let cand = preserve_initial_cap(engine, raw_cand, word_starts_upper, word_is_all_upper);
+            if cand != word && !out.contains(&cand) {
                 out.push(cand);
                 if out.len() >= MAX_SUGGESTIONS {
                     break;
@@ -577,7 +555,76 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
         }
     }
 
-    rank_and_take_suggestions(engine, word, out, best)
+    rank_and_take_suggestions(engine, word, out, cap_fallback, upper_fallback, best)
+}
+
+fn collect_exact_fallbacks<E: Engine>(
+    engine: &E,
+    word: &str,
+    lower: &str,
+    word_starts_upper: bool,
+    word_is_all_upper: bool,
+    word_char_len: usize,
+    out: &mut Vec<String>,
+) -> (Option<String>, Option<String>) {
+    let mut cap_fallback: Option<String> = None;
+    let cap_lower = capitalize_first(lower);
+    if word_starts_upper {
+        if !push_spelled(out, engine, word, &cap_lower) {
+            push_spelled(out, engine, word, lower);
+        }
+    } else if !push_spelled(out, engine, word, lower)
+        && cap_lower != lower
+        && cap_lower != word
+        && engine.is_spelled_correctly(&cap_lower)
+    {
+        cap_fallback = Some(cap_lower);
+    }
+    let mut upper_fallback: Option<String> = None;
+    if !word_is_all_upper && word_char_len == 2 && !word.contains('ß') {
+        let upper = word.to_uppercase();
+        if upper != word && engine.is_spelled_correctly(&upper) {
+            if cap_fallback.is_some() {
+                upper_fallback = Some(upper);
+            } else {
+                push_spelled(out, engine, word, &upper);
+            }
+        }
+    }
+
+    if lower.contains('ß') || lower.contains("ss") {
+        let mut buf = String::with_capacity(lower.len() + 1);
+        for (idx, _) in lower.match_indices('ß') {
+            buf.clear();
+            buf.push_str(&lower[..idx]);
+            buf.push_str("ss");
+            buf.push_str(&lower[idx + 'ß'.len_utf8()..]);
+            push_digraph_variant(out, engine, word, word_starts_upper, &buf);
+        }
+        for (idx, _) in lower.match_indices("ss") {
+            buf.clear();
+            buf.push_str(&lower[..idx]);
+            buf.push('ß');
+            buf.push_str(&lower[idx + 2..]);
+            push_digraph_variant(out, engine, word, word_starts_upper, &buf);
+        }
+    }
+    (cap_fallback, upper_fallback)
+}
+
+fn preserve_initial_cap<E: Engine>(
+    engine: &E,
+    cand: String,
+    word_starts_upper: bool,
+    word_is_all_upper: bool,
+) -> String {
+    if word_starts_upper && !word_is_all_upper {
+        let cap = capitalize_first(&cand);
+        if cap != cand && engine.is_spelled_correctly(&cap) {
+            return cap;
+        }
+    }
+    cand
 }
 
 fn push_frequent_fallbacks<E: Engine>(
@@ -587,13 +634,19 @@ fn push_frequent_fallbacks<E: Engine>(
     reserve_primary: bool,
 ) {
     let word_first_upper = word.chars().next().is_some_and(char::is_uppercase);
+    let word_is_all_upper =
+        word.chars().count() >= 2 && word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
     let word_len = word.chars().count();
     let mut fb: Vec<(u8, i32, usize, String)> = engine
         .fallback_suggestions(word)
         .into_iter()
-        .filter_map(|cand| {
-            let freq = engine.suggestion_frequency(&cand);
+        .filter_map(|raw_cand| {
+            let freq = engine.suggestion_frequency(&raw_cand);
             if freq <= 0 {
+                return None;
+            }
+            let cand = preserve_initial_cap(engine, raw_cand, word_first_upper, word_is_all_upper);
+            if cand == word {
                 return None;
             }
             let cand_first_upper = cand.chars().next().is_some_and(char::is_uppercase);
@@ -627,9 +680,11 @@ fn rank_and_take_suggestions<E: Engine>(
     engine: &E,
     word: &str,
     mut out: Vec<String>,
+    cap_fallback: Option<String>,
+    upper_fallback: Option<String>,
     best: HashMap<String, (u8, u8, usize)>,
 ) -> Vec<Suggestion> {
-    if out.is_empty() && best.is_empty() {
+    if out.is_empty() && cap_fallback.is_none() && best.is_empty() {
         return Vec::new();
     }
     let mut ranked: Vec<(u8, u8, i32, u8, usize, String)> = best
@@ -675,7 +730,7 @@ fn rank_and_take_suggestions<E: Engine>(
         // When primary candidates all lack frequency (e.g. `Harmoniesierung` -> obscure
         // `Harmonieirrung` while `Harmonisierung` lives in `de_DE.dict`), prefer frequent
         // dictionary fallback suggestions ahead of them.
-        if out.is_empty() {
+        if out.is_empty() && cap_fallback.is_none() {
             push_frequent_fallbacks(engine, word, &mut out, !ranked.is_empty());
         }
         ranked.sort_by(|a, b| {
@@ -684,6 +739,38 @@ fn rank_and_take_suggestions<E: Engine>(
                 .then_with(|| a.4.cmp(&b.4))
                 .then_with(|| a.5.cmp(&b.5))
         });
+    }
+
+    if let Some(cap) = cap_fallback {
+        let cap_freq = if has_freq {
+            engine.suggestion_frequency(&cap)
+        } else {
+            i32::MAX
+        };
+        // Let strictly more frequent same-case diacritic fixes (e.g. `nino` -> `niño`,
+        // `alla` -> `allá`) beat a rare capitalized proper noun (`Nino`, `Alla`), while
+        // keeping genuine lowercase-noun casing fixes (`haus` -> `Haus`) at rank 1.
+        for (tier, case_mismatch, freq, _, _, cand) in &ranked {
+            if out.len() >= MAX_SUGGESTIONS {
+                break;
+            }
+            if has_freq && *tier == 0 && *case_mismatch == 0 && *freq > cap_freq {
+                if !out.contains(cand) {
+                    out.push(cand.clone());
+                }
+            } else {
+                break;
+            }
+        }
+        if out.len() < MAX_SUGGESTIONS && !out.contains(&cap) {
+            out.push(cap);
+        }
+        if let Some(upper) = upper_fallback
+            && out.len() < MAX_SUGGESTIONS
+            && !out.contains(&upper)
+        {
+            out.push(upper);
+        }
     }
 
     for (_, _, _, _, _, cand) in ranked {
@@ -1817,5 +1904,81 @@ mod tests {
             vec!["fallback"]
         );
         assert_eq!(eng.fallback_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn diacritic_edit_beats_rare_cap_fallback_when_more_frequent() {
+        struct DiacriticEngine;
+        impl Engine for DiacriticEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "Nino" | "niño" | "Haus" | "raus" | "Te" | "TE")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn suggestion_frequency(&self, candidate: &str) -> i32 {
+                match candidate {
+                    "niño" => 20,
+                    "Nino" => 4,
+                    "Haus" => 22,
+                    "raus" => 25,
+                    "Te" | "TE" => 5,
+                    _ => 0,
+                }
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let alpha: Vec<char> = "abcdefghijklmnopqrstuvwxyzñäöüß".chars().collect();
+        let nino: Vec<String> = suggestions(&DiacriticEngine, "nino", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(nino, vec!["niño", "Nino"]);
+
+        let haus: Vec<String> = suggestions(&DiacriticEngine, "haus", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(haus[0], "Haus");
+
+        let te: Vec<String> = suggestions(&DiacriticEngine, "te", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(te, vec!["Te", "TE"]);
+    }
+
+    #[test]
+    fn fallback_suggestions_preserve_leading_capitalization() {
+        struct CapFallbackEngine;
+        impl Engine for CapFallbackEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "específicamente" | "Específicamente")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+                if word == "Especifícamente" {
+                    vec!["específicamente".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let alpha: Vec<char> = "abcdefghijklmnopqrstuvwxyzáéíóúñ".chars().collect();
+        let sugs: Vec<String> = suggestions(&CapFallbackEngine, "Especifícamente", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(sugs, vec!["Específicamente"]);
     }
 }
