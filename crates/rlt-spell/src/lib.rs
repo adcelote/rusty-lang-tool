@@ -260,14 +260,25 @@ impl LtSpelling {
         }
         if out.is_empty() && word.chars().count() >= 5 {
             if let Ok(mut s2) = rlt_morfologik::speller::Speller::new(dict, 2) {
+                let first_lc = word.chars().next().map(char::to_lowercase);
+                let same_first = |cand: &str| {
+                    first_lc
+                        .clone()
+                        .zip(cand.chars().next().map(char::to_lowercase))
+                        .is_some_and(|(a, b)| a.eq(b))
+                };
                 for cand in s2.find_replacements(word) {
                     if ok_cand(&cand, word) && !out.contains(&cand) {
                         out.push(cand);
-                        if out.len() >= 5 {
-                            return out;
+                        if out.len() >= 20 {
+                            break;
                         }
                     }
                 }
+                // On distance-2 fallbacks, prefer candidates keeping the initial letter (e.g.
+                // `kriminale` -> `kriminelle` ahead of higher-frequency `originale`).
+                out.sort_by_key(|c| !same_first(c));
+                out.truncate(5);
             }
         }
         out
