@@ -4859,10 +4859,14 @@ fn finalize_diagnostic(
     message: String,
     suggestions: Vec<Suggestion>,
 ) -> Diagnostic {
+    let has_leading_comma = suggestions.iter().any(|s| s.replacement.starts_with(','));
+    let all_comma_or_space = suggestions
+        .iter()
+        .all(|s| s.replacement.starts_with(',') || s.replacement.starts_with(' '));
     if mtok_start > sentence_start
         && span.start == tokens[mtok_start].span.start
-        && !suggestions.is_empty()
-        && suggestions.iter().all(|s| s.replacement.starts_with(','))
+        && has_leading_comma
+        && all_comma_or_space
     {
         let prev = &tokens[mtok_start - 1];
         if prev.span.start < prev.span.end
@@ -10395,6 +10399,47 @@ mod tests {
         assert_eq!(tight_diags.len(), 1);
         assert_eq!(
             &tight_text[tight_diags[0].span.start..tight_diags[0].span.end],
+            "pero"
+        );
+
+        // Mixed `[", pero", " sino"]` (as in ES `YA_QUE`) -> shifts over space.
+        let mixed_spaced = IrMatcher::new(&[Rule {
+            id: "YA_QUE".to_owned(),
+            pattern: vec![lit("pero")],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![
+                IrSuggestion {
+                    parts: vec![SugPart::Text(", pero".to_owned())],
+                },
+                IrSuggestion {
+                    parts: vec![SugPart::Text(" sino".to_owned())],
+                },
+            ],
+            priority: 0,
+        }]);
+        let ms_diags = mixed_spaced.grammar_diagnostics(text, &analysis);
+        assert_eq!(&text[ms_diags[0].span.start..ms_diags[0].span.end], " pero");
+
+        // Mixed `[", pero", "sino"]` (bare word without space) -> keeps span untouched.
+        let mixed_bare = IrMatcher::new(&[Rule {
+            id: "MIXED_BARE".to_owned(),
+            pattern: vec![lit("pero")],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![
+                IrSuggestion {
+                    parts: vec![SugPart::Text(", pero".to_owned())],
+                },
+                IrSuggestion {
+                    parts: vec![SugPart::Text("sino".to_owned())],
+                },
+            ],
+            priority: 0,
+        }]);
+        let bare_diags = mixed_bare.grammar_diagnostics(text, &analysis);
+        assert_eq!(
+            &text[bare_diags[0].span.start..bare_diags[0].span.end],
             "pero"
         );
     }
