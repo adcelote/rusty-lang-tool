@@ -268,6 +268,14 @@ pub trait Engine {
     fn fallback_suggestions(&self, _word: &str) -> Vec<String> {
         Vec::new()
     }
+
+    /// Exact membership check against plain-text spelling/ignore lists for multi-word phrases
+    /// (e.g. `spelling_global.txt` proper names like `"Google Maps"` or `"Britney Spears"`),
+    /// bypassing single-token heuristics (`ignore_numbers`, `ignore_camel_case`,
+    /// `ignore_all_uppercase`). Defaults to `false`.
+    fn is_known_multiword(&self, _phrase: &str) -> bool {
+        false
+    }
 }
 
 /// L2 — rule-based grammar/style checking seam.
@@ -412,6 +420,9 @@ impl<E: Engine, G: GrammarChecker> Engine for Composite<E, G> {
     fn fallback_suggestions(&self, word: &str) -> Vec<String> {
         self.engine.fallback_suggestions(word)
     }
+    fn is_known_multiword(&self, phrase: &str) -> bool {
+        self.engine.is_known_multiword(phrase)
+    }
 }
 
 impl<E: Engine, G: GrammarChecker> GrammarChecker for Composite<E, G> {
@@ -470,6 +481,9 @@ impl<B: Engine + GrammarChecker, G: GrammarChecker> Engine for WithGrammar<B, G>
     }
     fn fallback_suggestions(&self, word: &str) -> Vec<String> {
         self.inner.fallback_suggestions(word)
+    }
+    fn is_known_multiword(&self, phrase: &str) -> bool {
+        self.inner.is_known_multiword(phrase)
     }
 }
 

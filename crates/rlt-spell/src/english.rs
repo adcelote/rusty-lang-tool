@@ -89,6 +89,16 @@ impl English {
             .all(|d| speller_is_misspelled(d, word))
     }
 
+    /// Exact membership check against the plain-text word lists (`spelling_global.txt`,
+    /// `en/multiwords.txt`, etc.), bypassing Morfologik's `ignore_numbers`, `ignore_camel_case`,
+    /// and `ignore_all_uppercase` shortcuts.
+    pub(crate) fn is_known_multiword(&self, phrase: &str) -> bool {
+        self.plain
+            .as_ref()
+            .and_then(|d| speller(d).ok())
+            .is_some_and(|mut s| s.is_in_dictionary(phrase))
+    }
+
     /// Frequency class 0..=25 from `en_US.dict`, falling back to lowercase if the exact form has
     /// no entry (e.g. sentence-initial capitalization).
     pub(crate) fn frequency(&self, word: &str) -> i32 {
