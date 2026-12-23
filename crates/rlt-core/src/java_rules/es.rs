@@ -62,20 +62,33 @@ pub(crate) fn question_mark(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
         {
             idx = colon + 1;
         } else {
+            let is_pt_or_dt = |t: &crate::Token| has_tag_prefix(t, "PT") || has_tag_prefix(t, "DT");
+            let is_cc = |t: &crate::Token| has_tag(t, "CC");
+            let is_sps00 = |t: &crate::Token| has_tag(t, "SPS00");
             for (i, tok) in sent.iter().enumerate() {
                 if tok.text != "," || i + 1 >= sent.len() {
                     continue;
                 }
-                let next = &sent[i + 1];
-                let next_lower = next.text.to_lowercase();
-                let is_question_clause = has_tag_prefix(next, "PT")
-                    || has_tag_prefix(next, "CC")
-                    || has_tag_prefix(next, "SPS00")
-                    || has_tag_prefix(next, "DT")
-                    || matches!(next_lower.as_str(), "no" | "sí" | "eh" | "verdad");
-                if is_question_clause && sent[i + 1..].iter().any(|t| t.text == close_mark) {
+                if !sent[i + 1..].iter().any(|t| t.text == close_mark) {
+                    continue;
+                }
+                let t1 = &sent[i + 1];
+                let t2 = sent.get(i + 2);
+                let t3 = sent.get(i + 3);
+                // Exact post-comma clause starts from LT 6.8 `QuestionMarkRule.java`:
+                //   1. `, CC SPS00 (PT*|DT*)`   2. `, SPS00 (PT*|DT*)`
+                //   3. `, CC (PT*|DT*)`         4. `, (PT*|DT*)`
+                //   5. `, CC (no|sí)`           6. `, (no|sí|eh)`
+                let is_question_clause = (is_cc(t1)
+                    && t2.is_some_and(is_sps00)
+                    && t3.is_some_and(is_pt_or_dt))
+                    || (is_sps00(t1) && t2.is_some_and(is_pt_or_dt))
+                    || (is_cc(t1) && t2.is_some_and(is_pt_or_dt))
+                    || is_pt_or_dt(t1)
+                    || (is_cc(t1) && t2.is_some_and(|t| matches!(t.text.as_str(), "no" | "sí")))
+                    || matches!(t1.text.as_str(), "no" | "sí" | "eh");
+                if is_question_clause {
                     idx = i + 1;
-                    // For tag questions like `, ¿no?` keep `no` inside.
                     break;
                 }
             }
