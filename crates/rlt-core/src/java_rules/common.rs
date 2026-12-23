@@ -1407,3 +1407,51 @@ pub(crate) fn word_repeat_beginning(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>
         prev_word = lower;
     }
 }
+
+/// LT 6.8 `SentenceWhitespaceRule` (`DE_SENTENCE_WHITESPACE` / `SENTENCE_WHITESPACE`): flags a
+/// sentence starting immediately after `.`, `!`, `?`, or `…` with no separating whitespace
+/// (e.g. `Stadt .Hier` -> ` Hier`). Requires title-case start (upper followed by lower) to avoid
+/// domains, file extensions, and acronyms like `.NET` or `z.B.`.
+pub(crate) fn sentence_whitespace(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    let (rule_id, msg) = match ctx.lang {
+        "de" => (
+            "DE_SENTENCE_WHITESPACE",
+            "Zwischen Sätzen sollte ein Leerzeichen stehen.",
+        ),
+        "es" => (
+            "SENTENCE_WHITESPACE",
+            "Añada un espacio entre el punto y la siguiente oración.",
+        ),
+        _ => ("SENTENCE_WHITESPACE", "Add a space between sentences."),
+    };
+    for pair in ctx.sentences.windows(2) {
+        let prev_sent = &ctx.tokens[pair[0].clone()];
+        let next_sent = &ctx.tokens[pair[1].clone()];
+        let Some(prev_end) = prev_sent.iter().rev().find(|t| !is_sent_start(t)) else {
+            continue;
+        };
+        let Some(next_first) = next_sent.iter().find(|t| !is_sent_start(t)) else {
+            continue;
+        };
+        if !matches!(prev_end.text.as_str(), "." | "!" | "?" | "…")
+            || next_first.span.start != prev_end.span.end
+            || next_first.immunized
+            || ends_with_abbrev_dot(ctx.lang, prev_sent)
+        {
+            continue;
+        }
+        let mut chars = next_first.text.chars();
+        let is_title_word = chars.next().is_some_and(char::is_uppercase)
+            && chars.next().is_some_and(char::is_lowercase);
+        if is_title_word {
+            ctx.push(
+                out,
+                next_first.span,
+                rule_id,
+                "TYPOGRAPHY",
+                msg,
+                vec![format!(" {}", next_first.text)],
+            );
+        }
+    }
+}
