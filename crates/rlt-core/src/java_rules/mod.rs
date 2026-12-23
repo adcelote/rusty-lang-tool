@@ -32,6 +32,8 @@ pub struct JavaRulesData {
     pub de_verb_prefixes: Option<String>,
     /// Contents of `resource/de/verb_stems.txt` (for `DE_VERBAGREEMENT` / `DE_CASE`).
     pub de_verb_stems: Option<String>,
+    /// Contents of `resource/de/alt_neu.csv` (for `OLD_SPELLING_RULE`).
+    pub de_old_spelling: Option<String>,
 }
 
 /// Callback returning LT's rule priority for `(rule_id, category)`.
@@ -167,6 +169,7 @@ impl JavaRules {
                 de::comma_relative_clause(&ctx, &mut out);
                 de::comma_behind_relative_clause(&ctx, &mut out);
                 de::prp_was_wo(&ctx, &mut out);
+                de::old_spelling(&ctx, &self.de_data, &mut out);
             }
             _ => {}
         }
@@ -1800,6 +1803,55 @@ mod tests {
                     "northern Europe",
                     vec!["Northern Europe"]
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn de_v46_old_spelling() {
+        let jr = rules(
+            "de",
+            &JavaRulesData {
+                de_old_spelling: Some(
+                    "# comment\ndaß;dass\ngut tun;guttun\nbeiseite legen;beiseitelegen\nleid tun|Leid tun;leidtun\nShort story;Shortstory|Short Story\n".to_owned(),
+                ),
+                ..JavaRulesData::default()
+            },
+        );
+        let text = "Daß es gut tun und beiseite legen soll, kann uns Leid tun.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = vec![sent_start(0)];
+        for s in [
+            "Daß", "es", "gut", "tun", "und", "beiseite", "legen", "soll", ",", "kann", "uns",
+            "Leid", "tun", ".",
+        ] {
+            let start = at(s, cursor);
+            cursor = start + s.len();
+            tokens.push(tok(s, start, &[], &[]));
+        }
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let hits: Vec<(&str, &str, Vec<&str>)> = diags
+            .iter()
+            .filter(|d| d.code == "OLD_SPELLING_RULE")
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hits,
+            vec![
+                ("OLD_SPELLING_RULE", "Daß", vec!["Dass"]),
+                ("OLD_SPELLING_RULE", "gut tun", vec!["guttun"]),
+                ("OLD_SPELLING_RULE", "beiseite legen", vec!["beiseitelegen"]),
+                ("OLD_SPELLING_RULE", "Leid tun", vec!["leidtun"]),
             ]
         );
     }

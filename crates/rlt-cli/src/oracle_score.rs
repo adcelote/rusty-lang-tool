@@ -239,6 +239,9 @@ pub fn load_java_rules_data(cfg: &rlt_lang::LangConfig) -> rlt_core::JavaRulesDa
         de_verb_stems: (cfg.code == "de")
             .then(|| read(format!("{res_dir}/verb_stems.txt")))
             .flatten(),
+        de_old_spelling: (cfg.code == "de")
+            .then(|| read(format!("{res_dir}/alt_neu.csv")))
+            .flatten(),
     }
 }
 
