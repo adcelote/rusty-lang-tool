@@ -49,6 +49,9 @@ pub struct ConfusionChecker {
     /// `(leftPOS_idx, member_idx)` → count, and `(member_idx, rightPOS_idx)` → count.
     left_pos: HashMap<(u32, u32), u32>,
     right_pos: HashMap<(u32, u32), u32>,
+    /// Censored count floor for missing bigrams (`1.0` for untruncated tables or tiny synthetic
+    /// models; `min_nonzero_bigram_count` for frequency-truncated tables like Norvig EN).
+    bigram_floor: f64,
 }
 
 impl ConfusionChecker {
@@ -73,6 +76,20 @@ impl ConfusionChecker {
         // even for a hand-built model (cheap: a single near-sorted pass at load time).
         let mut bigrams = model.bigrams.clone();
         bigrams.sort_unstable();
+        // Frequency-truncated tables (e.g. Norvig `count_2w.txt`, floored at 100k raw) omit low-count
+        // bigrams entirely; treating them as 0 inflates log-ratios by ~10 nats. Only infer the
+        // floor on real tables so tiny hand-built unit-test models keep Laplace smoothing.
+        let bigram_floor = if bigrams.len() >= 1000 {
+            let min_bg = bigrams
+                .iter()
+                .map(|&(_, _, c)| c)
+                .filter(|&c| c > 0)
+                .min()
+                .unwrap_or(1);
+            f64::from(min_bg)
+        } else {
+            SMOOTH
+        };
         Self {
             alternatives,
             // `vocab.len()` is bounded by the artifact builder's `u32` indices, so the cast is total.
@@ -94,6 +111,7 @@ impl ConfusionChecker {
                 .iter()
                 .map(|&(m, p, c)| ((m, p), c))
                 .collect(),
+            bigram_floor,
         }
     }
 
@@ -108,6 +126,7 @@ impl ConfusionChecker {
             bigrams: Vec::new(),
             left_pos: HashMap::new(),
             right_pos: HashMap::new(),
+            bigram_floor: SMOOTH,
         }
     }
 
@@ -133,6 +152,15 @@ impl ConfusionChecker {
             .map_or(0, |i| self.bigrams[i].2)
     }
 
+    fn bigram_smoothed(&self, a: &str, b: &str) -> f64 {
+        let c = self.bigram(a, b);
+        if c == 0 {
+            self.bigram_floor
+        } else {
+            f64::from(c)
+        }
+    }
+
     fn unigram_smoothed(&self, w: &str) -> f64 {
         let count = self
             .idx(w)
@@ -142,18 +170,18 @@ impl ConfusionChecker {
         f64::from(count) + SMOOTH
     }
 
-    /// `log P(alt | context) − log P(word | context)` under a bigram model with add-one smoothing.
-    /// On the left side `count(left)` cancels; on the right side the conditionals normalise by the
-    /// candidates' unigram counts (so a generally-common word does not win on raw frequency).
+    /// `log P(alt | context) − log P(word | context)` under a bigram model with censored-floor
+    /// smoothing for missing bigrams. On the left side `count(left)` cancels; on the right side
+    /// the conditionals normalise by the candidates' unigram counts (so a generally-common word
+    /// does not win on raw frequency).
     fn log_ratio(&self, left: Option<&str>, word: &str, right: Option<&str>, alt: &str) -> f64 {
         let mut lr = 0.0;
         if let Some(l) = left {
-            lr += (f64::from(self.bigram(l, alt)) + SMOOTH).ln()
-                - (f64::from(self.bigram(l, word)) + SMOOTH).ln();
+            lr += self.bigram_smoothed(l, alt).ln() - self.bigram_smoothed(l, word).ln();
         }
         if let Some(r) = right {
-            lr += ((f64::from(self.bigram(alt, r)) + SMOOTH) / self.unigram_smoothed(alt)).ln()
-                - ((f64::from(self.bigram(word, r)) + SMOOTH) / self.unigram_smoothed(word)).ln();
+            lr += (self.bigram_smoothed(alt, r) / self.unigram_smoothed(alt)).ln()
+                - (self.bigram_smoothed(word, r) / self.unigram_smoothed(word)).ln();
         }
         lr
     }
@@ -382,5 +410,49 @@ mod tests {
         let c = ConfusionChecker::new(&m);
         let d = c.grammar_diagnostics("", &analysis(&["over", "their"]));
         assert_eq!(d[0].priority, -100);
+    }
+
+    #[test]
+    fn truncated_table_uses_inferred_bigram_floor() {
+        // Simulate a frequency-truncated table (1000+ bigrams, minimum count 20_000).
+        // Unseen "they fire" must be censored at 20_000 rather than 1.0 so "the fire" (900_000)
+        // does not blow up the log-ratio past LOGR_MAX (6.5) when paired with "if they" > "if the".
+        let mut bigrams = Vec::with_capacity(1005);
+        bigrams.push((2, 0, 6_000_000)); // if they
+        bigrams.push((2, 1, 2_000_000)); // if the
+        bigrams.push((1, 3, 900_000)); // the fire (they fire = 0, censored below 20_000)
+        for i in 0..1000u32 {
+            bigrams.push((10 + i, 10 + i, 20_000));
+        }
+        let mut vocab = vec![
+            "they".to_owned(),
+            "the".to_owned(),
+            "if".to_owned(),
+            "fire".to_owned(),
+        ];
+        for i in 0..1000u32 {
+            vocab.push(format!("pad{i}"));
+        }
+        let model = ConfusionModel {
+            pairs: vec![ConfusionPair {
+                a: "they".to_owned(),
+                b: "the".to_owned(),
+                factor: 1e6,
+                symmetric: true,
+            }],
+            vocab,
+            unigrams: vec![(0, 10_000_000), (1, 10_000_000)],
+            bigrams,
+            left_pos: vec![],
+            right_pos: vec![],
+        };
+        let checker = ConfusionChecker::new(&model);
+        assert!((checker.bigram_floor - 20_000.0).abs() < f64::EPSILON);
+        let diags = checker.grammar_diagnostics("", &analysis(&["if", "they", "fire"]));
+        assert_eq!(
+            diags,
+            [],
+            "truncated zero bigram must not trigger false positive: {diags:?}"
+        );
     }
 }
