@@ -837,6 +837,14 @@ fn unpaired_msg(lang: &str, missing: &str) -> String {
     }
 }
 
+fn unpaired_suggestions(lang: &str, open: &str, close: &str) -> Vec<String> {
+    if lang == "es" {
+        vec![format!("{open}{close}"), String::new()]
+    } else {
+        vec![]
+    }
+}
+
 fn check_paired_symbols(
     ctx: &RuleCtx<'_>,
     code: &str,
@@ -864,14 +872,14 @@ fn check_paired_symbols(
             });
             if let Some(pos) = close_open_asym {
                 for (inner_span, inner_pidx) in stack.drain(pos + 1..) {
-                    let (_, inner_close) = pairs[inner_pidx];
+                    let (inner_open, inner_close) = pairs[inner_pidx];
                     ctx.push(
                         out,
                         inner_span,
                         code,
                         "TYPOGRAPHY",
                         unpaired_msg(ctx.lang, inner_close),
-                        vec![],
+                        unpaired_suggestions(ctx.lang, inner_open, inner_close),
                     );
                 }
                 stack.pop();
@@ -895,40 +903,40 @@ fn check_paired_symbols(
             } else if let Some(pidx) = pairs.iter().position(|(_, close)| *close == s) {
                 if let Some(pos) = stack.iter().rposition(|(_, p)| *p == pidx) {
                     for (inner_span, inner_pidx) in stack.drain(pos + 1..) {
-                        let (_, inner_close) = pairs[inner_pidx];
+                        let (inner_open, inner_close) = pairs[inner_pidx];
                         ctx.push(
                             out,
                             inner_span,
                             code,
                             "TYPOGRAPHY",
                             unpaired_msg(ctx.lang, inner_close),
-                            vec![],
+                            unpaired_suggestions(ctx.lang, inner_open, inner_close),
                         );
                     }
                     stack.pop();
                 } else {
-                    let (open, _) = pairs[pidx];
+                    let (open, close) = pairs[pidx];
                     ctx.push(
                         out,
                         tok.span,
                         code,
                         "TYPOGRAPHY",
                         unpaired_msg(ctx.lang, open),
-                        vec![],
+                        unpaired_suggestions(ctx.lang, open, close),
                     );
                 }
             }
         }
     }
     for (span, pidx) in stack {
-        let (_, close) = pairs[pidx];
+        let (open, close) = pairs[pidx];
         ctx.push(
             out,
             span,
             code,
             "TYPOGRAPHY",
             unpaired_msg(ctx.lang, close),
-            vec![],
+            unpaired_suggestions(ctx.lang, open, close),
         );
     }
 }
