@@ -230,8 +230,11 @@ impl GrammarChecker for ConfusionChecker {
                     if self.evidence(left, alt, right) < MIN_EVIDENCE {
                         return None;
                     }
-                    let lr = self.log_ratio(left, word, right, alt)
-                        + self.pos_log_ratio(lpos, word, rpos, alt);
+                    let word_lr = self.log_ratio(left, word, right, alt);
+                    if word_lr < 0.0 {
+                        return None;
+                    }
+                    let lr = word_lr + self.pos_log_ratio(lpos, word, rpos, alt);
                     (lr >= log_threshold(*factor)).then_some((alt, lr))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1));
