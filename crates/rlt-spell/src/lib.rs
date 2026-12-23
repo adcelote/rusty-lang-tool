@@ -256,9 +256,13 @@ impl LtSpelling {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let word_starts_hyphen = word.starts_with('-');
         let word_ends_hyphen = word.ends_with('-');
         let ok_cand = |cand: &str, word: &str| {
-            cand != word && (word_ends_hyphen || !cand.ends_with('-')) && !self.is_misspelled(cand)
+            cand != word
+                && (word_starts_hyphen || !cand.starts_with('-'))
+                && (word_ends_hyphen || !cand.ends_with('-'))
+                && !self.is_misspelled(cand)
         };
         if let Ok(mut s1) = rlt_morfologik::speller::Speller::new(dict, 1) {
             for cand in s1.find_replacements(word) {
@@ -270,7 +274,8 @@ impl LtSpelling {
                 }
             }
         }
-        if out.is_empty() && word.chars().count() >= 5 {
+        let word_len = word.chars().count();
+        if out.is_empty() && word_len >= 3 {
             if let Ok(mut s2) = rlt_morfologik::speller::Speller::new(dict, 2) {
                 let first_lc = word.chars().next().map(char::to_lowercase);
                 let same_first = |cand: &str| {
@@ -291,6 +296,22 @@ impl LtSpelling {
                 // `kriminale` -> `kriminelle` ahead of higher-frequency `originale`).
                 out.sort_by_key(|c| !same_first(c));
                 out.truncate(5);
+            }
+        }
+        // Mirror LT 6.8 `MorfologikSpellerRule.getSuggestions`: fall back to edit distance 3 when
+        // distances 1 and 2 find nothing for words of length >= 5 (e.g. `Unforturntly` ->
+        // `Unfortunately`, `errounuosly` -> `erroneously`, `chracterictcs` -> `characteristics`).
+        // Guard the upper length so pathological compounds don't blow up `SEARCH_BUDGET`.
+        if out.is_empty() && (5..=24).contains(&word_len) {
+            if let Ok(mut s3) = rlt_morfologik::speller::Speller::new(dict, 3) {
+                for cand in s3.find_replacements(word) {
+                    if ok_cand(&cand, word) && !out.contains(&cand) {
+                        out.push(cand);
+                        if out.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
             }
         }
         out
