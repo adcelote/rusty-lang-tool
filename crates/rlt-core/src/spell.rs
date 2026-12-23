@@ -528,8 +528,16 @@ fn rank_and_take_suggestions<E: Engine>(
     let has_freq = ranked.iter().any(|r| r.2 > 0);
     if has_freq {
         ranked.sort_by(|a, b| {
+            let blend = |x: &(u8, u8, i32, u8, usize, String)| {
+                if x.0 == 1 {
+                    i32::from(x.3) * 3 + (25 - x.2.clamp(0, 25))
+                } else {
+                    25 - x.2.clamp(0, 25)
+                }
+            };
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| blend(a).cmp(&blend(b)))
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.3.cmp(&b.3))
                 .then_with(|| a.4.cmp(&b.4))
