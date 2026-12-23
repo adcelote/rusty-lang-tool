@@ -152,6 +152,7 @@ impl JavaRules {
                 de::f_anstatt_ph(&ctx, &mut out);
                 de::erste_person_sin_ohne_e(&ctx, &mut out);
                 de::comma_relative_clause(&ctx, &mut out);
+                de::comma_behind_relative_clause(&ctx, &mut out);
             }
             _ => {}
         }
@@ -1338,6 +1339,129 @@ mod tests {
                     -60,
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn de_v36_relative_commas() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "für das was ist. Das Geld was hilft. Das, was man lernt sollte helfen. alles was passiert könnte helfen. der ein Buch gelesen hat. , was wir tun sollten. , das studiert wird.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str], &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags, lemmas) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, lemmas));
+            }
+        };
+        push_sent(&[
+            ("für", &["PRP:AKK"], &["für"]),
+            ("das", &["PRO:DEM:AKK:SIN:NEU"], &["der"]),
+            ("was", &["PRO:RIN:NOM:NEU"], &["was"]),
+            ("ist", &["VER:3:SIN:PRÄ:NON"], &["sein"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("Das", &["ART:DEF:NOM:SIN:NEU"], &["der"]),
+            ("Geld", &["SUB:NOM:SIN:NEU"], &["Geld"]),
+            ("was", &["PRO:RIN:NOM:NEU"], &["was"]),
+            ("hilft", &["VER:3:SIN:PRÄ:NON"], &["helfen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("Das", &["PRO:DEM:NOM:SIN:NEU"], &["der"]),
+            (",", &["PKT"], &[]),
+            ("was", &["PRO:RIN:AKK:NEU"], &["was"]),
+            ("man", &["PRO:IND:NOM:SIN:ALG:STV"], &["man"]),
+            ("lernt", &["VER:3:SIN:PRÄ:SFT"], &["lernen"]),
+            ("sollte", &["VER:MOD:3:SIN:KJ2"], &["sollen"]),
+            ("helfen", &["VER:INF:NON"], &["helfen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("alles", &["PRO:DEM:NOM:SIN:NEU"], &["all"]),
+            ("was", &["PRO:RIN:NOM:NEU"], &["was"]),
+            (
+                "passiert",
+                &["VER:3:SIN:PRÄ:SFT", "VER:PA2:SFT"],
+                &["passieren"],
+            ),
+            ("könnte", &["VER:MOD:3:SIN:KJ2"], &["können"]),
+            ("helfen", &["VER:INF:NON"], &["helfen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("der", &["PRO:REL:NOM:SIN:MAS"], &["der"]),
+            ("ein", &["ART:IND:AKK:SIN:NEU"], &["ein"]),
+            ("Buch", &["SUB:AKK:SIN:NEU"], &["Buch"]),
+            ("gelesen", &["PA2:PRD:GRU:VER", "VER:PA2:NON"], &["lesen"]),
+            (
+                "hat",
+                &["VER:AUX:3:SIN:PRÄ", "VER:3:SIN:PRÄ:NON"],
+                &["haben"],
+            ),
+            (".", &["PKT"], &[]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let summary: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code.as_str(),
+                    "COMMA_IN_FRONT_RELATIVE_CLAUSE" | "COMMA_BEHIND_RELATIVE_CLAUSE"
+                )
+            })
+            .map(|d| (d.code.as_str(), &text[d.span.start..d.span.end]))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("COMMA_IN_FRONT_RELATIVE_CLAUSE", "das was"),
+                ("COMMA_IN_FRONT_RELATIVE_CLAUSE", "Geld was"),
+                ("COMMA_IN_FRONT_RELATIVE_CLAUSE", "alles was"),
+                ("COMMA_BEHIND_RELATIVE_CLAUSE", "lernt sollte"),
+                ("COMMA_BEHIND_RELATIVE_CLAUSE", "passiert könnte"),
+            ]
+        );
+    }
+
+    #[test]
+    fn de_v36_relative_commas_negatives() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = ", was wir tun sollten. , das studiert wird.";
+        let tokens = vec![
+            sent_start(0),
+            tok(",", 0, &["PKT"], &[]),
+            tok("was", 2, &["PRO:RIN:AKK:NEU"], &["was"]),
+            tok("wir", 6, &["PRO:PER:NOM:PLU:ALG"], &["wir"]),
+            tok("tun", 10, &["VER:1:PLU:PRÄ:NON", "VER:INF:NON"], &["tun"]),
+            tok("sollten", 14, &["VER:MOD:1:PLU:KJ2"], &["sollen"]),
+            tok(".", 21, &["PKT"], &[]),
+            sent_start(23),
+            tok(",", 23, &["PKT"], &[]),
+            tok("das", 25, &["PRO:REL:NOM:SIN:NEU"], &["der"]),
+            tok(
+                "studiert",
+                29,
+                &["VER:3:SIN:PRÄ:SFT", "VER:PA2:SFT"],
+                &["studieren"],
+            ),
+            tok(
+                "wird",
+                38,
+                &["VER:AUX:3:SIN:PRÄ", "VER:3:SIN:PRÄ:NON"],
+                &["werden"],
+            ),
+            tok(".", 42, &["PKT"], &[]),
+        ];
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.code != "COMMA_BEHIND_RELATIVE_CLAUSE")
         );
     }
 }
