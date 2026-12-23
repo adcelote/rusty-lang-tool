@@ -453,8 +453,12 @@ fn record_candidate<E: Engine>(
     let case_mismatch = u8::from(cand_starts_upper != word_starts_upper);
     // Prefer words present in the core lexicon (`tagger.rkyv`) over obscure dynamically-built
     // Hunspell compounds (e.g. `praxisorientiert` over `Praxisorientart`, `Absolventen` over
-    // `Abholenten`, `weiblichen` over `Weblachen`).
-    let not_in_lex = if let Some((l, r)) = cand.split_once(' ') {
+    // `Abholenten`, `weiblichen` over `Weblachen`). Pure diacritic edits/shifts (`cost <= 1`)
+    // are exempt so `spelling_global.txt` / dictionary entries like `Beyoncé`, `América`, and
+    // `Además` stay in tier 0.
+    let not_in_lex = if cost <= 1 {
+        0
+    } else if let Some((l, r)) = cand.split_once(' ') {
         u8::from(!engine.is_known(l) || !engine.is_known(r))
     } else {
         u8::from(!engine.is_known(cand))
@@ -624,6 +628,16 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
     );
 
     collect_digraph_candidates(
+        engine,
+        word,
+        &lower,
+        alphabet,
+        word_starts_upper,
+        word_char_len,
+        &mut best,
+    );
+
+    collect_diacritic_shift_candidates(
         engine,
         word,
         &lower,
@@ -854,9 +868,11 @@ fn rank_and_take_suggestions<E: Engine>(
         // `Harmonieirrung` while `Harmonisierung` lives in `de_DE.dict`), prefer frequent
         // dictionary fallback suggestions ahead of them. Do not override valid word splits
         // whose components merely fall below the split-frequency threshold (`eco certify`,
-        // `non fluoridated`, `orig only`) with edit-3 fallbacks.
+        // `non fluoridated`, `orig only`) or tier-0 diacritic fixes (`Chavez` -> `Chávez`,
+        // `Beyonce` -> `Beyoncé`) with higher-distance fallbacks.
         let only_splits = !ranked.is_empty() && ranked.iter().all(|r| r.5.contains(' '));
-        if out.is_empty() && cap_fallback.is_none() && !only_splits {
+        let has_tier0 = ranked.iter().any(|r| r.0 == 0);
+        if out.is_empty() && cap_fallback.is_none() && !only_splits && !has_tier0 {
             push_frequent_fallbacks(engine, word, &mut out, !ranked.is_empty());
         }
         ranked.sort_by(|a, b| {
@@ -926,9 +942,19 @@ fn collect_edit1_candidates<E: Engine>(
 ) {
     let mut cap_buf = String::with_capacity(lower.len() + 8);
     for_each_edit1_scored(lower, alphabet, |cand, cost| {
+        // Pure diacritic-only edits (`cost <= 1`) are rare (~0-10 per word), so check the full
+        // speller directly rather than gating on the POS FST — catches proper nouns and dictionary
+        // entries such as `Beyonce -> Beyoncé` and `america -> América`.
+        let valid = |w: &str| {
+            if cost <= 1 {
+                engine.is_spelled_correctly(w)
+            } else {
+                engine.is_valid_suggestion(w)
+            }
+        };
         if word_is_all_upper {
             let upper = cand.to_uppercase();
-            if engine.is_valid_suggestion(&upper) {
+            if valid(&upper) {
                 record_candidate(
                     engine,
                     best,
@@ -943,7 +969,7 @@ fn collect_edit1_candidates<E: Engine>(
         }
         if word_starts_upper {
             capitalize_into(cand, &mut cap_buf);
-            if engine.is_valid_suggestion(&cap_buf) {
+            if valid(&cap_buf) {
                 record_candidate(
                     engine,
                     best,
@@ -953,7 +979,7 @@ fn collect_edit1_candidates<E: Engine>(
                     word_char_len,
                     word,
                 );
-            } else if engine.is_valid_suggestion(cand) {
+            } else if valid(cand) {
                 record_candidate(
                     engine,
                     best,
@@ -964,7 +990,7 @@ fn collect_edit1_candidates<E: Engine>(
                     word,
                 );
             }
-        } else if engine.is_valid_suggestion(cand) {
+        } else if valid(cand) {
             record_candidate(
                 engine,
                 best,
@@ -976,7 +1002,7 @@ fn collect_edit1_candidates<E: Engine>(
             );
         } else {
             capitalize_into(cand, &mut cap_buf);
-            if cap_buf != cand && engine.is_valid_suggestion(&cap_buf) {
+            if cap_buf != cand && valid(&cap_buf) {
                 record_candidate(
                     engine,
                     best,
@@ -1046,6 +1072,91 @@ fn collect_digraph_candidates<E: Engine>(
                         best,
                         &cap,
                         2,
+                        word_starts_upper,
+                        word_char_len,
+                        word,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Detect misplaced diacritics (e.g. Spanish `sintío -> sintió`, `murío -> murió`, `tió -> tío`,
+/// `Adémas -> Además`, `créo -> creó`) by stripping diacritics and probing single-diacritic
+/// variants against [`Engine::is_spelled_correctly`]. No-op when `lower` carries no diacritics.
+fn collect_diacritic_shift_candidates<E: Engine>(
+    engine: &E,
+    word: &str,
+    lower: &str,
+    alphabet: &[char],
+    word_starts_upper: bool,
+    word_char_len: usize,
+    best: &mut HashMap<String, (u8, u8, usize)>,
+) {
+    if !lower.chars().any(|c| base_latin(c) != c) {
+        return;
+    }
+    let stripped: String = lower.chars().map(base_latin).collect();
+    let bounds: Vec<(usize, usize, char)> = stripped
+        .char_indices()
+        .map(|(s, c)| (s, s + c.len_utf8(), c))
+        .collect();
+    let mut buf = String::with_capacity(stripped.len() + 4);
+    let mut cap_buf = String::with_capacity(stripped.len() + 4);
+    for &(s, e, orig) in &bounds {
+        for &c in alphabet {
+            if c == orig || base_latin(c) != orig {
+                continue;
+            }
+            buf.clear();
+            buf.push_str(&stripped[..s]);
+            buf.push(c);
+            buf.push_str(&stripped[e..]);
+            if buf == lower {
+                continue;
+            }
+            if word_starts_upper {
+                capitalize_into(&buf, &mut cap_buf);
+                if engine.is_spelled_correctly(&cap_buf) {
+                    record_candidate(
+                        engine,
+                        best,
+                        &cap_buf,
+                        1,
+                        word_starts_upper,
+                        word_char_len,
+                        word,
+                    );
+                } else if engine.is_spelled_correctly(&buf) {
+                    record_candidate(
+                        engine,
+                        best,
+                        &buf,
+                        1,
+                        word_starts_upper,
+                        word_char_len,
+                        word,
+                    );
+                }
+            } else if engine.is_spelled_correctly(&buf) {
+                record_candidate(
+                    engine,
+                    best,
+                    &buf,
+                    1,
+                    word_starts_upper,
+                    word_char_len,
+                    word,
+                );
+            } else {
+                capitalize_into(&buf, &mut cap_buf);
+                if cap_buf != buf && engine.is_spelled_correctly(&cap_buf) {
+                    record_candidate(
+                        engine,
+                        best,
+                        &cap_buf,
+                        1,
                         word_starts_upper,
                         word_char_len,
                         word,
@@ -2335,5 +2446,57 @@ mod tests {
             .map(|s| s.replacement)
             .collect();
         assert_eq!(orig, vec!["orig only"], "got {orig:?}");
+    }
+
+    #[test]
+    fn diacritic_edits_use_speller_and_shifts_beat_splits() {
+        struct EsDiacriticEngine;
+        impl Engine for EsDiacriticEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                unreachable!()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                // Intentionally omit `Beyoncé`, `América`, `sintió`, `Además`, `murió` from POS FST
+                // to verify tier-0 diacritic edits and shifts validate against `is_spelled_correctly`.
+                matches!(word, "Bey" | "once" | "sin" | "tío" | "Chávez" | "Ademas")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+                    || matches!(word, "Beyoncé" | "América" | "sintió" | "Además" | "murió")
+            }
+            fn suggestion_frequency(&self, candidate: &str) -> i32 {
+                match candidate {
+                    "América" => 13,
+                    "Además" => 16,
+                    "murió" => 14,
+                    "sintió" => 11,
+                    "Chalés" => 7,
+                    _ => 0,
+                }
+            }
+            fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+                if word == "Chavez" {
+                    vec!["Chalés".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let alpha: Vec<char> = "abcdefghijklmnopqrstuvwxyzáéíóúüñ".chars().collect();
+        let top = |w: &str| {
+            suggestions(&EsDiacriticEngine, w, &alpha)
+                .into_iter()
+                .map(|s| s.replacement)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(top("Beyonce")[0], "Beyoncé");
+        assert_eq!(top("Chavez")[0], "Chávez");
+        assert_eq!(top("america")[0], "América");
+        assert_eq!(top("sintío")[0], "sintió");
+        assert_eq!(top("Adémas")[0], "Además");
+        assert_eq!(top("murío")[0], "murió");
     }
 }
