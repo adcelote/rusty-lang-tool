@@ -13,6 +13,8 @@ use super::{JavaRulesData, RuleCtx, has_tag_prefix, is_sent_start};
 use crate::string_tools::{is_all_uppercase, is_mixed_case, uppercase_first_char};
 use crate::{Diagnostic, Lexicon, Span, Synthesizer, Token, fold_case, lowercase_first};
 
+type OldSpellingPhrase = (Vec<String>, Vec<String>);
+
 /// Parsed runtime data for German Java rules (from LT's `resource/de/*.txt` when present).
 #[derive(Debug, Default)]
 pub(crate) struct DeRuleData {
@@ -22,6 +24,10 @@ pub(crate) struct DeRuleData {
     case_exception_phrases: HashMap<String, Vec<Vec<String>>>,
     /// Ambiguous capitalized words (`ambiguous_case.txt`).
     ambiguous_case: HashSet<String>,
+    /// Single-word old→new German spelling entries (`alt_neu.csv`).
+    old_spelling_words: HashMap<String, Vec<String>>,
+    /// Multi-word old→new German spelling entries keyed by exact first token (`alt_neu.csv`).
+    old_spelling_phrases: HashMap<String, Vec<OldSpellingPhrase>>,
 }
 
 fn is_plain_word(s: &str) -> bool {
@@ -63,10 +69,48 @@ impl DeRuleData {
                 }
             }
         }
+        let mut old_spelling_words: HashMap<String, Vec<String>> = HashMap::new();
+        let mut old_spelling_phrases: HashMap<String, Vec<OldSpellingPhrase>> = HashMap::new();
+        if let Some(raw) = &data.de_old_spelling {
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let Some((lhs, rhs)) = line.split_once(';') else {
+                    continue;
+                };
+                let repls: Vec<String> = rhs
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if repls.is_empty() {
+                    continue;
+                }
+                for old in lhs.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                    let words: Vec<String> = old.split_whitespace().map(str::to_owned).collect();
+                    if words.len() == 1 {
+                        old_spelling_words.insert(words[0].clone(), repls.clone());
+                    } else if words.len() >= 2 {
+                        old_spelling_phrases
+                            .entry(words[0].clone())
+                            .or_default()
+                            .push((words, repls.clone()));
+                    }
+                }
+            }
+            for entries in old_spelling_phrases.values_mut() {
+                entries.sort_unstable_by_key(|(words, _)| std::cmp::Reverse(words.len()));
+            }
+        }
         Self {
             case_exception_words,
             case_exception_phrases,
             ambiguous_case,
+            old_spelling_words,
+            old_spelling_phrases,
         }
     }
 }
@@ -3227,6 +3271,93 @@ pub(crate) fn prp_was_wo(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                 );
                 i += 2;
                 continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// LT 6.8 `OLD_SPELLING_RULE`: flags deprecated pre-reform German spellings listed in
+/// `resource/de/alt_neu.csv` (single-word and multi-word entries, e.g. `daß` -> `dass`,
+/// `beiseite legen` -> `beiseitelegen`, `gut tun` -> `guttun`).
+pub(crate) fn old_spelling(ctx: &RuleCtx<'_>, data: &DeRuleData, out: &mut Vec<Diagnostic>) {
+    const MSG: &str = "Diese Schreibweise entspricht nicht der neuen Rechtschreibung.";
+    if data.old_spelling_words.is_empty() && data.old_spelling_phrases.is_empty() {
+        return;
+    }
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 0;
+        while i < sent.len() {
+            let tok = &sent[i];
+            if is_sent_start(tok) || tok.immunized {
+                i += 1;
+                continue;
+            }
+            if let Some(entries) = data.old_spelling_phrases.get(&tok.text) {
+                let mut matched_len = 0;
+                for (words, repls) in entries {
+                    let n = words.len();
+                    if i + n > sent.len() {
+                        continue;
+                    }
+                    let mut ok = true;
+                    for (k, w) in words.iter().enumerate() {
+                        let t = &sent[i + k];
+                        if t.immunized || t.text != *w {
+                            ok = false;
+                            break;
+                        }
+                        if k > 0 {
+                            let between = ctx
+                                .text
+                                .get(sent[i + k - 1].span.end..t.span.start)
+                                .unwrap_or("");
+                            if between.is_empty() || !between.chars().all(char::is_whitespace) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        ctx.push(
+                            out,
+                            Span {
+                                start: tok.span.start,
+                                end: sent[i + n - 1].span.end,
+                            },
+                            "OLD_SPELLING_RULE",
+                            "TYPOS",
+                            MSG,
+                            repls.clone(),
+                        );
+                        matched_len = n;
+                        break;
+                    }
+                }
+                if matched_len > 0 {
+                    i += matched_len;
+                    continue;
+                }
+            }
+            if let Some(repls) = data.old_spelling_words.get(&tok.text) {
+                ctx.push(
+                    out,
+                    tok.span,
+                    "OLD_SPELLING_RULE",
+                    "TYPOS",
+                    MSG,
+                    repls.clone(),
+                );
+            } else if i == 1
+                && tok.text.chars().next().is_some_and(char::is_uppercase)
+                && !is_all_uppercase(&tok.text)
+            {
+                let lc = lowercase_first(&tok.text);
+                if let Some(repls) = data.old_spelling_words.get(&lc) {
+                    let cap: Vec<String> = repls.iter().map(|s| uppercase_first_char(s)).collect();
+                    ctx.push(out, tok.span, "OLD_SPELLING_RULE", "TYPOS", MSG, cap);
+                }
             }
             i += 1;
         }
