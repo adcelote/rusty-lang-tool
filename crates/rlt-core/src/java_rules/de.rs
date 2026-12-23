@@ -368,7 +368,7 @@ fn is_agreement_exception(sent: &[Token], det_idx: usize, noun_idx: usize) -> bo
     }
     if matches!(
         det_l.as_str(),
-        "viel" | "wenig" | "etwas" | "mehr" | "genug" | "solch"
+        "viel" | "wenig" | "etwas" | "mehr" | "genug" | "solch" | "deren" | "dessen"
     ) {
         return true;
     }
@@ -607,6 +607,9 @@ fn synth_det_forms(
                 break;
             }
         }
+    }
+    if forms.iter().any(|f| f == "dieses" || f == "Dieses") {
+        forms.retain(|f| f != "dies" && f != "Dies");
     }
     (forms, adj_def)
 }
@@ -2618,23 +2621,25 @@ fn is_genitive_np_after_rel(sent: &[Token], i: usize) -> bool {
     let rel_l: String = fold_case(&sent[i + 1].text).collect();
     let is_gen_rel = matches!(rel_l.as_str(), "der" | "des" | "dessen" | "deren");
     let is_participial_pp = is_gen_rel && has_tag_prefix(next, "PRP:") && {
-        let mut has_participle = false;
-        let mut has_finite_verb = false;
-        for t in sent[i + 2..]
-            .iter()
-            .take_while(|t| !matches!(t.text.as_str(), "," | ";" | "." | "?" | "!" | "(" | ")"))
-        {
-            if has_tag_prefix(t, "PA1:") || has_tag_prefix(t, "PA2:") {
-                has_participle = true;
-            }
+        let mut found = false;
+        let span = &sent[i + 2..];
+        for (idx, t) in span.iter().enumerate().take_while(|(_, t)| {
+            !matches!(t.text.as_str(), "," | ";" | "." | "?" | "!" | "(" | ")")
+        }) {
             if t.tags
                 .iter()
                 .any(|tag| tag.starts_with("VER:") && !tag.contains("PA1") && !tag.contains("PA2"))
             {
-                has_finite_verb = true;
+                break;
+            }
+            if (has_tag_prefix(t, "PA1:") || has_tag_prefix(t, "PA2:"))
+                && span.get(idx + 1).is_some_and(is_noun_like)
+            {
+                found = true;
+                break;
             }
         }
-        has_participle && !has_finite_verb
+        found
     };
     is_noun_like(next)
         || (is_adj_like(next) && sent.get(i + 3).is_some_and(is_noun_like))

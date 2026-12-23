@@ -1077,4 +1077,92 @@ mod tests {
             .collect();
         assert_eq!(hits, vec![("ENGLISH_WORD_REPEAT_BEGINNING_RULE", "I")]);
     }
+
+    #[test]
+    fn de_v32_deren_dieses_and_participial_rel() {
+        struct MockDetSynth;
+        impl Synthesizer for MockDetSynth {
+            fn synthesize(&self, _lemma: &str, _tag: &str) -> Vec<String> {
+                vec![]
+            }
+            fn synthesize_matching(&self, lemma: &str, pattern: &regex::Regex) -> Vec<String> {
+                if lemma == "dies" && pattern.is_match("PRO:DEM:NOM:SIN:NEU:BEG") {
+                    vec!["dies".into(), "dieses".into()]
+                } else {
+                    vec![]
+                }
+            }
+        }
+        let jr = rules("de", &JavaRulesData::default());
+        let synth: Arc<dyn Synthesizer> = Arc::new(MockDetSynth);
+        let text = "deren Interesse er schützt. diese System hilft. die Zahl der während der Zeit hergestellten Waren wächst.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str], &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags, lemmas) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, lemmas));
+            }
+        };
+        push_sent(&[
+            ("deren", &["PRO:REL:GEN:PLU:ALG"], &["der"]),
+            ("Interesse", &["SUB:AKK:SIN:NEU"], &["Interesse"]),
+            ("er", &["PRO:PER:NOM:SIN:MAS"], &["er"]),
+            ("schützt", &["VER:3:SIN:PRÄ:SFT"], &["schützen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            (
+                "diese",
+                &["PRO:DEM:NOM:SIN:FEM:BEG", "PRO:DEM:AKK:SIN:FEM:BEG"],
+                &["dies"],
+            ),
+            ("System", &["SUB:NOM:SIN:NEU"], &["System"]),
+            ("hilft", &["VER:3:SIN:PRÄ:NON"], &["helfen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("die", &["ART:DEF:NOM:SIN:FEM"], &["der"]),
+            ("Zahl", &["SUB:NOM:SIN:FEM"], &["Zahl"]),
+            ("der", &["ART:DEF:GEN:PLU:ALL"], &["der"]),
+            ("während", &["PRP:GEN"], &["während"]),
+            ("der", &["ART:DEF:GEN:SIN:FEM"], &["der"]),
+            ("Zeit", &["SUB:GEN:SIN:FEM"], &["Zeit"]),
+            (
+                "hergestellten",
+                &["PA2:GEN:PLU:ALL:GRU:DEF"],
+                &["herstellen"],
+            ),
+            ("Waren", &["SUB:GEN:PLU:FEM"], &["Ware"]),
+            ("wächst", &["VER:3:SIN:PRÄ:NON"], &["wachsen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, None, Some(&synth));
+        let summary: Vec<(&str, &str, Vec<&str>)> = diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code.as_str(),
+                    "DE_AGREEMENT" | "COMMA_IN_FRONT_RELATIVE_CLAUSE"
+                )
+            })
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("DE_AGREEMENT", "diese System", vec!["dieses System"])]
+        );
+    }
 }
