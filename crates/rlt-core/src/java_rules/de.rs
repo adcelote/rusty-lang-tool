@@ -912,11 +912,12 @@ pub(crate) fn agreement(ctx: &RuleCtx<'_>, _data: &DeRuleData, out: &mut Vec<Dia
     }
 }
 
-/// Alternative contraction entry: `(kasus, genus, expanded_form)`.
-type ContractedPrepAlt = (&'static str, &'static str, &'static str);
+/// Alternative contraction entry: `(kasus, numerus, genus, expanded_form)` (`genus = "*"` matches
+/// any gender in plural).
+type ContractedPrepAlt = (&'static str, &'static str, &'static str, &'static str);
 
 fn contracted_prep_cats(word: &str) -> Option<(Vec<AgreeCat>, &'static [ContractedPrepAlt])> {
-    // Returns (allowed AgreeCats, alternative contractions [(kasus, genus, form)])
+    // Returns (allowed AgreeCats, alternative contractions [(kasus, numerus, genus, form)])
     let mk = |kasus, genus| AgreeCat {
         kasus,
         numerus: "SIN",
@@ -926,50 +927,90 @@ fn contracted_prep_cats(word: &str) -> Option<(Vec<AgreeCat>, &'static [Contract
     match word {
         "ins" => Some((
             vec![mk("AKK", "NEU")],
-            &[("AKK", "MAS", "in den"), ("AKK", "FEM", "in die")],
+            &[
+                ("AKK", "SIN", "MAS", "in den"),
+                ("AKK", "SIN", "FEM", "in die"),
+                ("AKK", "PLU", "*", "in die"),
+            ],
         )),
         "fürs" => Some((
             vec![mk("AKK", "NEU")],
-            &[("AKK", "MAS", "für den"), ("AKK", "FEM", "für die")],
+            &[
+                ("AKK", "SIN", "MAS", "für den"),
+                ("AKK", "SIN", "FEM", "für die"),
+                ("AKK", "PLU", "*", "für die"),
+            ],
         )),
         "aufs" => Some((
             vec![mk("AKK", "NEU")],
-            &[("AKK", "MAS", "auf den"), ("AKK", "FEM", "auf die")],
+            &[
+                ("AKK", "SIN", "MAS", "auf den"),
+                ("AKK", "SIN", "FEM", "auf die"),
+                ("AKK", "PLU", "*", "auf die"),
+            ],
         )),
         "ans" => Some((
             vec![mk("AKK", "NEU")],
-            &[("AKK", "MAS", "an den"), ("AKK", "FEM", "an die")],
+            &[
+                ("AKK", "SIN", "MAS", "an den"),
+                ("AKK", "SIN", "FEM", "an die"),
+                ("AKK", "PLU", "*", "an die"),
+            ],
         )),
         "ums" => Some((
             vec![mk("AKK", "NEU")],
-            &[("AKK", "MAS", "um den"), ("AKK", "FEM", "um die")],
+            &[
+                ("AKK", "SIN", "MAS", "um den"),
+                ("AKK", "SIN", "FEM", "um die"),
+                ("AKK", "PLU", "*", "um die"),
+            ],
         )),
         "zur" => Some((
             vec![mk("DAT", "FEM")],
-            &[("DAT", "MAS", "zum"), ("DAT", "NEU", "zum")],
+            &[
+                ("DAT", "SIN", "MAS", "zum"),
+                ("DAT", "SIN", "NEU", "zum"),
+                ("DAT", "PLU", "*", "zu den"),
+            ],
         )),
         "zum" => Some((
             vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
-            &[("DAT", "FEM", "zur")],
+            &[("DAT", "SIN", "FEM", "zur"), ("DAT", "PLU", "*", "zu den")],
         )),
         "im" => Some((
             vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
-            &[("DAT", "FEM", "in der")],
+            &[
+                ("DAT", "SIN", "FEM", "in der"),
+                ("DAT", "PLU", "*", "in den"),
+            ],
         )),
         "am" => Some((
             vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
-            &[("DAT", "FEM", "an der")],
+            &[
+                ("DAT", "SIN", "FEM", "an der"),
+                ("DAT", "PLU", "*", "an den"),
+            ],
         )),
         "vom" => Some((
             vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
-            &[("DAT", "FEM", "von der")],
+            &[
+                ("DAT", "SIN", "FEM", "von der"),
+                ("DAT", "PLU", "*", "von den"),
+            ],
         )),
         "beim" => Some((
             vec![mk("DAT", "MAS"), mk("DAT", "NEU")],
-            &[("DAT", "FEM", "bei der")],
+            &[
+                ("DAT", "SIN", "FEM", "bei der"),
+                ("DAT", "PLU", "*", "bei den"),
+            ],
         )),
         _ => None,
     }
+}
+
+fn alt_matches_noun(c: AgreeCat, k: &str, n: &str, g: &str) -> bool {
+    c.kasus == k && c.numerus == n && (g == "*" || c.genus == g)
 }
 
 fn suggest_contracted_prep_adj_noun(
@@ -1007,11 +1048,8 @@ fn suggest_contracted_prep_adj_noun(
     // 2. Otherwise expand the preposition to an agreeing alternative (e.g.
     //    `beim privaten Firma` -> `bei der privaten Firma`).
     if repls.is_empty() {
-        for (k, g, form) in alts {
-            if let Some(&nc) = noun_cats
-                .iter()
-                .find(|c| c.numerus == "SIN" && c.kasus == *k && c.genus == *g)
-            {
+        for (k, n, g, form) in alts {
+            if let Some(&nc) = noun_cats.iter().find(|&&c| alt_matches_noun(c, k, n, g)) {
                 let f = if first_upper {
                     uppercase_first_char(form)
                 } else {
@@ -1073,16 +1111,21 @@ fn check_contracted_prep_agreement(
         if !noun_cats.is_empty() && !cats_agree_pair(&prep_cats, &noun_cats) {
             let mut repls = Vec::new();
             let first_upper = prep.text.chars().next().is_some_and(char::is_uppercase);
-            for (k, g, form) in alts {
-                if noun_cats
-                    .iter()
-                    .any(|c| c.numerus == "SIN" && c.kasus == *k && c.genus == *g)
-                {
+            for (k, n, g, form) in alts {
+                if noun_cats.iter().any(|&c| alt_matches_noun(c, k, n, g)) {
                     let f = if first_upper {
                         uppercase_first_char(form)
                     } else {
                         (*form).to_owned()
                     };
+                    if *n == "PLU"
+                        && let Some(bare) = f.split_whitespace().next()
+                    {
+                        let bare_cand = format!("{bare} {}", noun.text);
+                        if !repls.contains(&bare_cand) {
+                            repls.push(bare_cand);
+                        }
+                    }
                     let cand = format!("{f} {}", noun.text);
                     if !repls.contains(&cand) {
                         repls.push(cand);
