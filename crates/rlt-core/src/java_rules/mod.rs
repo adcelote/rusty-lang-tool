@@ -1034,4 +1034,47 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn en_word_repeat_beginning_flags_triple_i() {
+        let jr = rules("en", &JavaRulesData::default());
+        let text = "I think so. I want one. I will go now.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, &[]));
+            }
+        };
+        push_sent(&[
+            ("I", &["PRP"]),
+            ("think", &["VBP"]),
+            ("so", &["RB"]),
+            (".", &["."]),
+        ]);
+        push_sent(&[
+            ("I", &["PRP"]),
+            ("want", &["VBP"]),
+            ("one", &["CD"]),
+            (".", &["."]),
+        ]);
+        push_sent(&[
+            ("I", &["PRP"]),
+            ("will", &["MD"]),
+            ("go", &["VB"]),
+            ("now", &["RB"]),
+            (".", &["."]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let hits: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|d| d.code == "ENGLISH_WORD_REPEAT_BEGINNING_RULE")
+            .map(|d| (d.code.as_str(), &text[d.span.start..d.span.end]))
+            .collect();
+        assert_eq!(hits, vec![("ENGLISH_WORD_REPEAT_BEGINNING_RULE", "I")]);
+    }
 }
