@@ -181,8 +181,8 @@ impl ConfusionChecker {
                 - (count(&self.left_pos, p, word) + SMOOTH).ln();
         }
         if let Some(p) = rpos {
-            lr += (count(&self.right_pos, alt, p) + SMOOTH).ln()
-                - (count(&self.right_pos, word, p) + SMOOTH).ln();
+            lr += ((count(&self.right_pos, alt, p) + SMOOTH) / self.unigram_smoothed(alt)).ln()
+                - ((count(&self.right_pos, word, p) + SMOOTH) / self.unigram_smoothed(word)).ln();
         }
         lr
     }
@@ -245,7 +245,9 @@ impl GrammarChecker for ConfusionChecker {
                         replacement: recase(&tokens[i].text, alt),
                     }],
                     source: Source::Statistical,
-                    priority: 0,
+                    // Yield to deterministic L2 rules when spans overlap, while staying above
+                    // picky rules (`i32::MIN` range).
+                    priority: -100,
                 });
             }
         }
@@ -338,5 +340,44 @@ mod tests {
         // Neither "blorp their" nor "blorp there" is attested → no decision.
         let diags = checker.grammar_diagnostics("", &analysis(&["blorp", "their"]));
         assert_eq!(diags, [], "expected no diagnostics, got {diags:?}");
+    }
+
+    #[test]
+    fn right_pos_normalizes_by_unigram_and_low_priority() {
+        // vocab: word=0 ("if"), alt=1 ("of"), ctx=2 ("there"), rpos=3 ("EX").
+        // Same conditional right-POS rate (10% of unigram count), but "of" is 100x more frequent.
+        // Without unigram normalization, right_pos would falsely add ln(100) ≈ 4.6 toward "of".
+        let model = ConfusionModel {
+            pairs: vec![ConfusionPair {
+                a: "if".to_owned(),
+                b: "of".to_owned(),
+                factor: 1000.0,
+                symmetric: true,
+            }],
+            vocab: vec![
+                "if".to_owned(),
+                "of".to_owned(),
+                "there".to_owned(),
+                "EX".to_owned(),
+            ],
+            unigrams: vec![(0, 100_000), (1, 10_000_000)],
+            bigrams: vec![(0, 2, 10_000), (1, 2, 1_000_000)],
+            left_pos: vec![],
+            right_pos: vec![(0, 3, 10_000), (1, 3, 1_000_000)],
+        };
+        let checker = ConfusionChecker::new(&model);
+        let mut a = analysis(&["if", "there"]);
+        a.tokens[1].tags = vec!["EX".to_owned()];
+        let diags = checker.grammar_diagnostics("", &a);
+        assert_eq!(
+            diags,
+            [],
+            "unigram bias must not trigger CONFUSION: {diags:?}"
+        );
+
+        let m = self::model();
+        let c = ConfusionChecker::new(&m);
+        let d = c.grammar_diagnostics("", &analysis(&["over", "their"]));
+        assert_eq!(d[0].priority, -100);
     }
 }
