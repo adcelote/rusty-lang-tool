@@ -135,6 +135,7 @@ impl JavaRules {
         common::uppercase_sentence_start(&ctx, &mut out);
         common::word_repeat(&ctx, &mut out);
         common::word_repeat_beginning(&ctx, &mut out);
+        common::sentence_whitespace(&ctx, &mut out);
         common::comma_whitespace(&ctx, &mut out);
         common::double_punctuation(&ctx, &mut out);
         common::unpaired_brackets(&ctx, &mut out);
@@ -1986,5 +1987,41 @@ mod tests {
                 ("vom Kneipen", vec!["von Kneipen", "von den Kneipen"]),
             ]
         );
+    }
+
+    #[test]
+    fn de_v53_sentence_whitespace() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "Stadt .Hier geht es weiter. Danke!NET";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut toks = Vec::new();
+        let mut push_sent = |items: &[&str]| {
+            toks.push(sent_start(at(items[0], cursor)));
+            for &s in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                toks.push(tok(s, start, &[], &[]));
+            }
+        };
+        push_sent(&["Stadt", "."]);
+        push_sent(&["Hier", "geht", "es", "weiter", "."]);
+        push_sent(&["Danke", "!"]);
+        push_sent(&["NET"]);
+        let diags = jr.diagnostics(text, &toks, None, None);
+        let hits: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == "DE_SENTENCE_WHITESPACE")
+            .map(|d| {
+                (
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(hits, vec![("Hier", vec![" Hier"])]);
     }
 }
