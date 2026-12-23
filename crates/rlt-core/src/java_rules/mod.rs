@@ -153,6 +153,7 @@ impl JavaRules {
                 de::erste_person_sin_ohne_e(&ctx, &mut out);
                 de::comma_relative_clause(&ctx, &mut out);
                 de::comma_behind_relative_clause(&ctx, &mut out);
+                de::prp_was_wo(&ctx, &mut out);
             }
             _ => {}
         }
@@ -1462,6 +1463,94 @@ mod tests {
             diags
                 .iter()
                 .all(|d| d.code != "COMMA_BEHIND_RELATIVE_CLAUSE")
+        );
+    }
+
+    #[test]
+    fn de_v37_noun_verb_wohl_and_wovon() {
+        let jr = rules("de", &JavaRulesData::default());
+        let text = "Arbeiter verdienst besser. zwei kleine Kinder war dort. der Kinder hat. sich wohl fühlen. von was man spricht. für was für eine.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[(&str, &[&str], &[&str])]| {
+            tokens.push(sent_start(at(items[0].0, cursor)));
+            for &(s, tags, lemmas) in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, tags, lemmas));
+            }
+        };
+        push_sent(&[
+            (
+                "Arbeiter",
+                &["SUB:NOM:SIN:MAS", "SUB:NOM:PLU:MAS"],
+                &["Arbeiter"],
+            ),
+            ("verdienst", &["VER:2:SIN:PRÄ:SFT"], &["verdienen"]),
+            ("besser", &["ADJ:PRD:KOM"], &["gut"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("zwei", &["ZAL"], &["zwei"]),
+            ("kleine", &["ADJ:NOM:PLU:NEU:GRU:SOL"], &["klein"]),
+            ("Kinder", &["SUB:AKK:PLU:NEU", "SUB:NOM:PLU:NEU"], &["Kind"]),
+            (
+                "war",
+                &[
+                    "VER:1:SIN:PRT:NON",
+                    "VER:3:SIN:PRT:NON",
+                    "VER:AUX:3:SIN:PRT",
+                ],
+                &["sein"],
+            ),
+            ("dort", &["ADV:LOK"], &["dort"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("der", &["PRO:REL:NOM:SIN:MAS"], &["der"]),
+            ("Kinder", &["SUB:AKK:PLU:NEU", "SUB:NOM:PLU:NEU"], &["Kind"]),
+            (
+                "hat",
+                &["VER:AUX:3:SIN:PRÄ", "VER:3:SIN:PRÄ:NON"],
+                &["haben"],
+            ),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("sich", &["PRO:REF:AKK:SIN:ALG"], &["sich"]),
+            ("wohl", &["ADJ:PRD:GRU", "ADV:MOD"], &["wohl"]),
+            ("fühlen", &["VER:INF:SFT"], &["fühlen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("von", &["PRP:DAT"], &["von"]),
+            ("was", &["PRO:RIN:AKK:NEU"], &["was"]),
+            ("man", &["PRO:IND:NOM:SIN:ALG:STV"], &["man"]),
+            ("spricht", &["VER:3:SIN:PRÄ:NON"], &["sprechen"]),
+            (".", &["PKT"], &[]),
+        ]);
+        push_sent(&[
+            ("für", &["PRP:AKK"], &["für"]),
+            ("was", &["PRO:RIN:AKK:NEU"], &["was"]),
+            ("für", &["PRP:AKK"], &["für"]),
+            ("eine", &["ART:IND:AKK:SIN:FEM"], &["ein"]),
+            (".", &["PKT"], &[]),
+        ]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let summary: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|d| d.code != "UPPERCASE_SENTENCE_START")
+            .map(|d| (d.code.as_str(), &text[d.span.start..d.span.end]))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("DE_VERBAGREEMENT", "verdienst"),
+                ("DE_SUBJECT_VERB_AGREEMENT", "war"),
+                ("EMPFOHLENE_ZUSAMMENSCHREIBUNG", "wohl fühlen"),
+                ("PRP_WAS_WO", "von was"),
+            ]
         );
     }
 }

@@ -1550,6 +1550,7 @@ pub(crate) fn verb_agreement(ctx: &RuleCtx<'_>, _data: &DeRuleData, out: &mut Ve
         while i < sent.len() {
             if check_de_verb_pair(ctx, sent, i, out)
                 || check_de_verb_pronoun_pair(ctx, sent, i, out)
+                || check_de_noun_verb_pair(ctx, sent, i, out)
             {
                 i += 2;
             } else {
@@ -1557,6 +1558,149 @@ pub(crate) fn verb_agreement(ctx: &RuleCtx<'_>, _data: &DeRuleData, out: &mut Ve
             }
         }
     }
+}
+
+fn check_de_noun_verb_pair(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    out: &mut Vec<Diagnostic>,
+) -> bool {
+    let subj = &sent[i];
+    if is_sent_start(subj) || subj.immunized || !is_pure_noun_token(subj) {
+        return false;
+    }
+    let Some(verb) = sent.get(i + 1) else {
+        return false;
+    };
+    if verb.immunized
+        || verb.span.start <= subj.span.end
+        || !verb.text.chars().next().is_some_and(char::is_lowercase)
+        || verb.tags.is_empty()
+    {
+        return false;
+    }
+    let prev = (i > 0).then(|| &sent[i - 1]);
+    if prev.is_some_and(|p| matches!(p.text.as_str(), "," | "und" | "oder")) {
+        return false;
+    }
+    let next_is_apostrophe = sent
+        .get(i + 2)
+        .is_some_and(|n| matches!(n.text.as_str(), "'" | "’") && n.span.start == verb.span.end);
+    if next_is_apostrophe {
+        return false;
+    }
+    // Case A: pure noun + unambiguously 2nd-person singular verb (e.g. `Arbeiter verdienst`).
+    let clause_before = || {
+        sent[..i]
+            .iter()
+            .rev()
+            .take_while(|t| !matches!(t.text.as_str(), "," | ";" | ":" | "(" | ")"))
+    };
+    let is_strict_2sg = verb.tags.iter().all(|t| t.starts_with("VER:2:SIN:"));
+    if is_strict_2sg && !clause_before().any(|t| t.text.eq_ignore_ascii_case("du")) {
+        let pns = [PersonNum {
+            person: 3,
+            plural: false,
+        }];
+        let repls: Vec<String> = suggest_verbs_for_subject(subj, verb, &pns, ctx.synthesizer)
+            .into_iter()
+            .filter_map(|r| r.split_once(' ').map(|(_, v)| v.to_owned()))
+            .collect();
+        ctx.push(
+            out,
+            verb.span,
+            "DE_VERBAGREEMENT",
+            "GRAMMAR",
+            format!(
+                "Möglicherweise keine Übereinstimmung zwischen Verb („{}“) und Subjekt („{}“).",
+                verb.text, subj.text
+            ),
+            repls,
+        );
+        return true;
+    }
+    // Case B: unambiguously plural nominative noun (no SIN/DAT/GEN) + strictly singular verb
+    // (e.g. `zwei kleine Kinder war` -> `waren`).
+    let is_strict_nom_plu = subj.tags.iter().any(|t| t.starts_with("SUB:NOM:PLU:"))
+        && subj
+            .tags
+            .iter()
+            .all(|t| !t.contains(":SIN:") && !t.contains(":DAT:") && !t.contains(":GEN:"));
+    let is_strict_sg_verb = verb.tags.iter().all(|t| {
+        matches!(t.get(..10), Some("VER:1:SIN:" | "VER:3:SIN:"))
+            || t.starts_with("VER:AUX:1:SIN:")
+            || t.starts_with("VER:AUX:3:SIN:")
+            || t.starts_with("VER:MOD:1:SIN:")
+            || t.starts_with("VER:MOD:3:SIN:")
+    });
+    if is_strict_nom_plu && is_strict_sg_verb && !noun_verb_has_alt_subject(sent, i) {
+        let pns = [PersonNum {
+            person: 3,
+            plural: true,
+        }];
+        let repls: Vec<String> = suggest_verbs_for_subject(subj, verb, &pns, ctx.synthesizer)
+            .into_iter()
+            .filter_map(|r| r.split_once(' ').map(|(_, v)| v.to_owned()))
+            .collect();
+        ctx.push(
+            out,
+            verb.span,
+            "DE_SUBJECT_VERB_AGREEMENT",
+            "GRAMMAR",
+            format!(
+                "Die Pluralform des Subjekts („{}“) stimmt nicht mit dem Verb („{}“) überein.",
+                subj.text, verb.text
+            ),
+            repls,
+        );
+        return true;
+    }
+    false
+}
+
+fn noun_verb_has_alt_subject(sent: &[Token], i: usize) -> bool {
+    let before = sent[..i]
+        .iter()
+        .rev()
+        .take_while(|t| !matches!(t.text.as_str(), "," | ";" | ":" | "(" | ")"))
+        .any(|t| {
+            matches!(
+                t.text.as_str(),
+                "es" | "ich"
+                    | "du"
+                    | "er"
+                    | "sie"
+                    | "man"
+                    | "wir"
+                    | "Es"
+                    | "Ich"
+                    | "Du"
+                    | "Er"
+                    | "Sie"
+                    | "Man"
+                    | "Wir"
+            ) || t.tags.iter().any(|x| {
+                x.starts_with("EIG:")
+                    || x.starts_with("PRO:REL:")
+                    || x.starts_with("PRO:PER:NOM:SIN:")
+                    || x.starts_with("PRO:IND:NOM:SIN:")
+                    || x.starts_with("PRO:DEM:NOM:SIN:")
+                    || x.starts_with("ART:DEF:NOM:SIN:")
+                    || x.starts_with("ART:IND:NOM:SIN:")
+                    || x.starts_with("SUB:NOM:SIN:")
+            })
+        });
+    let next_inv = sent.get(i + 2).is_some_and(|n| {
+        matches!(
+            n.text.as_str(),
+            "ich" | "du" | "er" | "sie" | "es" | "man" | "die" | "der" | "das"
+        ) || n.tags.iter().any(|x| x.starts_with("VER:MOD:"))
+    });
+    let next_es = sent
+        .get(i + 3)
+        .is_some_and(|n| n.text.eq_ignore_ascii_case("es"));
+    before || next_inv || next_es
 }
 
 fn check_de_verb_pronoun_pair(
@@ -2435,6 +2579,7 @@ pub(crate) fn empfohlene_zusammenschreibung(ctx: &RuleCtx<'_>, out: &mut Vec<Dia
                     ("zu", "Grunde") => Some("zugrunde"),
                     ("zu", "Folge") => Some("zufolge"),
                     ("auf", "Seiten") => Some("aufseiten"),
+                    ("wohl", "fühlen") => Some("wohlfühlen"),
                     _ => None,
                 };
                 if let Some(word) = joined {
@@ -3029,6 +3174,60 @@ pub(crate) fn comma_behind_relative_clause(ctx: &RuleCtx<'_>, out: &mut Vec<Diag
             if !emitted {
                 i += 1;
             }
+        }
+    }
+}
+
+/// LT 6.8 `PRP_WAS_WO` (`de/style.xml`): recommends pronominal adverbs (`wovon`, `womit`,
+/// `wofür`, `worauf`, `worüber`) over `<prep> was`, skipping `was für` constructions.
+pub(crate) fn prp_was_wo(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    const MSG: &str = "Hier wird statt Präposition + „was“ meist ein Pronominaladverb verwendet.";
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        let mut i = 0;
+        while i + 1 < sent.len() {
+            let p = &sent[i];
+            let w = &sent[i + 1];
+            if is_sent_start(p)
+                || p.immunized
+                || w.immunized
+                || w.span.start <= p.span.end
+                || w.text != "was"
+                || sent.get(i + 2).is_some_and(|n| n.text == "für")
+            {
+                i += 1;
+                continue;
+            }
+            let pl: String = fold_case(&p.text).collect();
+            let repl = match pl.as_str() {
+                "von" => Some("wovon"),
+                "mit" => Some("womit"),
+                "für" => Some("wofür"),
+                "auf" => Some("worauf"),
+                "über" => Some("worüber"),
+                _ => None,
+            };
+            if let Some(word) = repl {
+                let sug = if p.text.chars().next().is_some_and(char::is_uppercase) {
+                    uppercase_first_char(word)
+                } else {
+                    word.to_owned()
+                };
+                ctx.push(
+                    out,
+                    Span {
+                        start: p.span.start,
+                        end: w.span.end,
+                    },
+                    "PRP_WAS_WO",
+                    "STYLE",
+                    MSG,
+                    vec![sug],
+                );
+                i += 2;
+                continue;
+            }
+            i += 1;
         }
     }
 }
