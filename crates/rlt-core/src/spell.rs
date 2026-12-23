@@ -499,6 +499,49 @@ fn suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> Vec<Sugg
     rank_and_take_suggestions(engine, word, out, best)
 }
 
+fn push_frequent_fallbacks<E: Engine>(
+    engine: &E,
+    word: &str,
+    out: &mut Vec<String>,
+    reserve_primary: bool,
+) {
+    let word_first_upper = word.chars().next().is_some_and(char::is_uppercase);
+    let word_len = word.chars().count();
+    let mut fb: Vec<(u8, i32, usize, String)> = engine
+        .fallback_suggestions(word)
+        .into_iter()
+        .filter_map(|cand| {
+            let freq = engine.suggestion_frequency(&cand);
+            if freq <= 0 {
+                return None;
+            }
+            let cand_first_upper = cand.chars().next().is_some_and(char::is_uppercase);
+            let case_mismatch = u8::from(cand_first_upper != word_first_upper);
+            let len_diff = cand.chars().count().abs_diff(word_len);
+            Some((case_mismatch, freq, len_diff, cand))
+        })
+        .collect();
+    fb.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let cap = if reserve_primary {
+        MAX_SUGGESTIONS.saturating_sub(1)
+    } else {
+        MAX_SUGGESTIONS
+    };
+    for (_, _, _, cand) in fb {
+        if !out.contains(&cand) {
+            out.push(cand);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+}
+
 fn rank_and_take_suggestions<E: Engine>(
     engine: &E,
     word: &str,
@@ -560,6 +603,12 @@ fn rank_and_take_suggestions<E: Engine>(
                 .then_with(|| a.5.cmp(&b.5))
         });
     } else {
+        // When primary candidates all lack frequency (e.g. `Harmoniesierung` -> obscure
+        // `Harmonieirrung` while `Harmonisierung` lives in `de_DE.dict`), prefer frequent
+        // dictionary fallback suggestions ahead of them.
+        if out.is_empty() {
+            push_frequent_fallbacks(engine, word, &mut out, !ranked.is_empty());
+        }
         ranked.sort_by(|a, b| {
             a.3.cmp(&b.3)
                 .then_with(|| a.1.cmp(&b.1))
@@ -1514,5 +1563,45 @@ mod tests {
         let diags = spelling_diagnostics(&FallbackEngine, &analysis, ASCII_ALPHABET, "m", -10);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].suggestions[0].replacement, "Ignorierung");
+    }
+
+    #[test]
+    fn fallback_suggestions_prepend_sorted_when_primary_unfrequent() {
+        struct UnfreqPrimaryEngine;
+        impl Engine for UnfreqPrimaryEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                word == "intul"
+            }
+            fn suggestion_frequency(&self, word: &str) -> i32 {
+                match word {
+                    "Intela" => 12,
+                    "intela" => 8,
+                    _ => 0,
+                }
+            }
+            fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+                if word == "intal" {
+                    vec!["Intela".to_owned(), "intela".to_owned()]
+                } else {
+                    vec![]
+                }
+            }
+        }
+        let analysis = Analysis {
+            tokens: vec![token("intal")],
+        };
+        let diags = spelling_diagnostics(&UnfreqPrimaryEngine, &analysis, ASCII_ALPHABET, "m", -10);
+        assert_eq!(diags.len(), 1);
+        let repls: Vec<&str> = diags[0]
+            .suggestions
+            .iter()
+            .map(|s| s.replacement.as_str())
+            .collect();
+        assert_eq!(repls[0], "intela");
+        assert_eq!(repls[1], "Intela");
+        assert!(repls.contains(&"intul"));
     }
 }
