@@ -463,9 +463,15 @@ fn record_candidate<E: Engine>(
     } else {
         u8::from(!engine.is_known(cand))
     };
-    let score = cost
-        .saturating_add(not_in_lex * 3)
-        .saturating_add(case_mismatch * 2);
+    // Keep pure diacritic edits/shifts (`cost <= 1`) in tier 0 even when casing differs so
+    // `america -> América`, `chavez -> Chávez`, and `roller -> Róller` beat tier-1 substitutions
+    // (`amerita`, `chalés`, `royera`). Same-case tier-0 matches still win via `case_mismatch`.
+    let score = if cost <= 1 {
+        cost
+    } else {
+        cost.saturating_add(not_in_lex * 3)
+            .saturating_add(case_mismatch * 2)
+    };
     let len_diff = cand.chars().count().abs_diff(word_char_len);
     let key = (score, case_mismatch, len_diff);
     if let Some(prev) = best.get_mut(cand) {
@@ -2458,7 +2464,10 @@ mod tests {
             fn is_known(&self, word: &str) -> bool {
                 // Intentionally omit `Beyoncé`, `América`, `sintió`, `Además`, `murió` from POS FST
                 // to verify tier-0 diacritic edits and shifts validate against `is_spelled_correctly`.
-                matches!(word, "Bey" | "once" | "sin" | "tío" | "Chávez" | "Ademas")
+                matches!(
+                    word,
+                    "Bey" | "once" | "sin" | "tío" | "Chávez" | "Ademas" | "amerita"
+                )
             }
             fn is_spelled_correctly(&self, word: &str) -> bool {
                 self.is_known(word)
@@ -2467,6 +2476,7 @@ mod tests {
             fn suggestion_frequency(&self, candidate: &str) -> i32 {
                 match candidate {
                     "América" => 13,
+                    "amerita" => 12,
                     "Además" => 16,
                     "murió" => 14,
                     "sintió" => 11,
