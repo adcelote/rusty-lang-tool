@@ -90,11 +90,35 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
         {
             continue;
         }
-        let sugs = if is_hyphen {
+        let mut sugs = if is_hyphen {
             hyphen_suggestions(engine, &token.text, &alphabet)
         } else {
             suggestions(engine, &token.text, &alphabet)
         };
+        let at_sent_start = i > 0
+            && analysis.tokens[i - 1]
+                .tags
+                .iter()
+                .any(|t| t == "SENT_START");
+        if at_sent_start && has_dedicated_speller && !is_de {
+            for sug in &mut sugs {
+                if !is_camel_tech_word(&sug.replacement)
+                    && !sug.replacement.contains('.')
+                    && sug
+                        .replacement
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_lowercase)
+                {
+                    let cap = capitalize_first(&sug.replacement);
+                    if cap != sug.replacement && engine.is_spelled_correctly(&cap) {
+                        sug.replacement = cap;
+                    }
+                }
+            }
+            let mut seen = BTreeSet::new();
+            sugs.retain(|s| seen.insert(s.replacement.clone()));
+        }
         diagnostics.push(Diagnostic {
             span: token.span,
             code: "SPELL".to_owned(),
@@ -2092,5 +2116,57 @@ mod tests {
         // `Google Maps` and `Britney Spears` are suppressed; standalone `Britney` and digit-adjacent
         // typo `cannto 37` are still flagged.
         assert_eq!(flagged, vec![(31, "Britney"), (41, "cannto")]);
+    }
+
+    #[test]
+    fn capitalizes_sentence_start_suggestions() {
+        struct SentStartEngine;
+        impl Engine for SentStartEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "because" | "Because")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let sent_start = |pos: usize| Token {
+            text: String::new(),
+            span: Span {
+                start: pos,
+                end: pos,
+            },
+            tags: vec!["SENT_START".to_owned()],
+            ..Default::default()
+        };
+        let w = |s: &str, start: usize| Token {
+            text: s.to_owned(),
+            span: Span {
+                start,
+                end: start + s.len(),
+            },
+            ..Default::default()
+        };
+        let analysis = Analysis {
+            tokens: vec![sent_start(0), w("becuse", 0), w("becuse", 7)],
+        };
+        let diags = spelling_diagnostics(&SentStartEngine, &analysis, ASCII_ALPHABET, "m", -10);
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].suggestions[0].replacement, "Because");
+        assert_eq!(diags[1].suggestions[0].replacement, "because");
+
+        let de_diags = spelling_diagnostics(
+            &SentStartEngine,
+            &analysis,
+            "abcdefghijklmnopqrstuvwxyzäöüß",
+            "m",
+            -10,
+        );
+        assert_eq!(de_diags[0].suggestions[0].replacement, "because");
     }
 }
