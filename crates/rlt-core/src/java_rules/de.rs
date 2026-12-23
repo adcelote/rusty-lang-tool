@@ -2035,6 +2035,7 @@ fn is_adj_noun_prev(p: &Token) -> bool {
         t.starts_with("ADJ:")
             || t.starts_with("PRO:POS:")
             || t.starts_with("PRO:DEM:")
+            || t.starts_with("KON:UNT")
             || (t.starts_with("SUB:") && t.ends_with(":ADJ"))
     })
 }
@@ -2071,7 +2072,44 @@ fn is_de_non_nominal_tag(t: &str, has_aux_or_mod: bool) -> bool {
         || t.starts_with("VER:PA2:")
         || t.starts_with("VER:AUX:")
         || t.starts_with("VER:MOD:")
+        || t.starts_with("VER:1:")
+        || t.starts_with("VER:2:")
+        || t.starts_with("VER:3:")
+        || t.starts_with("VER:IMP:PLU")
         || (has_aux_or_mod && t.starts_with("VER:"))
+}
+
+fn looks_like_de_proper_name(
+    word: &str,
+    prev: Option<&Token>,
+    next: Option<&Token>,
+    lower_tags: &[String],
+) -> bool {
+    // Guard against proper names like `Tony Stark` (ADJ:PRD surname after EIG:/UNKNOWN given name)
+    // and `De Panne` (capitalized name particle before capitalized proper name or place noun).
+    let prev_is_cap_name_like = prev.is_some_and(|p| {
+        !is_sent_start(p)
+            && p.text.chars().next().is_some_and(char::is_uppercase)
+            && p.tags
+                .iter()
+                .any(|t| t.starts_with("EIG:") || t == "UNKNOWN")
+    });
+    let next_is_cap_name_like = matches!(word, "De" | "Van" | "Von" | "La" | "Le" | "Di" | "Du")
+        && next.is_some_and(|n| {
+            n.text.chars().next().is_some_and(char::is_uppercase)
+                && (n
+                    .tags
+                    .iter()
+                    .any(|t| t == "UNKNOWN" || t.starts_with("EIG:"))
+                    || prev.is_some_and(|p| {
+                        matches!(
+                            p.text.as_str(),
+                            "Gemeinde" | "Stadt" | "Dorf" | "Ort" | "Provinz" | "Region" | "Bezirk"
+                        )
+                    }))
+        });
+    next_is_cap_name_like
+        || (prev_is_cap_name_like && lower_tags.iter().any(|t| t.starts_with("ADJ:PRD")))
 }
 
 fn check_de_case_upper(
@@ -2137,31 +2175,22 @@ fn check_de_case_upper(
     let is_zu_inf = prev_lower.as_deref() == Some("zu")
         && lower_tags.iter().any(|t| t.starts_with("VER:INF:"))
         && !has_non_inf_noun;
-    let is_cap_adj_before_noun = lower_tags.iter().any(|t| t.starts_with("ADJ:"))
+    let is_cap_herzliche = matches!(word, "Herzliche" | "Herzlichen")
+        && next.is_some_and(|n| {
+            matches!(
+                n.text.as_str(),
+                "Grüße" | "Grüsse" | "Glückwünsche" | "Dank"
+            )
+        });
+    let is_cap_adj_before_noun = (lower_tags.iter().any(|t| t.starts_with("ADJ:"))
         && next_is_noun
         && prev.is_some_and(is_adj_noun_prev)
-        && !has_non_adj_noun;
+        && !has_non_adj_noun)
+        || is_cap_herzliche;
     let has_aux_or_mod = lower_tags
         .iter()
         .any(|t| t.starts_with("VER:AUX:") || t.starts_with("VER:MOD:"));
-    // Guard against proper names like `Tony Stark` (ADJ:PRD surname after EIG:/UNKNOWN given name)
-    // and `De Panne` (capitalized name particle before capitalized proper name).
-    let prev_is_cap_name_like = prev.is_some_and(|p| {
-        !is_sent_start(p)
-            && p.text.chars().next().is_some_and(char::is_uppercase)
-            && p.tags
-                .iter()
-                .any(|t| t.starts_with("EIG:") || t == "UNKNOWN")
-    });
-    let next_is_cap_name_like = matches!(word, "De" | "Van" | "Von" | "La" | "Le" | "Di" | "Du")
-        && next.is_some_and(|n| {
-            n.text.chars().next().is_some_and(char::is_uppercase)
-                && n.tags
-                    .iter()
-                    .any(|t| t == "UNKNOWN" || t.starts_with("EIG:"))
-        });
-    let looks_like_proper_name = next_is_cap_name_like
-        || (prev_is_cap_name_like && lower_tags.iter().any(|t| t.starts_with("ADJ:PRD")));
+    let looks_like_proper_name = looks_like_de_proper_name(word, prev, next, &lower_tags);
     let is_cap_non_nominal = !has_noun_or_name_tag(&tok.tags)
         && !after_indicator
         && !looks_like_proper_name
