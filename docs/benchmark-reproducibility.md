@@ -2,7 +2,7 @@
 
 This document defines the **exact** benchmark suite, dataset fingerprints, LanguageTool version,
 build commands, CLI flags, scoring definitions, and reference scores used to validate changes on
-`adcelote/rusty-lang-tool` (stacked fork chain through **`de-es-en-v56` @ `b5b04ba`, PR #63**).
+`adcelote/rusty-lang-tool` (stacked fork chain through **`de-es-en-v66` @ `2b95807`, PR #73**).
 
 If another agent or contributor validates a follow-up change, use **these exact inputs, flags, and
 artifacts**. Do not compare numbers produced with different subsets, different detokenization,
@@ -25,7 +25,7 @@ All datasets and LT 6.8 caches live locally outside git (under `/tmp/` and gitig
 
 ## 2. Reference Environment
 
-Recorded on the reference run (`de-es-en-v56` @ `b5b04ba`):
+Recorded on the reference run (`de-es-en-v66` @ `2b95807`):
 
 | Component | Reference Value |
 |---|---|
@@ -79,12 +79,13 @@ Reference artifact sizes on disk (`resources/*/*.rkyv`):
 
 ---
 
-## 4. Canonical Benchmark Suite (9 Suites, 6,628 Sentences)
+## 4. Canonical Benchmark Suite (10 Suites, 11,606 Sentences)
 
 All files are JSONL (one JSON object per line). Verify **exact SHA-256** before comparing numbers:
 
 | Suite label | Lang | Local path | Lines | Words | Chars | JSONL keys | GEC | Source / Notes |
 |---|---|---|---:|---:|---:|---|---|---|
+| `cows-es-full` | `es` | `/tmp/cowsl2h/cows_es_full.jsonl` | 4,978 | 60,784 | 340,785 | `id, src, tgt` | yes | `ucdaviscl/cowsl2h` (`terrible.S19`, `chaplin.S21`, `famous.S17`), 232 aligned essays, IDs `cows-201268-0`..`cows-102604-8` |
 | `cows-es-800` | `es` | `/tmp/cowsl2h/cows_es_all.jsonl` | 800 | 10,115 | 55,725 | `id, src, tgt` | yes | `ucdaviscl/cowsl2h` (`terrible.S19`, `chaplin.S21`, `famous.S17`), IDs `cows-201268-0`..`cows-170086-7` |
 | `bench_es` | `es` | `/tmp/bench_es.jsonl` | 330 | 3,604 | 20,362 | `id, kind, text` | no | 300 sentences + 30 paragraphs (`s0`..`p29`) |
 | `bench_de` | `de` | `/tmp/bench_de.jsonl` | 330 | 4,232 | 25,810 | `id, kind, text` | no | 300 sentences + 30 paragraphs (`s0`..`p29`) |
@@ -98,6 +99,7 @@ All files are JSONL (one JSON object per line). Verify **exact SHA-256** before 
 ### Exact Input SHA-256 Checksums
 
 ```text
+47479bc5fdbbc927e2ec3cbf2f8ea6c861ad12135f158e9f12ec5d37ec47e317  /tmp/cowsl2h/cows_es_full.jsonl
 ce1870452ad8cd578e516933171c35cf83c9effd49f248fc3e27ebcade2ee404  /tmp/cowsl2h/cows_es_all.jsonl
 fee5b958308b98d7ac9e442a45c75c8dcb65e4f91f22e72036fa816508d24b3d  /tmp/bench_es.jsonl
 7b8980123c5c275be1c5952120c20082ab21a2124b0bbf52ea95a0ef6ddb7ab0  /tmp/bench_de.jsonl
@@ -117,6 +119,7 @@ these exact filenames:
 
 | Suite label | Cache file | SHA-256 |
 |---|---|---|
+| `cows-es-full` | `es-6.8-7006057084538f3d.jsonl` | `7aee9c466407c8c09d2048bb3ff43d06060c7e02a2e711d5414e5e5cb9b77f71` |
 | `cows-es-800` | `es-6.8-cdd92a105c2e60eb.jsonl` | `cdcf965ad790bfa9bea45b609a12ecff080fb4d4db20e7aa0d381d75889ebcfe` |
 | `bench_es` | `es-6.8-cc82e8bc7e76d733.jsonl` | `4caba4d1a2cb1b836bbdd5060b4720fc7e63b393604e9008870865e95d6fe76c` |
 | `bench_de` | `de-6.8-0721fcec8222d3ad.jsonl` | `e5ec50561871b4598ff00bff31fb6f0a15887395eb78f880e5252bca5fcea81e` |
@@ -141,6 +144,7 @@ cargo build --locked --release -p xtask
 OUT=target/eval-real/run-$(git rev-parse --short HEAD)
 mkdir -p "$OUT"
 
+./target/release/xtask eval-real --lang es --input /tmp/cowsl2h/cows_es_full.jsonl    --exclude-picky --no-confusion --out "$OUT/cows-es-full"
 ./target/release/xtask eval-real --lang es --input /tmp/cowsl2h/cows_es_all.jsonl     --exclude-picky --no-confusion --out "$OUT/cows-es"
 ./target/release/xtask eval-real --lang es --input /tmp/bench_es.jsonl                --exclude-picky --no-confusion --out "$OUT/es"
 ./target/release/xtask eval-real --lang de --input /tmp/bench_de.jsonl                --exclude-picky --no-confusion --out "$OUT/de"
@@ -198,42 +202,45 @@ cargo test --locked --release -p rlt-cli --test oracle -- --ignored
 
 ---
 
-## 7. Reference Scoreboard (`de-es-en-v56` @ `b5b04ba`, PR #63)
+## 7. Reference Scoreboard (`de-es-en-v66` @ `2b95807`, PR #73)
 
 All runs below used `--exclude-picky --no-confusion`, `spell.rkyv=true`, `confusion.rkyv=false`,
-`LT_VERSION=v6.8`, and the exact SHA-256 inputs in Section 4.
+`LT_VERSION=v6.8`, and the exact SHA-256 inputs in Section 4. All **10/10** suites satisfy
+`L2 XML exact == L2 XML overlap` (`==`).
 
 ### Detection & Agreement vs LT 6.8
 
 | Suite | L1 Exact (TP/RLT/LT, F1) | L2 XML Overlap (TP/RLT/LT, R) | L2 Java Exact (TP/RLT/LT) | All Overlap (TP/RLT/LT, F1) | L1 top1-exact (in-LT) | L2 Java top1-exact | All top1-exact (in-LT) | Latency mean / p50 / p95 (ms) |
 |---|---|---|---|---|---|---|---|---|
-| `cows-es-800` | `161/3/3` (`98.2%`) | `256/15/0` (`100.0%`) | `41/3/18` | `477/2/2` (`99.6%`) | `78.0%` (`99.4%`) | `97.6%` (`41/42`) | `91.8%` (`98.9%`) | `2.50 / 1.64 / 5.66` |
-| `bench_es` | `18/2/2` (`90.0%`) | `285/0/3` (`99.0%`, `100%` P) | `32/3/0` | `339/1/1` (`99.7%`) | `75.0%` (`87.5%`) | `100.0%` (`32/32`) | `97.9%` (`98.5%`) | `2.56 / 1.05 / 11.30` |
-| `bench_de` | `26/0/2` (`96.3%`) | `418/8/0` (`100.0%`) | `20/1/12` | `472/1/6` (`99.3%`) | `41.7%` (`91.7%`) | `100.0%` (`17/17`) | `96.1%` (`98.7%`) | `11.32 / 3.63 / 39.28` |
-| `bench_en` | `56/0/6` (`94.9%`) | `267/1/0` (`100.0%`) | `23/4/2` | `346/5/8` (`98.2%`) | `57.1%` (`75.0%`) | `94.7%` (`18/19`) | `92.1%` (`95.6%`) | `7.42 / 2.65 / 34.09` |
-| `fm-dev-500` | `232/6/2` (`98.3%`) | `72/10/0` (`100.0%`) | `101/22/16` | `421/22/2` (`97.2%`) | `81.2%` (`98.2%`) | `89.1%` (`90/101`) | `85.7%` (`96.3%`) | `12.91 / 8.42 / 38.98` |
-| `fm-test-all-lt` | `1189/23/21` (`98.2%`) | `450/31/15` (`96.8%`) | `502/152/68` | `2204/143/41` (`96.0%`) | `75.0%` (`96.1%`) | `89.0%` (`445/500`) | `82.8%` (`95.4%`) | `12.45 / 7.46 / 35.27` |
-| `jfleg-dev` | `430/3/8` (`98.7%`) | `260/6/0` (`100.0%`) | `114/4/10` | `815/2/7` (`99.5%`) | `82.7%` (`95.0%`) | `98.2%` (`110/112`) | `90.3%` (`96.8%`) | `6.79 / 4.00 / 27.95` |
-| `jfleg-test` | `447/4/4` (`99.1%`) | `223/10/0` (`100.0%`) | `99/3/12` | `785/1/0` (`99.9%`) | `85.4%` (`95.5%`) | `98.0%` (`97/99`) | `90.9%` (`96.7%`) | `6.42 / 4.17 / 26.21` |
-| `en-spell-500` | `425/5/5` (`98.8%`) | `8/0/0` (`100.0%`) | `1/0/0` | `439/0/0` (`100.0%`) | `82.5%` (`96.9%`) | `100.0%` (`1/1`) | `81.9%` (`95.9%`) | `4.86 / 1.79 / 26.04` |
+| `cows-es-full` | `2240/63/57` (`97.4%`) | `1587/115/14` (`99.1%` ==) | `149/9/124` | `4104/59/67` (`98.5%`) | `79.9%` (`98.3%`) | `98.0%` (`149/152`) | `88.7%` (`98.7%`) | `5.64 / 1.70 / 19.97` |
+| `cows-es-800` | `161/3/3` (`98.2%`) | `256/15/0` (`100.0%` ==) | `41/3/18` | `477/2/2` (`99.6%`) | `77.4%` (`100.0%`) | `97.6%` (`41/42`) | `91.6%` (`99.2%`) | `2.59 / 1.56 / 4.92` |
+| `bench_es` | `18/2/2` (`90.0%`) | `285/0/3` (`99.0%` ==) | `32/3/0` | `339/1/1` (`99.7%`) | `75.0%` (`100.0%`) | `100.0%` (`32/32`) | `97.9%` (`99.1%`) | `4.67 / 1.46 / 16.20` |
+| `bench_de` | `26/0/2` (`96.3%`) | `418/8/0` (`100.0%` ==) | `20/1/12` | `472/1/6` (`99.3%`) | `58.3%` (`91.7%`) | `100.0%` (`17/17`) | `96.9%` (`98.7%`) | `10.29 / 3.32 / 38.00` |
+| `bench_en` | `56/0/6` (`94.9%`) | `267/1/0` (`100.0%` ==) | `23/4/2` | `346/5/8` (`98.2%`) | `71.4%` (`89.3%`) | `94.7%` (`18/19`) | `94.4%` (`98.0%`) | `6.77 / 2.34 / 26.86` |
+| `fm-dev-500` | `232/6/2` (`98.3%`) | `72/10/0` (`100.0%` ==) | `101/22/16` | `421/22/2` (`97.2%`) | `81.7%` (`98.2%`) | `89.1%` (`90/101`) | `86.0%` (`96.3%`) | `12.98 / 7.92 / 44.03` |
+| `fm-test-all-lt` | `1189/23/21` (`98.2%`) | `450/30/15` (`96.8%` ==) | `502/152/68` | `2204/142/41` (`96.0%`) | `76.1%` (`96.4%`) | `89.0%` (`445/500`) | `83.4%` (`95.6%`) | `10.62 / 6.12 / 31.25` |
+| `jfleg-dev` | `430/3/8` (`98.7%`) | `260/6/0` (`100.0%` ==) | `114/4/10` | `815/2/7` (`99.5%`) | `88.7%` (`99.1%`) | `98.2%` (`110/112`) | `93.4%` (`98.9%`) | `7.06 / 3.75 / 25.22` |
+| `jfleg-test` | `447/4/4` (`99.1%`) | `223/10/0` (`100.0%` ==) | `99/3/12` | `785/1/0` (`99.9%`) | `90.8%` (`100.0%`) | `98.0%` (`97/99`) | `94.0%` (`99.2%`) | `7.90 / 4.71 / 24.19` |
+| `en-spell-500` | `425/5/5` (`98.8%`) | `8/0/0` (`100.0%` ==) | `1/0/0` | `439/0/0` (`100.0%`) | `84.6%` (`99.8%`) | `100.0%` (`1/1`) | `84.0%` (`98.6%`) | `6.97 / 2.19 / 30.18` |
 
 ### GEC Top-1 Token-Edit Scores (Single Reference)
 
 | Suite | RLT TP / FP / FN | RLT P / R / F0.5 | LT 6.8 TP / FP / FN | LT 6.8 P / R / F0.5 |
 |---|---|---|---|---|
-| `cows-es-800` | `138 / 303 / 849` | `31.3% / 14.0% / 25.08%` | `155 / 281 / 832` | `35.6% / 15.7% / 28.38%` |
-| `fm-dev-500` | `179 / 234 / 813` | `43.3% / 18.0% / 33.85%` | `174 / 216 / 818` | `44.6% / 17.5% / 34.09%` |
-| `fm-test-all-lt` | `810 / 1294 / 3637` | `38.5% / 18.2% / 31.49%` | `776 / 1250 / 3671` | `38.3% / 17.4% / 30.91%` |
-| `jfleg-dev` | `258 / 493 / 1772` | `34.4% / 12.7% / 25.63%` | `271 / 484 / 1759` | `35.9% / 13.3% / 26.83%` |
-| `jfleg-test` | `302 / 433 / 1454` | `41.1% / 17.2% / 32.16%` | `312 / 430 / 1444` | `42.0% / 17.8% / 33.02%` |
-| `en-spell-500` | `279 / 152 / 221` | `64.7% / 55.8% / 62.72%` | `250 / 187 / 250` | `57.2% / 50.0% / 55.60%` |
+| `cows-es-full` | `928 / 2609 / 5992` | `26.2% / 13.4% / 22.02%` | `947 / 2607 / 5973` | `26.6% / 13.7% / 22.40%` |
+| `cows-es-800` | `153 / 283 / 834` | `35.1% / 15.5% / 28.01%` | `155 / 281 / 832` | `35.6% / 15.7% / 28.38%` |
+| `fm-dev-500` | `188 / 228 / 804` | `45.2% / 19.0% / 35.39%` | `174 / 216 / 818` | `44.6% / 17.5% / 34.09%` |
+| `fm-test-all-lt` | `848 / 1272 / 3599` | `40.0% / 19.1% / 32.80%` | `776 / 1250 / 3671` | `38.3% / 17.4% / 30.91%` |
+| `jfleg-dev` | `270 / 488 / 1760` | `35.6% / 13.3% / 26.67%` | `271 / 484 / 1759` | `35.9% / 13.3% / 26.83%` |
+| `jfleg-test` | `316 / 426 / 1440` | `42.6% / 18.0% / 33.45%` | `312 / 430 / 1444` | `42.0% / 17.8% / 33.02%` |
+| `en-spell-500` | `275 / 162 / 225` | `62.9% / 55.0% / 61.17%` | `250 / 187 / 250` | `57.2% / 50.0% / 55.60%` |
 
-### Latest Historical Oracle Checks (Not Re-run on `b5b04ba`)
+### Latest Historical Oracle Checks (`de-es-en-v58` @ `392b51f`, 13/13 passed)
 
-- **`de_native` / `es_native` (last recorded on `de-es-en-v52` / `v49`):**
+- **`de_native` / `es_native`:**
   - `de_native`: `5908 / 6708` (`88.1%`), FP `43 / 3516` (`1.2%`)
   - `es_native`: `2312 / 2927` (`79.0%`), FP `36 / 3472` (`1.0%`)
-- **L3 confusion oracles (last recorded on `de-es-en-v49`):**
+- **L3 confusion oracles:**
   - `de_l3`: `2185 / 2920` (`74.8%`), `35` FP
   - `es_l3`: `73 / 79` (`92.4%`), `2` FP
 
