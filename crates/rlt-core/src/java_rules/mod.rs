@@ -2160,4 +2160,34 @@ mod tests {
             .collect();
         assert_eq!(hits, vec![(17, 22)]);
     }
+
+    #[test]
+    fn comma_whitespace_flags_spaces_around_single_quote() {
+        let jr = rules("en", &JavaRulesData::default());
+        let text = "twenty years ' time.";
+        let toks = vec![
+            sent_start(0),
+            tok("twenty", 0, &[], &[]),
+            tok("years", 7, &[], &[]),
+            tok("'", 13, &[], &[]),
+            tok("time", 15, &[], &[]),
+            tok(".", 19, &[], &[]),
+        ];
+        let diags = jr.diagnostics(text, &toks, None, None);
+        let hits: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == "COMMA_PARENTHESIS_WHITESPACE")
+            .map(|d| {
+                (
+                    d.span.start,
+                    d.span.end,
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(hits, vec![(12, 15, vec!["' ", " '"])]);
+    }
 }

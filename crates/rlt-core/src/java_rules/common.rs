@@ -711,7 +711,7 @@ fn check_comma_ws_pair(
     }
 
     if ws_between
-        && pt == "\""
+        && matches!(pt, "\"" | "'")
         && pi > 0
         && let Some(prev2) = sent.get(pi - 1)
         && !is_sent_start(prev2)
@@ -724,7 +724,7 @@ fn check_comma_ws_pair(
                 end: tok.span.start,
             },
             "no_space_around_quotes",
-            vec!["\" ".to_owned(), " \"".to_owned()],
+            vec![format!("{pt} "), format!(" {pt}")],
             out,
         );
     }
