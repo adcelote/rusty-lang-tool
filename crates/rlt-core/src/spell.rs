@@ -852,8 +852,11 @@ fn rank_and_take_suggestions<E: Engine>(
     } else {
         // When primary candidates all lack frequency (e.g. `Harmoniesierung` -> obscure
         // `Harmonieirrung` while `Harmonisierung` lives in `de_DE.dict`), prefer frequent
-        // dictionary fallback suggestions ahead of them.
-        if out.is_empty() && cap_fallback.is_none() {
+        // dictionary fallback suggestions ahead of them. Do not override valid word splits
+        // whose components merely fall below the split-frequency threshold (`eco certify`,
+        // `non fluoridated`, `orig only`) with edit-3 fallbacks.
+        let only_splits = !ranked.is_empty() && ranked.iter().all(|r| r.5.contains(' '));
+        if out.is_empty() && cap_fallback.is_none() && !only_splits {
             push_frequent_fallbacks(engine, word, &mut out, !ranked.is_empty());
         }
         ranked.sort_by(|a, b| {
@@ -2286,5 +2289,51 @@ mod tests {
             .map(|s| s.replacement)
             .collect();
         assert_eq!(upto[0], "up to", "got {upto:?}");
+    }
+
+    #[test]
+    fn pure_splits_not_overridden_by_fallback() {
+        struct SplitFallbackEngine;
+        impl Engine for SplitFallbackEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                unreachable!()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "eco" | "certify" | "orig" | "only")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn suggestion_frequency(&self, candidate: &str) -> i32 {
+                match candidate {
+                    "eco" => 7,
+                    "certify" | "orig" | "only" => 12,
+                    "original" => 18,
+                    _ => 0,
+                }
+            }
+            fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+                match word {
+                    "ecocertify" => vec!["certify".to_owned()],
+                    "origonly" => vec!["original".to_owned()],
+                    _ => Vec::new(),
+                }
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let alpha: Vec<char> = ASCII_ALPHABET.chars().collect();
+        let eco: Vec<String> = suggestions(&SplitFallbackEngine, "ecocertify", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(eco, vec!["eco certify"], "got {eco:?}");
+
+        let orig: Vec<String> = suggestions(&SplitFallbackEngine, "origonly", &alpha)
+            .into_iter()
+            .map(|s| s.replacement)
+            .collect();
+        assert_eq!(orig, vec!["orig only"], "got {orig:?}");
     }
 }
