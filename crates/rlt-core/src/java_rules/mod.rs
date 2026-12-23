@@ -137,6 +137,7 @@ impl JavaRules {
                 if let Some(data) = &self.en_avs_an {
                     en::a_vs_an(&ctx, data, &mut out);
                 }
+                en::contraction_spelling(&ctx, &mut out);
             }
             "es" => {
                 es::question_mark(&ctx, &mut out);
@@ -1648,5 +1649,47 @@ mod tests {
             })
             .collect();
         assert_eq!(summary, vec![("EN_A_VS_AN", "a", vec!["an"])]);
+    }
+
+    #[test]
+    fn en_v41_contraction_spelling() {
+        let jr = rules("en", &JavaRulesData::default());
+        let text = "Dont worry, I dont and shouldnt. They wont stop.";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[&str]| {
+            tokens.push(sent_start(at(items[0], cursor)));
+            for &s in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, &[], &[]));
+            }
+        };
+        push_sent(&["Dont", "worry", ",", "I", "dont", "and", "shouldnt", "."]);
+        push_sent(&["They", "wont", "stop", "."]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let summary: Vec<(&str, &str, Vec<&str>)> = diags
+            .iter()
+            .filter(|d| d.code == "EN_CONTRACTION_SPELLING")
+            .map(|d| {
+                (
+                    d.code.as_str(),
+                    &text[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("EN_CONTRACTION_SPELLING", "Dont", vec!["Don't"]),
+                ("EN_CONTRACTION_SPELLING", "dont", vec!["don't"]),
+                ("EN_CONTRACTION_SPELLING", "shouldnt", vec!["shouldn't"]),
+            ]
+        );
     }
 }

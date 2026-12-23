@@ -163,3 +163,63 @@ pub(crate) fn a_vs_an(ctx: &RuleCtx<'_>, data: &AvsAnData, out: &mut Vec<Diagnos
         }
     }
 }
+
+/// LT 6.8 `EN_CONTRACTION_SPELLING`: flags unambiguous English contractions written without an
+/// apostrophe (`dont` -> `don't`, `Dont` -> `Don't`, `shouldnt` -> `shouldn't`, `theyre` ->
+/// `they're`). Excludes words that are also valid English nouns/verbs (`cant`, `wont`, `its`,
+/// `were`, `well`, `hell`, `ill`, `shed`, `wed`).
+pub(crate) fn contraction_spelling(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
+    for range in ctx.sentences {
+        let sent = &ctx.tokens[range.clone()];
+        for tok in sent {
+            if is_sent_start(tok) || tok.immunized || is_all_uppercase(&tok.text) {
+                continue;
+            }
+            let lower: String = crate::fold_case(&tok.text).collect();
+            let repl = match lower.as_str() {
+                "dont" => "don't",
+                "doesnt" => "doesn't",
+                "didnt" => "didn't",
+                "isnt" => "isn't",
+                "arent" => "aren't",
+                "wasnt" => "wasn't",
+                "werent" => "weren't",
+                "havent" => "haven't",
+                "hasnt" => "hasn't",
+                "hadnt" => "hadn't",
+                "couldnt" => "couldn't",
+                "shouldnt" => "shouldn't",
+                "wouldnt" => "wouldn't",
+                "mustnt" => "mustn't",
+                "neednt" => "needn't",
+                "shant" => "shan't",
+                "aint" => "ain't",
+                "theyre" => "they're",
+                "youre" => "you're",
+                "youve" => "you've",
+                "theyve" => "they've",
+                "weve" => "we've",
+                "mightnt" => "mightn't",
+                "darent" => "daren't",
+                "oughtnt" => "oughtn't",
+                "yall" => "y'all",
+                "oclock" => "o'clock",
+                _ => continue,
+            };
+            let first_upper = tok.text.chars().next().is_some_and(char::is_uppercase);
+            let suggestion = if first_upper {
+                crate::string_tools::uppercase_first_char(repl)
+            } else {
+                repl.to_owned()
+            };
+            ctx.push(
+                out,
+                tok.span,
+                "EN_CONTRACTION_SPELLING",
+                "TYPOS",
+                format!("Possible spelling mistake. Did you mean \"{suggestion}\"?"),
+                vec![suggestion],
+            );
+        }
+    }
+}
