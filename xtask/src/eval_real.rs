@@ -75,6 +75,10 @@ pub struct Options {
     /// Skip running ported LT 6.8 Java rules (for BEFORE/AFTER ablations).
     #[arg(long)]
     pub no_java_rules: bool,
+    /// Drop diagnostics from `tags="picky"` rules (`priority < i32::MIN / 2`) for an
+    /// apples-to-apples comparison against LT 6.8's default level.
+    #[arg(long)]
+    pub exclude_picky: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,7 +281,7 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
     };
 
     let (checker, spell_loaded, confusion_loaded) = build_checker(cfg, opts)?;
-    let (rlt_outputs, latency) = measure_rlt(&checker, &items);
+    let (rlt_outputs, latency) = measure_rlt(&checker, &items, opts.exclude_picky);
 
     let report = compute_report(
         cfg,
@@ -443,6 +447,7 @@ fn run_or_load_lt(
 fn measure_rlt(
     checker: &Checker<ConfusionComposite>,
     items: &[CorpusItem],
+    exclude_picky: bool,
 ) -> (Vec<Vec<Diagnostic>>, LatencyStats) {
     let mut outputs = Vec::with_capacity(items.len());
     let mut lat_ms = Vec::with_capacity(items.len());
@@ -451,7 +456,10 @@ fn measure_rlt(
     for item in items {
         total_words += item.text.split_whitespace().count();
         let t0 = Instant::now();
-        let diags = checker.check(&item.text);
+        let mut diags = checker.check(&item.text);
+        if exclude_picky {
+            diags.retain(|d| d.priority >= i32::MIN / 2);
+        }
         lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         outputs.push(diags);
     }
