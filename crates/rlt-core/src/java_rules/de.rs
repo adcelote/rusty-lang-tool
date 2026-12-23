@@ -267,7 +267,7 @@ fn is_noun_token(tok: &Token) -> bool {
 fn is_pure_noun_token(tok: &Token) -> bool {
     is_noun_token(tok)
         && !tok.tags.iter().any(|t| {
-            (t.starts_with("VER:") && !t.starts_with("VER:IMP:"))
+            (t.starts_with("VER:") && !t.starts_with("VER:IMP:") && !t.ends_with(":NEB"))
                 || t.starts_with("ADJ:")
                 || t.starts_with("PRP:")
                 || t.starts_with("KON:")
@@ -827,6 +827,7 @@ pub(crate) fn agreement(ctx: &RuleCtx<'_>, _data: &DeRuleData, out: &mut Vec<Dia
             let advance = if !is_sent_start(&sent[i])
                 && !sent[i].immunized
                 && let Some(step) = check_contracted_prep_agreement(ctx, sent, i, out)
+                    .or_else(|| check_stv_det_agreement(ctx, sent, i, out))
             {
                 step
             } else {
@@ -1037,6 +1038,103 @@ fn check_contracted_prep_agreement(
             };
             ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
             return Some(3);
+        }
+    }
+    None
+}
+
+fn is_stv_only_det(tok: &Token) -> bool {
+    if tok.tags.is_empty() {
+        return false;
+    }
+    let all_pos_stv = tok
+        .tags
+        .iter()
+        .all(|t| t.starts_with("PRO:POS:") && t.ends_with(":STV"));
+    if all_pos_stv {
+        return true;
+    }
+    let all_ind_stv = tok
+        .tags
+        .iter()
+        .all(|t| t.starts_with("PRO:IND:") && t.ends_with(":STV"));
+    if all_ind_stv {
+        let lower: String = fold_case(&tok.text).collect();
+        return matches!(lower.as_str(), "einer" | "eines" | "keiner" | "keines");
+    }
+    false
+}
+
+fn check_stv_det_agreement(
+    ctx: &RuleCtx<'_>,
+    sent: &[Token],
+    i: usize,
+    out: &mut Vec<Diagnostic>,
+) -> Option<usize> {
+    const MSG: &str =
+        "Möglicherweise fehlende grammatische Übereinstimmung von Kasus, Numerus oder Genus.";
+    let det = &sent[i];
+    if !is_stv_only_det(det) {
+        return None;
+    }
+    let det_cats = agreement_categories(det, false, TokenRole::Det);
+    if det_cats.is_empty() {
+        return None;
+    }
+    let is_pos = det.tags.iter().all(|t| t.starts_with("PRO:POS:"));
+    let prev_tok = (i > 0).then(|| &sent[i - 1]);
+    let prev_allows_ind = prev_tok.is_some_and(|p| {
+        let pl: String = fold_case(&p.text).collect();
+        p.tags.iter().any(|t| t.starts_with("PRP:"))
+            || matches!(
+                pl.as_str(),
+                "nur" | "ist" | "war" | "wird" | "wurde" | "sei" | "bleibt" | "als" | "auch"
+            )
+    });
+
+    // Case 1: STV-only Det + Adj + Noun (e.g. `In eines fremde Land`)
+    if let (Some(adj), Some(noun)) = (sent.get(i + 1), sent.get(i + 2))
+        && !adj.immunized
+        && !noun.immunized
+        && is_adj_token(adj)
+        && is_pure_noun_token(noun)
+        && !is_agreement_exception(sent, i, i + 2)
+    {
+        let noun_cats = agreement_categories(noun, false, TokenRole::Noun);
+        if !noun_cats.is_empty() && cats_agree_pair(&det_cats, &noun_cats) {
+            let orig_prefix = format!("{} ", det.text);
+            let repls: Vec<String> =
+                suggest_det_adjs_for_noun(det, &[adj], noun, &noun_cats, prev_tok, ctx.synthesizer)
+                    .into_iter()
+                    .filter(|r| !r.starts_with(&orig_prefix))
+                    .collect();
+            let span = Span {
+                start: det.span.start,
+                end: noun.span.end,
+            };
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
+            return Some(3);
+        }
+    }
+
+    // Case 2: STV-only Det + Noun (e.g. `wurde ihrer Bruder`, `nur einer Teil`)
+    if (is_pos || prev_allows_ind)
+        && let Some(noun) = sent.get(i + 1)
+        && !noun.immunized
+        && is_pure_noun_token(noun)
+        && !is_agreement_exception(sent, i, i + 1)
+    {
+        let noun_cats = agreement_categories(noun, false, TokenRole::Noun);
+        if !noun_cats.is_empty() && (is_pos || cats_agree_pair(&det_cats, &noun_cats)) {
+            let empty = HashSet::new();
+            let repls =
+                suggest_det_noun_pairs(det, noun, &empty, &noun_cats, prev_tok, ctx.synthesizer);
+            let span = Span {
+                start: det.span.start,
+                end: noun.span.end,
+            };
+            ctx.push(out, span, "DE_AGREEMENT", "GRAMMAR", MSG, repls);
+            return Some(2);
         }
     }
     None
