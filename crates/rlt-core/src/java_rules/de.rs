@@ -407,6 +407,15 @@ fn is_agreement_exception(sent: &[Token], det_idx: usize, noun_idx: usize) -> bo
     {
         return true;
     }
+    if sent
+        .get(noun_idx + 1)
+        .is_some_and(|n| matches!(n.text.as_str(), "-" | "–"))
+        && sent
+            .get(noun_idx + 2)
+            .is_some_and(|c| matches!(c.text.as_str(), "und" | "oder" | "bzw." | "sowie"))
+    {
+        return true;
+    }
     if matches!(det_l.as_str(), "allen" | "allem" | "aller") && noun_text == "Grund" {
         return true;
     }
@@ -626,6 +635,27 @@ fn synth_det_forms(
         }
         if !forms.is_empty() {
             break;
+        }
+    }
+    if forms.is_empty() && det_prefix == "PRO:IND" {
+        let art_pat = format!("^ART:IND:{}:{}:{}$", nc.kasus, nc.numerus, nc.genus);
+        for lemma in &lemmas {
+            let synth_forms =
+                with_cached_regex(&art_pat, |re| synth.synthesize_matching(lemma, re))
+                    .unwrap_or_default();
+            for form in synth_forms {
+                let f = if det_is_upper {
+                    uppercase_first_char(&form)
+                } else {
+                    form
+                };
+                if !forms.contains(&f) {
+                    forms.push(f);
+                }
+            }
+            if !forms.is_empty() {
+                break;
+            }
         }
     }
     if forms.is_empty() && !det_prefix.starts_with("ART:") {
@@ -988,6 +1018,21 @@ fn suggest_contracted_prep_adj_noun(
                     (*form).to_owned()
                 };
                 let cand = format!("{f} {} {}", match_adj(nc), noun.text);
+                if !repls.contains(&cand) {
+                    repls.push(cand);
+                }
+            }
+        }
+    }
+    // 3. If the tagger pruned the matching case from a syncretic noun (e.g. `Im neue Jahr`
+    //    tagged `Jahr: SUB:AKK:SIN:NEU` without `DAT`), match by number and gender.
+    if repls.is_empty() {
+        for &pc in prep_cats {
+            if noun_cats
+                .iter()
+                .any(|nc| nc.numerus == pc.numerus && nc.genus == pc.genus)
+            {
+                let cand = format!("{} {} {}", prep.text, match_adj(pc), noun.text);
                 if !repls.contains(&cand) {
                     repls.push(cand);
                 }

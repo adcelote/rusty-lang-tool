@@ -1855,4 +1855,94 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn de_v47_agreement_suggestions_and_suspended_hyphen() {
+        struct MockSynth;
+        impl Synthesizer for MockSynth {
+            fn synthesize(&self, _lemma: &str, _tag: &str) -> Vec<String> {
+                Vec::new()
+            }
+            fn synthesize_matching(&self, lemma: &str, re: &regex::Regex) -> Vec<String> {
+                match lemma {
+                    "neu" if re.is_match("ADJ:DAT:SIN:NEU:GRU:DEF") => vec!["neuen".to_owned()],
+                    "fremd" if re.is_match("ADJ:AKK:SIN:NEU:GRU:IND") => {
+                        vec!["fremdes".to_owned()]
+                    }
+                    "ein" if re.is_match("ART:IND:AKK:SIN:NEU") => vec!["ein".to_owned()],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let synth: Arc<dyn Synthesizer> = Arc::new(MockSynth);
+        let jr = rules("de", &JavaRulesData::default());
+
+        // 1. Im neue Jahr (tagger dropped DAT from syncretic Jahr) -> Im neuen Jahr
+        let t1 = "Im neue Jahr.";
+        let toks1 = vec![
+            sent_start(0),
+            tok("Im", 0, &["PRP:LOK:DAT"], &[]),
+            tok("neue", 3, &["ADJ:AKK:SIN:NEU:GRU:DEF"], &["neu"]),
+            tok("Jahr", 8, &["SUB:AKK:SIN:NEU"], &["Jahr"]),
+            tok(".", 12, &[], &[]),
+        ];
+        let d1 = jr.diagnostics(t1, &toks1, None, Some(&synth));
+        let a1: Vec<_> = d1
+            .iter()
+            .filter(|d| d.code == "DE_AGREEMENT")
+            .map(|d| {
+                (
+                    &t1[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(a1, vec![("Im neue Jahr", vec!["Im neuen Jahr"])]);
+
+        // 2. Suspended hyphen: meine Verkauf - und IT-Kenntnisse -> skipped
+        let t2 = "meine Verkauf - und IT-Kenntnisse.";
+        let toks2 = vec![
+            sent_start(0),
+            tok("meine", 0, &["PRO:POS:AKK:PLU:MAS:BEG"], &["mein"]),
+            tok("Verkauf", 6, &["SUB:AKK:SIN:MAS"], &["Verkauf"]),
+            tok("-", 14, &[], &[]),
+            tok("und", 16, &["KON:NEB"], &[]),
+            tok("IT-Kenntnisse", 20, &["SUB:AKK:PLU:FEM"], &[]),
+            tok(".", 33, &[], &[]),
+        ];
+        let d2 = jr.diagnostics(t2, &toks2, None, Some(&synth));
+        assert!(
+            d2.iter().all(|d| d.code != "DE_AGREEMENT"),
+            "suspended hyphen must be skipped: {d2:?}"
+        );
+
+        // 3. STV-only eines fremde Land -> ein fremdes Land (ART:IND fallback)
+        let t3 = "In eines fremde Land.";
+        let toks3 = vec![
+            sent_start(0),
+            tok("In", 0, &["PRP:LOK:AKK"], &[]),
+            tok("eines", 3, &["PRO:IND:AKK:SIN:NEU:STV"], &["ein"]),
+            tok("fremde", 9, &["ADJ:AKK:SIN:NEU:GRU:DEF"], &["fremd"]),
+            tok("Land", 16, &["SUB:AKK:SIN:NEU"], &["Land"]),
+            tok(".", 20, &[], &[]),
+        ];
+        let d3 = jr.diagnostics(t3, &toks3, None, Some(&synth));
+        let a3: Vec<_> = d3
+            .iter()
+            .filter(|d| d.code == "DE_AGREEMENT")
+            .map(|d| {
+                (
+                    &t3[d.span.start..d.span.end],
+                    d.suggestions
+                        .iter()
+                        .map(|s| s.replacement.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(a3, vec![("eines fremde Land", vec!["ein fremdes Land"])]);
+    }
 }
