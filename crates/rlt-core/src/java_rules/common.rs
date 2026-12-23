@@ -879,7 +879,12 @@ fn check_paired_symbols(
                 let (open, close) = pairs[pidx];
                 if open == close {
                     // Self-closing symmetric quote (`"` or `'`).
-                    if let Some(pos) = stack.iter().rposition(|(_, p)| *p == pidx) {
+                    let ws_before_close = ctx.lang == "en"
+                        && has_ws_before(sent, i)
+                        && !sent[i - 1].text.chars().all(|c| c.is_ascii_punctuation());
+                    if !ws_before_close
+                        && let Some(pos) = stack.iter().rposition(|(_, p)| *p == pidx)
+                    {
                         stack.remove(pos);
                     } else {
                         stack.push((tok.span, pidx));

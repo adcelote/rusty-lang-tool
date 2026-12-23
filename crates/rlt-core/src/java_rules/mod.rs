@@ -1692,4 +1692,31 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn en_v42_unpaired_quotes_ws_before_close() {
+        let jr = rules("en", &JavaRulesData::default());
+        let text = "It called \" ballast water \". She said \"hello\".";
+        let mut cursor = 0usize;
+        let at = |needle: &str, from: usize| from + text[from..].find(needle).unwrap();
+        let mut tokens = Vec::new();
+        let mut push_sent = |items: &[&str]| {
+            tokens.push(sent_start(at(items[0], cursor)));
+            for &s in items {
+                let start = at(s, cursor);
+                cursor = start + s.len();
+                tokens.push(tok(s, start, &[], &[]));
+            }
+        };
+        push_sent(&["It", "called", "\"", "ballast", "water", "\"", "."]);
+        push_sent(&["She", "said", "\"", "hello", "\"", "."]);
+        let diags = jr.diagnostics(text, &tokens, None, None);
+        let spans: Vec<(usize, usize)> = diags
+            .iter()
+            .filter(|d| d.code == "EN_UNPAIRED_QUOTES")
+            .map(|d| (d.span.start, d.span.end))
+            .collect();
+        // Both quotes in `" ballast water "` are flagged; normal `"hello"` is clean.
+        assert_eq!(spans, vec![(10, 11), (26, 27)]);
+    }
 }
