@@ -889,7 +889,10 @@ fn check_paired_symbols(
                     // Self-closing symmetric quote (`"` or `'`).
                     let ws_before_close = ctx.lang == "en"
                         && has_ws_before(sent, i)
-                        && !sent[i - 1].text.chars().all(|c| c.is_ascii_punctuation());
+                        && !sent[i - 1].text.chars().all(|c| c.is_ascii_punctuation())
+                        && sent
+                            .get(i + 1)
+                            .is_some_and(|n| n.span.start == tok.span.end);
                     if !ws_before_close
                         && let Some(pos) = stack.iter().rposition(|(_, p)| *p == pidx)
                     {

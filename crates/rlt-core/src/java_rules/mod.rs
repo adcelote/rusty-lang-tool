@@ -1806,6 +1806,31 @@ mod tests {
             .collect();
         // Both quotes in `" ballast water "` are flagged; normal `"hello"` is clean.
         assert_eq!(spans, vec![(10, 11), (26, 27)]);
+
+        // Closing quote followed by whitespace (`'LAN-party ' with`) or EOF (`" money "`)
+        // pairs with its opener (matching LT 6.8 on jfleg-test-317 and jfleg-dev-383).
+        let check_clean = |s: &str, items: &[&str]| {
+            let mut cur = 0usize;
+            let mut ts = vec![sent_start(0)];
+            for &item in items {
+                let start = cur + s[cur..].find(item).unwrap();
+                cur = start + item.len();
+                ts.push(tok(item, start, &[], &[]));
+            }
+            let ds = jr.diagnostics(s, &ts, None, None);
+            assert!(
+                ds.iter().all(|d| d.code != "EN_UNPAIRED_QUOTES"),
+                "{s}: {ds:?}"
+            );
+        };
+        check_clean(
+            "A 'LAN-party ' with kids.",
+            &["A", "'", "LAN-party", "'", "with", "kids", "."],
+        );
+        check_clean(
+            "I listen \" money \"",
+            &["I", "listen", "\"", "money", "\""],
+        );
     }
 
     #[test]
