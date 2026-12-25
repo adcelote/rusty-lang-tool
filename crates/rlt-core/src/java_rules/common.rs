@@ -108,6 +108,48 @@ fn ends_with_abbrev_dot(lang: &str, sent: &[Token]) -> bool {
         if prev.chars().count() == 1 && prev.chars().all(char::is_alphabetic) {
             return true;
         }
+    } else if lang == "en" {
+        if matches!(
+            prev_l.as_str(),
+            "al" | "approx"
+                | "cf"
+                | "ch"
+                | "dept"
+                | "dr"
+                | "ed"
+                | "eds"
+                | "eq"
+                | "eqs"
+                | "etc"
+                | "fig"
+                | "figs"
+                | "inc"
+                | "jr"
+                | "mr"
+                | "mrs"
+                | "ms"
+                | "no"
+                | "nos"
+                | "p"
+                | "pp"
+                | "prof"
+                | "ref"
+                | "refs"
+                | "rev"
+                | "sec"
+                | "sect"
+                | "sr"
+                | "st"
+                | "tab"
+                | "vol"
+                | "vs"
+        ) {
+            return true;
+        }
+        // Single-letter dotted abbreviation (`e. g.`, `i.i.d.`, `r.h.s.`)
+        if prev.chars().count() == 1 && prev.chars().all(char::is_alphabetic) {
+            return true;
+        }
     } else if lang == "es"
         && matches!(
             prev_l.as_str(),
@@ -200,6 +242,12 @@ fn check_sentence_start_token(
         && word.chars().next().is_some_and(char::is_alphabetic)
         && !is_url_or_email(word)
         && !(word.chars().count() == 1 && matches!(next_text, Some("." | ")")))
+        && !(first_raw == "("
+            && next_text == Some(")")
+            && matches!(
+                word,
+                "ii" | "iii" | "iv" | "vi" | "vii" | "viii" | "ix" | "xi" | "xii"
+            ))
         && !(word == "i" && ctx.lang == "en" && matches!(next_text, Some("'" | "’")))
         && !(ctx.lang == "de" && is_german_sentence_start_exception(sent, idx))
         && !(ctx.lang == "es" && is_spanish_sentence_start_exception(sent, idx));
@@ -607,6 +655,11 @@ fn check_comma_ws_colon_semi(
     tok: &Token,
     out: &mut Vec<Diagnostic>,
 ) {
+    // LT 6.8 default mode does not emit COMMA_PARENTHESIS_WHITESPACE before `:` or `;`
+    // in en/de (es handles them via XML INCORRECT_SPACES).
+    if matches!(ctx.lang, "en" | "de" | "es") {
+        return;
+    }
     let t = tok.text.as_str();
     let pt = prev.text.as_str();
     let next_glued = sent.get(i + 1).is_some_and(|n| {
@@ -849,7 +902,7 @@ fn check_paired_symbols(
     ctx: &RuleCtx<'_>,
     code: &str,
     pairs: &[(&str, &str)],
-    skip_token: impl Fn(&[Token], usize, &str) -> bool,
+    skip_token: impl Fn(&[Token], usize, &str, bool) -> bool,
     out: &mut Vec<Diagnostic>,
 ) {
     let mut stack: Vec<(Span, usize)> = Vec::new(); // (span, pair_index)
@@ -860,7 +913,8 @@ fn check_paired_symbols(
                 continue;
             }
             let s = tok.text.as_str();
-            if skip_token(sent, i, s) {
+            let has_open_paren = stack.iter().any(|(_, p)| pairs[*p].0 == "(");
+            if skip_token(sent, i, s, has_open_paren) {
                 continue;
             }
             let close_open_asym = pairs.iter().enumerate().find_map(|(pidx, (open, close))| {
@@ -964,12 +1018,12 @@ pub(crate) fn unpaired_brackets(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                 ctx,
                 "ES_UNPAIRED_BRACKETS",
                 &pairs,
-                |sent, i, s| {
+                |sent, i, s, has_open_paren| {
                     // Skip list enumerations like `1)` / `a)` at sentence start or after space.
                     if s == ")"
                         && i > 0
                         && VALID_BEFORE_PAREN.is_match(&sent[i - 1].text)
-                        && !sent[..i].iter().any(|t| t.text == "(")
+                        && !has_open_paren
                     {
                         return true;
                     }
@@ -1015,11 +1069,8 @@ pub(crate) fn unpaired_brackets(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                 ctx,
                 "UNPAIRED_BRACKETS",
                 &pairs,
-                |sent, i, s| {
-                    s == ")"
-                        && i > 0
-                        && LIST_MARKER.is_match(&sent[i - 1].text)
-                        && !sent[..i].iter().any(|t| t.text == "(")
+                |sent, i, s, has_open_paren| {
+                    s == ")" && i > 0 && LIST_MARKER.is_match(&sent[i - 1].text) && !has_open_paren
                 },
                 out,
             );
@@ -1032,11 +1083,8 @@ pub(crate) fn unpaired_brackets(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                 ctx,
                 "EN_UNPAIRED_BRACKETS",
                 &pairs,
-                |sent, i, s| {
-                    s == ")"
-                        && i > 0
-                        && LIST_MARKER.is_match(&sent[i - 1].text)
-                        && !sent[..i].iter().any(|t| t.text == "(")
+                |sent, i, s, has_open_paren| {
+                    s == ")" && i > 0 && LIST_MARKER.is_match(&sent[i - 1].text) && !has_open_paren
                 },
                 out,
             );
@@ -1054,7 +1102,7 @@ pub(crate) fn unpaired_quotes(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                 ctx,
                 "EN_UNPAIRED_QUOTES",
                 &pairs,
-                |sent, i, s| {
+                |sent, i, s, _| {
                     if !matches!(s, "'" | "’") {
                         return false;
                     }
@@ -1112,7 +1160,7 @@ pub(crate) fn unpaired_quotes(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                 ctx,
                 "DE_UNPAIRED_QUOTES",
                 &pairs,
-                |sent, i, s| {
+                |sent, i, s, _| {
                     if matches!(s, "'" | "’") {
                         // Skip German elisions / apostrophes inside words (`geht's`, `Hans'`, `D'Artagnan`).
                         let tok = &sent[i];
