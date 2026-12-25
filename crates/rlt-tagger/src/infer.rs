@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use rten::Model;
+use rten::{Model, ModelOptions, NodeId};
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, Tensor};
 use serde::Deserialize;
@@ -67,21 +67,40 @@ const KEEP: WordPred = WordPred {
     error_prob: 0.0,
 };
 
+/// Cached ONNX graph I/O node ids resolved once at load time.
+#[derive(Debug, Clone, Copy)]
+struct GraphNodes {
+    input_ids: NodeId,
+    attention_mask: NodeId,
+    logits_labels: NodeId,
+    logits_d: NodeId,
+}
+
 /// An `rten`-backed GECToR tag predictor.
 pub struct RtenTagSource {
     model: Model,
     tokenizer: Tokenizer,
     meta: Meta,
+    nodes: Option<GraphNodes>,
 }
 
 impl RtenTagSource {
     /// Assemble from a loaded model, tokenizer, and the agreed indices.
     #[must_use]
     pub fn new(model: Model, tokenizer: Tokenizer, meta: Meta) -> Self {
+        let nodes = (|| {
+            Some(GraphNodes {
+                input_ids: model.node_id("input_ids").ok()?,
+                attention_mask: model.node_id("attention_mask").ok()?,
+                logits_labels: model.node_id("logits_labels").ok()?,
+                logits_d: model.node_id("logits_d").ok()?,
+            })
+        })();
         Self {
             model,
             tokenizer,
             meta,
+            nodes,
         }
     }
 
@@ -91,6 +110,12 @@ impl RtenTagSource {
         words: &[WordSpan],
         text: &str,
     ) -> Result<(Option<WordPred>, Vec<WordPred>), TaggerError> {
+        let nodes = self.nodes.ok_or_else(|| {
+            TaggerError::Backend(
+                "model missing required nodes (input_ids, attention_mask, logits_labels, logits_d)"
+                    .to_owned(),
+            )
+        })?;
         // Optionally prepend "$START" as word 0 (gotutiyan); Proofbird uses [CLS] directly.
         let extra = usize::from(self.meta.prepend_start);
         let mut input: Vec<&str> = Vec::with_capacity(words.len() + extra);
@@ -112,25 +137,12 @@ impl RtenTagSource {
         let input_ids = Tensor::from_data(&[1, n], ids);
         let attention_mask = Tensor::<i32>::full(&[1, n], 1);
         let inputs = vec![
-            (
-                self.model.node_id("input_ids").map_err(backend)?,
-                input_ids.view().into(),
-            ),
-            (
-                self.model.node_id("attention_mask").map_err(backend)?,
-                attention_mask.view().into(),
-            ),
+            (nodes.input_ids, input_ids.view().into()),
+            (nodes.attention_mask, attention_mask.view().into()),
         ];
         let [labels, dtags] = self
             .model
-            .run_n(
-                inputs,
-                [
-                    self.model.node_id("logits_labels").map_err(backend)?,
-                    self.model.node_id("logits_d").map_err(backend)?,
-                ],
-                None,
-            )
+            .run_n(inputs, [nodes.logits_labels, nodes.logits_d], None)
             .map_err(backend)?;
         let labels: NdTensor<f32, 3> = labels.try_into().map_err(backend)?;
         let dtags: NdTensor<f32, 3> = dtags.try_into().map_err(backend)?;
@@ -222,6 +234,12 @@ fn reduce_word(
     }
 }
 
+fn load_model(bytes: Vec<u8>) -> Result<Model, TaggerError> {
+    let mut opts = ModelOptions::with_all_ops();
+    opts.prepack_weights(true);
+    opts.load(bytes).map_err(backend)
+}
+
 impl Tagger<RtenTagSource> {
     /// Load the L4 artifact tuple from in-memory bytes — the wasm path (no filesystem). `verb_dict`
     /// may be empty (then `$TRANSFORM_VERB_*` tags are skipped).
@@ -235,7 +253,7 @@ impl Tagger<RtenTagSource> {
         meta_json: &[u8],
         verb_dict: &[u8],
     ) -> Result<Self, TaggerError> {
-        let model = Model::load(model).map_err(backend)?;
+        let model = load_model(model)?;
         let tokenizer = Tokenizer::from_bytes(tokenizer_json).map_err(backend)?;
         let labels: Vec<String> = serde_json::from_slice(labels_json)?;
         let meta: Meta = serde_json::from_slice(meta_json)?;
@@ -283,7 +301,7 @@ impl Tagger<RtenTagSource> {
 
         let (labels, meta, config) =
             parse_proofbird_config(&config_bytes, gector_meta_bytes.as_deref())?;
-        let model = Model::load(model_bytes).map_err(backend)?;
+        let model = load_model(model_bytes)?;
         let tokenizer = Tokenizer::from_bytes(&tokenizer_bytes).map_err(backend)?;
         let verb_dict = VerbDict::parse(&String::from_utf8_lossy(&verb_dict_bytes));
         Ok(Tagger::new(
