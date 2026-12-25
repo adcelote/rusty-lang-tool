@@ -241,6 +241,40 @@ impl LtSpelling {
         }
     }
 
+    /// Distinct dictionary entries matching `word` ignoring single-character case (e.g.
+    /// `Youtube` -> `YouTube`, `ipod` -> `iPod`).
+    #[must_use]
+    pub fn exact_case_variants(&self, word: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut collect = |dict: &rlt_morfologik::Dictionary| {
+            for cand in rlt_morfologik::speller::exact_case_variants(dict, word) {
+                if cand != word && !self.is_misspelled(&cand) && !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        };
+        match &self.checker {
+            Checker::English(e) => {
+                collect(e.binary_dict());
+                if let Some(plain) = e.plain_dict() {
+                    collect(plain);
+                }
+            }
+            Checker::German(g) => {
+                if let Some(freq) = g.freq_dict() {
+                    collect(freq);
+                }
+            }
+            Checker::Spanish(s) => {
+                collect(s.binary_dict());
+                if let Some(plain) = s.plain_dict() {
+                    collect(plain);
+                }
+            }
+        }
+        out
+    }
+
     /// Fallback suggestions from the language's binary Morfologik dictionary (using LT's
     /// `replacement-pairs`, `equivalent-chars`, and frequency classes) filtered through
     /// [`Self::is_misspelled`]. Intended for words where the primary edit-1/edit-2 search yields

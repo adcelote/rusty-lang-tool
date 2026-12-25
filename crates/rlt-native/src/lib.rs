@@ -474,6 +474,12 @@ impl Engine for NativeEngine {
             .map_or_else(Vec::new, |spelling| spelling.fallback_suggestions(word))
     }
 
+    fn exact_case_variants(&self, word: &str) -> Vec<String> {
+        self.spelling
+            .as_ref()
+            .map_or_else(Vec::new, |spelling| spelling.exact_case_variants(word))
+    }
+
     fn is_known_multiword(&self, phrase: &str) -> bool {
         self.spelling
             .as_ref()

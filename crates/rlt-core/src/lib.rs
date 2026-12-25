@@ -269,6 +269,12 @@ pub trait Engine {
         Vec::new()
     }
 
+    /// Distinct dictionary entries matching `word` ignoring single-character case (e.g.
+    /// `Youtube` -> `YouTube`, `ipod` -> `iPod`). Defaults to empty.
+    fn exact_case_variants(&self, _word: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Exact membership check against plain-text spelling/ignore lists for multi-word phrases
     /// (e.g. `spelling_global.txt` proper names like `"Google Maps"` or `"Britney Spears"`),
     /// bypassing single-token heuristics (`ignore_numbers`, `ignore_camel_case`,
@@ -453,6 +459,9 @@ impl<E: Engine, G: GrammarChecker> Engine for Composite<E, G> {
     fn fallback_suggestions(&self, word: &str) -> Vec<String> {
         self.engine.fallback_suggestions(word)
     }
+    fn exact_case_variants(&self, word: &str) -> Vec<String> {
+        self.engine.exact_case_variants(word)
+    }
     fn is_known_multiword(&self, phrase: &str) -> bool {
         self.engine.is_known_multiword(phrase)
     }
@@ -514,6 +523,9 @@ impl<B: Engine + GrammarChecker, G: GrammarChecker> Engine for WithGrammar<B, G>
     }
     fn fallback_suggestions(&self, word: &str) -> Vec<String> {
         self.inner.fallback_suggestions(word)
+    }
+    fn exact_case_variants(&self, word: &str) -> Vec<String> {
+        self.inner.exact_case_variants(word)
     }
     fn is_known_multiword(&self, phrase: &str) -> bool {
         self.inner.is_known_multiword(phrase)

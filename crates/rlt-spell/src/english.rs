@@ -120,6 +120,10 @@ impl English {
     pub(crate) fn binary_dict(&self) -> &Dictionary {
         &self.binary
     }
+
+    pub(crate) fn plain_dict(&self) -> Option<&Dictionary> {
+        self.plain.as_ref()
+    }
 }
 
 /// `MorfologikSpeller.isMisspelled` (lines 98-105).

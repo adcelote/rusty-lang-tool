@@ -1140,6 +1140,145 @@ fn apply_replacements(word: &[u16], pairs: &[(Vec<u16>, Vec<u16>)]) -> Vec<u16> 
     sb
 }
 
+/// Returns distinct dictionary entries matching `word` ignoring single-character ASCII/Unicode
+/// case (e.g. `Youtube` -> `YouTube`, `ipod` -> `iPod`),
+/// walking only matching case arcs in the FSA without allocating an edit-distance matrix.
+#[must_use]
+pub fn exact_case_variants(dictionary: &Dictionary, word: &str) -> Vec<String> {
+    if word.is_empty() || word.chars().count() > MAX_WORD_LENGTH {
+        return Vec::new();
+    }
+    let fsa = if dictionary.bytes[4] == CFSA2_VERSION {
+        let Ok(c) = Cfsa2::parse(&dictionary.bytes) else {
+            return Vec::new();
+        };
+        AnyFsa::Cfsa2(c)
+    } else {
+        let Ok(f) = Fsa5::parse(&dictionary.bytes) else {
+            return Vec::new();
+        };
+        AnyFsa::Fsa5(f)
+    };
+    let meta = &dictionary.meta;
+    let encode_char = |ch: char| -> Option<Vec<u8>> {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        match meta.encoding {
+            None => Some(s.as_bytes().to_vec()),
+            Some(enc) => {
+                let (bytes, _, had_errors) = enc.encode(s);
+                (!had_errors).then(|| bytes.into_owned())
+            }
+        }
+    };
+    let mut steps: Vec<Vec<(char, Vec<u8>)>> = Vec::with_capacity(word.chars().count());
+    for ch in word.chars() {
+        let mut opts = Vec::with_capacity(2);
+        let cu = u16::try_from(ch as u32).ok();
+        let mut pushed = false;
+        if let Some(u) = cu {
+            if let Some(lc) = char::from_u32(u32::from(simple_lower(u)))
+                && let Some(bytes) = encode_char(lc)
+            {
+                opts.push((lc, bytes));
+                pushed = true;
+            }
+            if let Some(uc) = char::from_u32(u32::from(simple_upper(u)))
+                && !opts.iter().any(|(existing, _)| *existing == uc)
+                && let Some(bytes) = encode_char(uc)
+            {
+                opts.push((uc, bytes));
+                pushed = true;
+            }
+        }
+        if !pushed && let Some(bytes) = encode_char(ch) {
+            opts.push((ch, bytes));
+        }
+        if opts.is_empty() {
+            return Vec::new();
+        }
+        steps.push(opts);
+    }
+    let sep = meta.separator;
+    let mut out = Vec::new();
+    let mut cur = String::with_capacity(word.len());
+    let mut visits = 0usize;
+    let root = fsa.root();
+    walk_case_variants(
+        &fsa,
+        root,
+        &steps,
+        0,
+        sep,
+        word,
+        &mut cur,
+        &mut out,
+        &mut visits,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_case_variants(
+    fsa: &AnyFsa<'_>,
+    node: usize,
+    steps: &[Vec<(char, Vec<u8>)>],
+    idx: usize,
+    sep: u8,
+    orig: &str,
+    cur: &mut String,
+    out: &mut Vec<String>,
+    visits: &mut usize,
+) {
+    const MAX_RESULTS: usize = 8;
+    const MAX_VISITS: usize = 256;
+    if out.len() >= MAX_RESULTS || *visits >= MAX_VISITS {
+        return;
+    }
+    *visits += 1;
+    let is_last_step = idx + 1 == steps.len();
+    for (ch, bytes) in &steps[idx] {
+        let mut cur_node = node;
+        let mut matched = true;
+        let mut last_arc = 0usize;
+        for (bi, &b) in bytes.iter().enumerate() {
+            let Some(arc) = find_arc(fsa, cur_node, b) else {
+                matched = false;
+                break;
+            };
+            last_arc = arc;
+            if bi + 1 < bytes.len() {
+                let Some(next) = fsa.target(arc) else {
+                    matched = false;
+                    break;
+                };
+                cur_node = next;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        cur.push(*ch);
+        if is_last_step {
+            let accepted = if fsa.is_final(last_arc) {
+                true
+            } else {
+                fsa.target(last_arc)
+                    .is_some_and(|next| find_arc(fsa, next, sep).is_some())
+            };
+            if accepted && cur.as_str() != orig && !out.contains(cur) {
+                out.push(cur.clone());
+            }
+        } else if let Some(next) = fsa.target(last_arc) {
+            walk_case_variants(fsa, next, steps, idx + 1, sep, orig, cur, out, visits);
+        }
+        cur.pop();
+        if out.len() >= MAX_RESULTS || *visits >= MAX_VISITS {
+            return;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CaseDirection {
     Lower,
