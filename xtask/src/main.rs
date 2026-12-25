@@ -212,6 +212,21 @@ enum Task {
         #[arg(long, default_value = "lt-ngrams")]
         source: String,
     },
+    /// Build a compact quantized bigram `spell-lm.rkyv` for contextual L1 spelling reranking.
+    BuildSpellLm {
+        /// Language ISO code (`en`, `de`, `es`, …).
+        #[arg(long, default_value = "en")]
+        lang: String,
+        /// Maximum number of top unigrams to keep in the vocabulary.
+        #[arg(long, default_value_t = 120_000)]
+        max_unigrams: usize,
+        /// Maximum number of top alphabetic bigrams to keep.
+        #[arg(long, default_value_t = 1_000_000)]
+        max_bigrams: usize,
+        /// Optional output path (defaults to `resources/<lang>/spell-lm.rkyv`).
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
     /// Package the WASM surface with wasm-pack (Node target).
     BuildWasm,
     /// Run the differential `<example>` oracle test suite.
@@ -365,6 +380,7 @@ enum Task {
     },
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     match Cli::parse().task {
         Task::FetchLt => fetch_lt(&lt_version()),
@@ -391,6 +407,12 @@ fn main() -> Result<()> {
         Task::FetchNgrams => fetch_ngrams(),
         Task::BuildConfusion { lang, .. } if lang == "en" => build_confusion_en(),
         Task::BuildConfusion { lang, source } => build_confusion(lang_cfg(&lang)?, &source),
+        Task::BuildSpellLm {
+            lang,
+            max_unigrams,
+            max_bigrams,
+            out,
+        } => build_spell_lm(lang_cfg(&lang)?, max_unigrams, max_bigrams, out.as_deref()),
         Task::BuildWasm => build_wasm(),
         Task::RunOracle => run(
             "cargo",
@@ -2509,6 +2531,132 @@ fn build_confusion_en() -> Result<()> {
     } else {
         run("cargo", &["run", "-p", "rlt-cli", "--", "build-confusion"])
     }
+}
+
+/// Build a compact quantized bigram `spell-lm.rkyv` for contextual L1 spelling reranking.
+#[allow(clippy::too_many_lines)]
+fn build_spell_lm(
+    cfg: &'static rlt_lang::LangConfig,
+    max_unigrams: usize,
+    max_bigrams: usize,
+    out_override: Option<&Path>,
+) -> Result<()> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
+    use std::io::{BufRead, BufReader};
+
+    let (uni_path, bi_path) = if cfg.code == "en" {
+        (
+            format!("{NGRAM_DIR}/count_1w.txt"),
+            format!("{NGRAM_DIR}/count_2w.txt"),
+        )
+    } else {
+        (
+            format!("resources/{}/ngrams/count_1w.txt", cfg.code),
+            format!("resources/{}/ngrams/count_2w.txt", cfg.code),
+        )
+    };
+    let out_path = out_override.map_or_else(
+        || std::path::PathBuf::from(format!("resources/{}/spell-lm.rkyv", cfg.code)),
+        Path::to_path_buf,
+    );
+
+    let mut uni_counts: HashMap<String, u64> = HashMap::new();
+    let uf = BufReader::new(
+        std::fs::File::open(&uni_path).with_context(|| format!("opening {uni_path}"))?,
+    );
+    for line in uf.lines() {
+        let line = line?;
+        let Some((word, cnt_str)) = line.split_once('\t') else {
+            continue;
+        };
+        if word.is_empty() || !word.chars().all(char::is_alphabetic) {
+            continue;
+        }
+        let Ok(cnt) = cnt_str.trim().parse::<u64>() else {
+            continue;
+        };
+        *uni_counts.entry(word.to_lowercase()).or_insert(0) += cnt;
+    }
+    let mut uni_vec: Vec<(String, u64)> = uni_counts.into_iter().collect();
+    uni_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    uni_vec.truncate(max_unigrams);
+
+    let mut vocab: Vec<String> = Vec::with_capacity(uni_vec.len());
+    let mut unigrams: Vec<u8> = Vec::with_capacity(uni_vec.len());
+    let mut word_to_id: HashMap<String, u32> = HashMap::with_capacity(uni_vec.len());
+    for (i, (w, c)) in uni_vec.into_iter().enumerate() {
+        let id = u32::try_from(i).context("vocab exceeds u32")?;
+        word_to_id.insert(w.clone(), id);
+        vocab.push(w);
+        unigrams.push(rlt_ir::quantize_ngram_count(c));
+    }
+
+    // Aggregate lowercase bigrams restricted to `word_to_id`, then keep top `max_bigrams`.
+    let mut bi_counts: HashMap<(u32, u32), u64> = HashMap::new();
+    let bf = BufReader::new(
+        std::fs::File::open(&bi_path).with_context(|| format!("opening {bi_path}"))?,
+    );
+    for line in bf.lines() {
+        let line = line?;
+        let Some((pair, cnt_str)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some((w1, w2)) = pair.split_once(' ') else {
+            continue;
+        };
+        if w2.contains(' ') {
+            continue;
+        }
+        let Some(&id1) = word_to_id.get(&w1.to_lowercase()) else {
+            continue;
+        };
+        let Some(&id2) = word_to_id.get(&w2.to_lowercase()) else {
+            continue;
+        };
+        let Ok(cnt) = cnt_str.trim().parse::<u64>() else {
+            continue;
+        };
+        *bi_counts.entry((id1, id2)).or_insert(0) += cnt;
+    }
+
+    let mut heap: BinaryHeap<Reverse<(u64, u32, u32)>> =
+        BinaryHeap::with_capacity(max_bigrams.min(bi_counts.len()) + 1);
+    for ((a, b), c) in bi_counts {
+        if max_bigrams == 0 {
+            break;
+        }
+        if heap.len() < max_bigrams {
+            heap.push(Reverse((c, a, b)));
+        } else if heap.peek().is_some_and(|top| c > top.0.0) {
+            heap.pop();
+            heap.push(Reverse((c, a, b)));
+        }
+    }
+    let mut bigrams: Vec<(u32, u32, u8)> = heap
+        .into_iter()
+        .map(|Reverse((c, a, b))| (a, b, rlt_ir::quantize_ngram_count(c)))
+        .collect();
+    bigrams.sort_unstable_by_key(|&(a, b, _)| (a, b));
+
+    let model = rlt_ir::SpellLmModel {
+        vocab,
+        unigrams,
+        bigrams,
+    };
+    let bytes = rlt_ir::serialize_spell_lm(&model)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&out_path, &bytes)?;
+    println!(
+        "wrote {} ({} KiB raw, {} vocab, {} bigrams)",
+        out_path.display(),
+        bytes.len() / 1024,
+        model.vocab.len(),
+        model.bigrams.len()
+    );
+    Ok(())
 }
 
 /// Build a language's L3 confusion model, dispatching by language. de/fr/es have LanguageTool's own

@@ -3369,6 +3369,7 @@ dependencies = [
  "rlt-morfologik",
  "rlt-native",
  "rlt-spell",
+ "rlt-tagger",
  "rusty-lang-tool",
  "serde",
  "serde_json",

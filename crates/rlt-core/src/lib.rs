@@ -30,7 +30,9 @@ pub mod overlap;
 mod regex_cache;
 mod rule_filters;
 mod spell;
+pub mod spell_lm;
 mod spelling_filters;
+pub use spell_lm::SpellLm;
 pub mod string_tools;
 mod suggestion_filter;
 mod synth;
@@ -310,6 +312,8 @@ pub struct Checker<B: Engine + GrammarChecker> {
     /// Priority of L1 spelling diagnostics during overlap resolution (`0` by default; callers
     /// pass [`rlt_lang::LangConfig::spell_priority`]).
     spell_priority: i32,
+    /// Optional contextual bigram reranker for L1 spelling candidates `(lm, alpha)`.
+    spell_lm: Option<(SpellLm, f32)>,
 }
 
 /// English default for the L1 spelling message when no language-specific one is supplied (the nlprule
@@ -325,6 +329,7 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             alphabet: spell::ASCII_ALPHABET,
             spell_message: DEFAULT_SPELL_MESSAGE,
             spell_priority: 0,
+            spell_lm: None,
         }
     }
 
@@ -336,6 +341,7 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             alphabet,
             spell_message,
             spell_priority: 0,
+            spell_lm: None,
         }
     }
 
@@ -343,6 +349,13 @@ impl<B: Engine + GrammarChecker> Checker<B> {
     #[must_use]
     pub fn with_spell_priority(mut self, priority: i32) -> Self {
         self.spell_priority = priority;
+        self
+    }
+
+    /// Attach a compact bigram language model to rerank L1 spelling candidates in context.
+    #[must_use]
+    pub fn with_spell_lm(mut self, lm: SpellLm, alpha: f32) -> Self {
+        self.spell_lm = (!lm.is_empty()).then_some((lm, alpha));
         self
     }
 
@@ -360,6 +373,9 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             self.spell_message,
             self.spell_priority,
         );
+        if let Some((lm, alpha)) = &self.spell_lm {
+            lm.rerank_diagnostics(text, &mut diagnostics, *alpha);
+        }
         diagnostics.extend(self.backend.grammar_diagnostics(text, &analysis));
         strip_noop_suggestions(text, &mut diagnostics);
         suppress_statistical_next_to_errors(text, &mut diagnostics);
