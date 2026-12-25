@@ -37,6 +37,8 @@ rkyv.workspace = true
 rlt-morfologik.workspace = true
 # build-spell: the spelling artifact, and the German synthesizer's verb forms it stores.
 rlt-spell.workspace = true
+# eval-real: optional L4 neural edit-tagger evaluation (gotutiyan or Proofbird ONNX bundles).
+rlt-tagger.workspace = true
 regex.workspace = true
 unicode-properties = "0.1.4"
 sha2 = "0.11.0"
