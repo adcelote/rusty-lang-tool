@@ -91,12 +91,24 @@ impl SpellLm {
                 .and_then(|w| self.vocab.get(&w.to_lowercase()).copied());
             let next_id = next_word(text, d.span.end)
                 .and_then(|w| self.vocab.get(&w.to_lowercase()).copied());
+            let orig = text.get(d.span.start..d.span.end).unwrap_or("");
+            let orig_fold = fold_diacritics_lower(orig);
+            let top1_fold = fold_diacritics_lower(&d.suggestions[0].replacement);
+            // When L1's top-1 only restores/adjusts diacritics on the exact same base word
+            // (e.g. `medicos` -> `médicos`, `nino` -> `niño`, `Turkin` -> `Türkin`), do not let
+            // bigram context replace it with a different stem (`medios`, `sino`, `Turin`).
+            let protect_diacritic = !orig.is_empty()
+                && top1_fold == orig_fold
+                && d.suggestions[0].replacement.to_lowercase() != orig.to_lowercase();
             let n = d.suggestions.len().min(MAX_RERANK_CANDS);
             let mut scored: Vec<(usize, f32)> = (0..n)
                 .map(|rank| {
                     let cand = &d.suggestions[rank].replacement;
                     #[allow(clippy::cast_precision_loss)]
                     let rank_pen = alpha * (rank as f32);
+                    if protect_diacritic && rank > 0 && fold_diacritics_lower(cand) != orig_fold {
+                        return (rank, f32::NEG_INFINITY);
+                    }
                     let sc = if cand.contains(' ') {
                         -rank_pen
                     } else {
@@ -119,6 +131,23 @@ impl SpellLm {
             d.suggestions = reordered;
         }
     }
+}
+
+fn fold_diacritics_lower(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ñ' => 'n',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -200,5 +229,48 @@ mod tests {
         lm.rerank_diagnostics(text, &mut diags, DEFAULT_ALPHA);
         assert_eq!(diags[0].suggestions[0].replacement, "man");
         assert_eq!(diags[0].suggestions[1].replacement, "Mann");
+    }
+
+    #[test]
+    fn protects_diacritic_only_top1_from_different_stem() {
+        let model = SpellLmModel {
+            vocab: vec![
+                "los".to_owned(),
+                "médicos".to_owned(),
+                "medios".to_owned(),
+                "dicen".to_owned(),
+            ],
+            unigrams: vec![
+                quantize_ngram_count(1_000_000),
+                quantize_ngram_count(50_000),
+                quantize_ngram_count(500_000),
+                quantize_ngram_count(200_000),
+            ],
+            bigrams: vec![
+                (0, 1, quantize_ngram_count(1_000)),   // los médicos (rare)
+                (0, 2, quantize_ngram_count(500_000)), // los medios (very common)
+                (2, 3, quantize_ngram_count(200_000)), // medios dicen
+            ],
+        };
+        let lm = SpellLm::new(model);
+        let text = "los medicos dicen.";
+        let mut diags = vec![Diagnostic {
+            span: Span { start: 4, end: 11 },
+            code: "SPELL".to_owned(),
+            message: String::new(),
+            suggestions: vec![
+                Suggestion {
+                    replacement: "médicos".to_owned(),
+                },
+                Suggestion {
+                    replacement: "medios".to_owned(),
+                },
+            ],
+            source: Source::Spelling,
+            priority: 0,
+        }];
+        lm.rerank_diagnostics(text, &mut diags, DEFAULT_ALPHA);
+        assert_eq!(diags[0].suggestions[0].replacement, "médicos");
+        assert_eq!(diags[0].suggestions[1].replacement, "medios");
     }
 }
