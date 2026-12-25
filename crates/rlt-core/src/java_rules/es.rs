@@ -14,9 +14,6 @@ fn has_token(sent: &[crate::Token], needle: &str) -> bool {
 pub(crate) fn question_mark(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
     for range in ctx.sentences {
         let sent = &ctx.tokens[range.clone()];
-        if sent.iter().any(|t| has_tag(t, "_english_ignore_")) {
-            continue;
-        }
         let has_q_end = has_token(sent, "?");
         let has_excl_end = has_token(sent, "!");
         if !has_q_end && !has_excl_end {
@@ -103,7 +100,11 @@ pub(crate) fn question_mark(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
         insert_idx = Some(idx);
         if let Some(i) = insert_idx {
             let tok = &sent[i];
-            if tok.immunized || tok.text == open_mark || tok.text == close_mark {
+            if tok.immunized
+                || has_tag(tok, "_english_ignore_")
+                || tok.text == open_mark
+                || tok.text == close_mark
+            {
                 continue;
             }
             ctx.push(
