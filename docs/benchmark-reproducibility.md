@@ -247,6 +247,47 @@ FP `43 / 3516` (`1.2%`); `es_native` `2312 / 2927` (`79.0%`), FP `36 / 3472` (`1
 
 ---
 
+## 7b. Enhanced / Hybrid Modes (`SpellLm` + Proofbird L4 via `rten`)
+
+In addition to the deterministic LT-6.8-parity baseline above, two optional, mobile-friendly
+layers can be benchmarked directly in pure Rust via `cargo xtask eval-real`:
+
+1. **`--spell-lm` (`spell-lm.rkyv`, quantized 1-byte bigram L1 reranker, PR #92):**
+   - Build per language: `cargo xtask build-spell-lm --lang <en|de|es> --max-unigrams 120000 --max-bigrams 1000000`
+   - Sizes: `en` **4.44 MB raw / 1.59 MB gz** (249.5k bigrams); `de` **14.03 MB raw / 4.41 MB gz** (1.0M bigrams); `es` **13.69 MB raw / 4.39 MB gz** (1.0M bigrams).
+2. **`--l4-dir` (`proofbird/gector-bert-{en,de,es}`, Apache-2.0 / CC BY 4.0, dynamically INT8-quantized, PR #89–#91):**
+   - Sizes: `en` **109.1 MB INT8 / 69.1 MB gz** (635 labels); `de` **111.7 MB INT8 / 72.7 MB gz** (1,913 labels); `es` **110.3 MB INT8 / 72.5 MB gz** (219 labels).
+   - Pure-Rust `rten` inference with `--l4-sequential` (L1+L2 runs first, then L4 runs on the corrected text).
+   - `--l4-max-iter 1` cuts `p95` latency by **19–32%** vs `max_iter=2` with negligible/zero F0.5 loss on DE/EN.
+
+### Measured F0.5 Comparison (Release Build, Same Single-Reference Suites)
+
+| Suite | LT 6.8 | RLT Base | `+ spell-lm` (`a=1.0`, no L4) | `+ spell-lm` + Proofbird L4 (`iter=2`) | `+ spell-lm` + L4 (`iter=1`) | Delta Best vs LT | Latency (`iter=1`, mean / p95) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `en-spell-500` | `55.60%` | `61.17%` | **`61.61%`** | `60.94%` | — | **`+6.01 pp`** (`+5.34` w/ L4) | `75.5 / 104.6 ms` (`iter=2`) |
+| `fm-test-all-lt` | `30.91%` | `32.79%` | **`33.83%`** (`33.87%` at `a=2.0`) | — | — | **`+2.96 pp`** (no L4) | `11.6 / 35.1 ms` (no L4) |
+| `fm-dev-500` | `34.09%` | `35.58%` | `36.14%` | `38.97%` (`222/242`) | **`39.0%`** (`222/241`) | **`+4.9 pp`** | `99.0 / 167.6 ms` |
+| `cows-es-800` | `28.38%` | `28.19%` | `28.56%` | **`32.08%`** (`187/295`) | `31.9%` (`186/295`) | **`+3.70 pp`** | `78.2 / 111.6 ms` |
+| `cows-es-full` | `22.40%` | `22.36%` | `22.36%` (`22.40%` at `a=2.0`) | — | — | `+0.00 pp` (no L4) | `6.1 / 21.6 ms` (no L4) |
+| `jfleg-test` | `33.02%` | `33.50%` | `34.10%` | `35.57%` (`362/471`) | **`35.6%`** (`362/470`) | **`+2.55 pp`** | `85.9 / 127.2 ms` |
+| `jfleg-dev` | `26.83%` | `26.63%` | `27.34%` | **`28.25%`** (`303/530`) | — | **`+1.42 pp`** | `95.1 / 171.1 ms` (`iter=2`) |
+
+> **Note on L3 `confusion.rkyv` (ablation):** Enabling the existing L3 `confusion.rkyv` hurt
+> single-ref GEC F0.5 on DE/EN (`-0.05` to `-0.60 pp`, `+2 TP` vs `+58 FP`) and produced 0 hits on
+> ES and `en-spell-500`. Keep `--no-confusion` for canonical baselines.
+
+Example command:
+
+```bash
+./target/release/xtask eval-real --lang de --input /tmp/fm/fm_dev_detok_500.jsonl \
+  --no-confusion --exclude-picky \
+  --spell-lm resources/de/spell-lm.rkyv --spell-lm-alpha 1.0 \
+  --l4-dir /tmp/proofbird/de --l4-sequential --l4-min-error-prob 0.0 --l4-max-iter 1 \
+  --out target/eval-real/v86-iter1/fm-dev
+```
+
+---
+
 ## 8. Validation Checklist for Follow-Up Changes
 
 Before claiming an improvement or opening a PR:
