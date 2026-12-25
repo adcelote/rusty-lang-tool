@@ -85,8 +85,12 @@ impl RtenTagSource {
         }
     }
 
-    /// Run the graph and reduce to per-word predictions; `Err` on any backend failure.
-    fn infer(&self, words: &[WordSpan], text: &str) -> Result<Vec<WordPred>, TaggerError> {
+    /// Run the graph and reduce to optional `[CLS]` start prediction + per-word predictions.
+    fn infer_with_start(
+        &self,
+        words: &[WordSpan],
+        text: &str,
+    ) -> Result<(Option<WordPred>, Vec<WordPred>), TaggerError> {
         // Optionally prepend "$START" as word 0 (gotutiyan); Proofbird uses [CLS] directly.
         let extra = usize::from(self.meta.prepend_start);
         let mut input: Vec<&str> = Vec::with_capacity(words.len() + extra);
@@ -131,6 +135,8 @@ impl RtenTagSource {
         let labels: NdTensor<f32, 3> = labels.try_into().map_err(backend)?;
         let dtags: NdTensor<f32, 3> = dtags.try_into().map_err(backend)?;
 
+        let start_pred = (!self.meta.prepend_start && n > 0)
+            .then(|| reduce_word(&labels, &dtags, 0, &self.meta));
         let mut preds = Vec::with_capacity(words.len());
         for i in 0..words.len() {
             // Model word index = i + 1 when $START is prepended as word 0, else i.
@@ -140,7 +146,11 @@ impl RtenTagSource {
                 None => preds.push(KEEP),
             }
         }
-        Ok(preds)
+        Ok((start_pred, preds))
+    }
+
+    fn infer(&self, words: &[WordSpan], text: &str) -> Result<Vec<WordPred>, TaggerError> {
+        Ok(self.infer_with_start(words, text)?.1)
     }
 }
 
@@ -149,6 +159,15 @@ impl TagSource for RtenTagSource {
         // Fail closed: an inference error yields no L4 suggestions rather than crashing the cascade.
         self.infer(words, text)
             .unwrap_or_else(|_| vec![KEEP; words.len()])
+    }
+
+    fn predict_with_start(
+        &self,
+        words: &[WordSpan],
+        text: &str,
+    ) -> (Option<WordPred>, Vec<WordPred>) {
+        self.infer_with_start(words, text)
+            .unwrap_or_else(|_| (None, vec![KEEP; words.len()]))
     }
 }
 

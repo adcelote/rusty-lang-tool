@@ -86,6 +86,16 @@ pub struct WordPred {
 pub trait TagSource {
     /// Predict an edit/keep/error signal for every word in `words` (drawn from `text`).
     fn predict(&self, words: &[WordSpan], text: &str) -> Vec<WordPred>;
+
+    /// Predict optional virtual start-token (`[CLS]`) prediction alongside per-word predictions
+    /// in a single forward pass.
+    fn predict_with_start(
+        &self,
+        words: &[WordSpan],
+        text: &str,
+    ) -> (Option<WordPred>, Vec<WordPred>) {
+        (None, self.predict(words, text))
+    }
 }
 
 /// The edit-tag vocabulary (index → tag string), e.g. loaded from the artifact's `labels.json`.
@@ -307,8 +317,8 @@ impl<S: TagSource> Tagger<S> {
 
         let mut tokens = original.clone();
         for _ in 0..self.config.max_iterations.max(1) {
-            let preds = self.predict_tokens(&tokens);
-            let next = self.apply_edits(&tokens, &preds);
+            let (start_pred, preds) = self.predict_tokens(&tokens);
+            let next = self.apply_edits(&tokens, start_pred, &preds);
             if next == tokens {
                 break; // converged — no more corrections
             }
@@ -326,9 +336,9 @@ impl<S: TagSource> Tagger<S> {
 
     /// Predict over the current token sequence by reconstructing a synthetic text + spans the
     /// backend can tokenize (tokens never contain whitespace, so the split round-trips).
-    fn predict_tokens(&self, tokens: &[String]) -> Vec<WordPred> {
+    fn predict_tokens(&self, tokens: &[String]) -> (Option<WordPred>, Vec<WordPred>) {
         if tokens.is_empty() {
-            return Vec::new();
+            return (None, Vec::new());
         }
         let mut text = String::new();
         let mut words = Vec::with_capacity(tokens.len());
@@ -343,20 +353,35 @@ impl<S: TagSource> Tagger<S> {
                 end: text.len(),
             });
         }
-        self.source.predict(&words, &text)
+        self.source.predict_with_start(&words, &text)
     }
 
     /// Apply one pass of edits to `tokens` (GECToR's `edit_src_by_tags`): gated per the config, with
     /// `$DELETE` dropping a token and append/replace/split producing one or more.
-    fn apply_edits(&self, tokens: &[String], preds: &[WordPred]) -> Vec<String> {
+    fn apply_edits(
+        &self,
+        tokens: &[String],
+        start_pred: Option<WordPred>,
+        preds: &[WordPred],
+    ) -> Vec<String> {
         // Sentence-level error gate: unless some token is confidently erroneous, change nothing.
-        if !preds
-            .iter()
-            .any(|p| p.error_prob >= self.config.min_error_probability)
+        let start_triggers =
+            start_pred.is_some_and(|p| p.error_prob >= self.config.min_error_probability);
+        if !start_triggers
+            && !preds
+                .iter()
+                .any(|p| p.error_prob >= self.config.min_error_probability)
         {
             return tokens.to_vec();
         }
         let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+        if let Some(sp) = start_pred {
+            let keep = sp.edit_prob <= sp.keep_prob + self.config.keep_confidence
+                || sp.edit_prob < self.config.min_error_probability;
+            if !keep && let Edit::Append(t) = self.labels.edit(sp.edit_label) {
+                out.extend(t.split_whitespace().map(str::to_owned));
+            }
+        }
         for (tok, pred) in tokens.iter().zip(preds) {
             // Keep unless the edit beats $KEEP by the margin AND clears the token confidence floor.
             let keep = pred.edit_prob <= pred.keep_prob + self.config.keep_confidence
@@ -1009,5 +1034,55 @@ mod tests {
         assert_eq!(diags[0].priority, -10);
         assert_eq!(&text[diags[1].span.start..diags[1].span.end], "und");
         assert_eq!(diags[1].suggestions[0].replacement, "und,");
+    }
+
+    struct StartAppendSource {
+        start: WordPred,
+        called: Cell<bool>,
+    }
+    impl TagSource for StartAppendSource {
+        fn predict(&self, words: &[WordSpan], _text: &str) -> Vec<WordPred> {
+            vec![KEEP; words.len()]
+        }
+        fn predict_with_start(
+            &self,
+            words: &[WordSpan],
+            _text: &str,
+        ) -> (Option<WordPred>, Vec<WordPred>) {
+            let sp = if self.called.replace(true) {
+                None
+            } else {
+                Some(self.start)
+            };
+            (sp, vec![KEEP; words.len()])
+        }
+    }
+
+    #[test]
+    fn start_token_append_emits_leading_inverted_question_mark() {
+        let labels = Labels::new(vec!["$KEEP".to_owned(), "$APPEND_¿".to_owned()]);
+        let tagger = Tagger::new(
+            StartAppendSource {
+                start: WordPred {
+                    edit_label: 1,
+                    edit_prob: 0.95,
+                    keep_prob: 0.05,
+                    error_prob: 0.95,
+                },
+                called: Cell::new(false),
+            },
+            labels,
+            TaggerConfig {
+                keep_confidence: 0.0,
+                min_error_probability: 0.5,
+                max_iterations: 2,
+            },
+        )
+        .with_punctuation_split(true);
+        let text = "Cómo estás?";
+        let diags = tagger.grammar_diagnostics(text, &Analysis::default());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(&text[diags[0].span.start..diags[0].span.end], "Cómo");
+        assert_eq!(diags[0].suggestions[0].replacement, "¿Cómo");
     }
 }
