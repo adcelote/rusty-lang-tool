@@ -397,6 +397,40 @@ mod tests {
             .find(|d| d.code == "ES_QUESTION_MARK")
             .expect("expected ES_QUESTION_MARK on CC+PT");
         assert_eq!(q_cc_pt.suggestions[0].replacement, "¿y");
+
+        // `_english_ignore_` on a later token does not suppress ES_QUESTION_MARK;
+        // only `_english_ignore_` on the insertion token itself suppresses it.
+        let eng_mid_text = "Como se dice \"famous\"?";
+        let eng_mid_tokens = vec![
+            sent_start(0),
+            tok("Como", 0, &["PT0CS000"], &["como"]),
+            tok("se", 5, &["P0000000"], &["se"]),
+            tok("dice", 8, &["VMIP3S0"], &["decir"]),
+            tok("\"", 13, &["Fe"], &["\""]),
+            tok("famous", 14, &["_english_ignore_"], &["famous"]),
+            tok("\"", 20, &["Fe"], &["\""]),
+            tok("?", 21, &["Fit"], &["?"]),
+        ];
+        let eng_mid_diags = jr.diagnostics(eng_mid_text, &eng_mid_tokens, None, None);
+        assert_eq!(
+            eng_mid_diags
+                .iter()
+                .find(|d| d.code == "ES_QUESTION_MARK")
+                .map(|d| d.suggestions[0].replacement.as_str()),
+            Some("¿Como")
+        );
+
+        let eng_start_text = "What?";
+        let eng_start_tokens = vec![
+            sent_start(0),
+            tok("What", 0, &["_english_ignore_"], &["what"]),
+            tok("?", 4, &["Fit"], &["?"]),
+        ];
+        let eng_start_diags = jr.diagnostics(eng_start_text, &eng_start_tokens, None, None);
+        assert!(
+            eng_start_diags.iter().all(|d| d.code != "ES_QUESTION_MARK"),
+            "{eng_start_diags:?}"
+        );
     }
 
     #[test]
