@@ -106,6 +106,12 @@ pub struct Options {
     /// Run L4 alone (no L1/L2/L3) for standalone ablations.
     #[arg(long)]
     pub l4_only: bool,
+    /// Optional compact bigram `spell-lm.rkyv` path for contextual L1 spelling reranking.
+    #[arg(long)]
+    pub spell_lm: Option<PathBuf>,
+    /// Rank-decay weight for `--spell-lm` (default `1.0`).
+    #[arg(long, default_value_t = rlt_core::spell_lm::DEFAULT_ALPHA)]
+    pub spell_lm_alpha: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,13 +477,27 @@ fn build_composite(
     ))
 }
 
+fn load_spell_lm(opts: &Options) -> Result<Option<(rlt_core::SpellLm, f32)>> {
+    let Some(path) = &opts.spell_lm else {
+        return Ok(None);
+    };
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading spell LM {}", path.display()))?;
+    let lm = rlt_core::SpellLm::from_rkyv_bytes(&bytes)
+        .map_err(|e| anyhow::anyhow!("loading {}: {e}", path.display()))?;
+    Ok(Some((lm, opts.spell_lm_alpha)))
+}
+
 fn build_checker(
     cfg: &'static LangConfig,
     opts: &Options,
 ) -> Result<(Checker<ConfusionComposite>, bool, bool)> {
     let (comp, spell_loaded, confusion_loaded) = build_composite(cfg, opts)?;
-    let checker = Checker::with_spell(comp, cfg.spell.alphabet, cfg.spell.message)
+    let mut checker = Checker::with_spell(comp, cfg.spell.alphabet, cfg.spell.message)
         .with_spell_priority(cfg.spell_priority());
+    if let Some((lm, alpha)) = load_spell_lm(opts)? {
+        checker = checker.with_spell_lm(lm, alpha);
+    }
     Ok((checker, spell_loaded, confusion_loaded))
 }
 
@@ -487,12 +507,15 @@ fn build_checker_with_l4(
     tagger: Tagger<RtenTagSource>,
 ) -> Result<(Checker<L4Composite>, bool, bool)> {
     let (comp, spell_loaded, confusion_loaded) = build_composite(cfg, opts)?;
-    let checker = Checker::with_spell(
+    let mut checker = Checker::with_spell(
         WithGrammar::new(comp, tagger),
         cfg.spell.alphabet,
         cfg.spell.message,
     )
     .with_spell_priority(cfg.spell_priority());
+    if let Some((lm, alpha)) = load_spell_lm(opts)? {
+        checker = checker.with_spell_lm(lm, alpha);
+    }
     Ok((checker, spell_loaded, confusion_loaded))
 }
 

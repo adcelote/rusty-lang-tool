@@ -360,6 +360,46 @@ pub struct ConfusionPair {
     pub symmetric: bool,
 }
 
+/// Compact contextual bigram language model for reranking L1 spelling suggestions.
+/// Log-counts are quantized to `u8` via `round(10.0 * ln(1 + count)).min(255)`.
+#[derive(Debug, Clone, Default, Archive, Serialize, Deserialize)]
+pub struct SpellLmModel {
+    /// Lower-cased vocabulary ordered by descending unigram/reference frequency.
+    pub vocab: Vec<String>,
+    /// Quantized unigram log-score `round(10 * ln(1 + count)).min(255)`, parallel to `vocab`.
+    pub unigrams: Vec<u8>,
+    /// Packed `(prev_idx, next_idx, log_score)`, sorted by `(prev_idx, next_idx)`.
+    pub bigrams: Vec<(u32, u32, u8)>,
+}
+
+/// Quantize a raw n-gram count into a 1-byte log-score (`10 * ln(1 + count)`).
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub fn quantize_ngram_count(count: u64) -> u8 {
+    let q = (10.0 * (count as f64).ln_1p()).round();
+    q.clamp(0.0, 255.0) as u8
+}
+
+/// Serialize a [`SpellLmModel`] to `rkyv` bytes.
+///
+/// # Errors
+/// Returns an `rkyv` serialization error if encoding fails.
+pub fn serialize_spell_lm(model: &SpellLmModel) -> Result<Vec<u8>, rkyv::rancor::Error> {
+    rkyv::to_bytes::<rkyv::rancor::Error>(model).map(rkyv::util::AlignedVec::into_vec)
+}
+
+/// Deserialize a [`SpellLmModel`] from `rkyv` bytes.
+///
+/// # Errors
+/// Returns an error if `bytes` is not a valid archived [`SpellLmModel`].
+pub fn deserialize_spell_lm(bytes: &[u8]) -> Result<SpellLmModel, rkyv::rancor::Error> {
+    rkyv::from_bytes::<SpellLmModel, rkyv::rancor::Error>(bytes)
+}
+
 // ── L3 confusion artifact codec ──────────────────────────────────────────────────────────────
 //
 // The confusion model is dominated by `bigrams` (≈170k `(u32,u32,u32)` triples for en); stored as
