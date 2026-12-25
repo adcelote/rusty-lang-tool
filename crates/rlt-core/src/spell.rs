@@ -723,6 +723,24 @@ fn collect_exact_fallbacks<E: Engine>(
         }
     }
 
+    if word_char_len >= 3 {
+        // Only promote exact mixed-case dictionary forms (e.g. `YouTube`, `iPod`), skipping
+        // all-uppercase acronyms which frequently collide with ordinary typos (`staps` -> `STAPS`,
+        // `Lsat` -> `LSAT`).
+        for v in engine.exact_case_variants(word) {
+            let v_all_upper = v.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+            let v_all_lower = v.chars().all(|c| !c.is_alphabetic() || c.is_lowercase());
+            let v_is_title = {
+                let mut cs = v.chars();
+                cs.next().is_some_and(char::is_uppercase)
+                    && cs.all(|c| !c.is_alphabetic() || c.is_lowercase())
+            };
+            if !v_all_upper && !v_all_lower && !v_is_title {
+                push_spelled(out, engine, word, &v);
+            }
+        }
+    }
+
     if lower.contains('ß') || lower.contains("ss") {
         let mut buf = String::with_capacity(lower.len() + 1);
         for (idx, _) in lower.match_indices('ß') {
@@ -2508,5 +2526,49 @@ mod tests {
         assert_eq!(top("sintío")[0], "sintió");
         assert_eq!(top("Adémas")[0], "Además");
         assert_eq!(top("murío")[0], "murió");
+    }
+
+    #[test]
+    fn exact_case_variants_prefers_mixed_case_not_acronyms() {
+        struct CaseVariantEngine;
+        impl Engine for CaseVariantEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                unreachable!()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "steps" | "Last" | "YouTube" | "iPod")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word) || matches!(word, "STAPS" | "LSAT")
+            }
+            fn suggestion_frequency(&self, candidate: &str) -> i32 {
+                match candidate {
+                    "steps" => 18,
+                    "Last" => 19,
+                    _ => 0,
+                }
+            }
+            fn exact_case_variants(&self, word: &str) -> Vec<String> {
+                match word {
+                    "Youtube" | "youtube" => vec!["YouTube".to_owned()],
+                    "ipod" => vec!["iPod".to_owned()],
+                    "staps" => vec!["STAPS".to_owned()],
+                    "Lsat" => vec!["LSAT".to_owned()],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let alpha: Vec<char> = ASCII_ALPHABET.chars().collect();
+        let top = |w: &str| {
+            suggestions(&CaseVariantEngine, w, &alpha)
+                .into_iter()
+                .map(|s| s.replacement)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(top("Youtube")[0], "YouTube");
+        assert_eq!(top("youtube")[0], "YouTube");
+        assert_eq!(top("ipod")[0], "iPod");
+        assert_eq!(top("staps")[0], "steps");
+        assert_eq!(top("Lsat")[0], "Last");
     }
 }

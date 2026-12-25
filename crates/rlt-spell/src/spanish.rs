@@ -102,6 +102,10 @@ impl Spanish {
     pub(crate) fn binary_dict(&self) -> &Dictionary {
         &self.binary
     }
+
+    pub(crate) fn plain_dict(&self) -> Option<&Dictionary> {
+        self.plain.as_ref()
+    }
 }
 
 fn speller_is_misspelled(dict: &Dictionary, word: &str) -> bool {
