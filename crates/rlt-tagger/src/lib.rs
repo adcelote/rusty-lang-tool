@@ -382,7 +382,7 @@ impl<S: TagSource> Tagger<S> {
                 out.extend(t.split_whitespace().map(str::to_owned));
             }
         }
-        for (tok, pred) in tokens.iter().zip(preds) {
+        for (i, (tok, pred)) in tokens.iter().zip(preds).enumerate() {
             // Keep unless the edit beats $KEEP by the margin AND clears the token confidence floor.
             let keep = pred.edit_prob <= pred.keep_prob + self.config.keep_confidence
                 || pred.edit_prob < self.config.min_error_probability;
@@ -391,7 +391,11 @@ impl<S: TagSource> Tagger<S> {
                 continue;
             }
             match self.labels.edit(pred.edit_label) {
-                Edit::Delete => {}
+                Edit::Delete => {
+                    if should_protect_from_delete(tokens, i) {
+                        out.push(tok.clone());
+                    }
+                }
                 Edit::Append(t) => {
                     out.push(tok.clone());
                     out.extend(t.split_whitespace().map(str::to_owned));
@@ -745,6 +749,108 @@ pub fn split_words_punct(text: &str) -> Vec<WordSpan> {
     out
 }
 
+/// Guard against spurious `$DELETE` edits on numeric tokens (measurements, years, equation
+/// indices) and non-doubled EN/DE/ES cardinal number words. Mirrors the language-agnostic
+/// `keep_numbers` / `keep_repeated_numbers` guards from Proofbird (Apache-2.0 / CC BY 4.0).
+fn should_protect_from_delete(tokens: &[String], idx: usize) -> bool {
+    let tok = tokens[idx].as_str();
+    if tok.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let lower = tok.to_lowercase();
+    if !is_cardinal_number_word(&lower) {
+        return false;
+    }
+    let dup_prev = idx > 0 && tokens[idx - 1].eq_ignore_ascii_case(tok);
+    let dup_next = tokens
+        .get(idx + 1)
+        .is_some_and(|n| n.eq_ignore_ascii_case(tok));
+    !(dup_prev || dup_next)
+}
+
+fn is_cardinal_number_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        // English
+        "two"
+            | "three"
+            | "four"
+            | "five"
+            | "six"
+            | "seven"
+            | "eight"
+            | "nine"
+            | "ten"
+            | "eleven"
+            | "twelve"
+            | "twenty"
+            | "thirty"
+            | "forty"
+            | "fifty"
+            | "sixty"
+            | "seventy"
+            | "eighty"
+            | "ninety"
+            | "hundred"
+            | "thousand"
+            | "million"
+            | "millions"
+            | "billion"
+            | "billions"
+            // German
+            | "zwei"
+            | "drei"
+            | "vier"
+            | "fünf"
+            | "sechs"
+            | "sieben"
+            | "acht"
+            | "neun"
+            | "zehn"
+            | "elf"
+            | "zwölf"
+            | "zwanzig"
+            | "dreißig"
+            | "vierzig"
+            | "fünfzig"
+            | "sechzig"
+            | "siebzig"
+            | "achtzig"
+            | "neunzig"
+            | "hundert"
+            | "tausend"
+            | "millionen"
+            | "milliarde"
+            | "milliarden"
+            // Spanish
+            | "dos"
+            | "tres"
+            | "cuatro"
+            | "cinco"
+            | "seis"
+            | "siete"
+            | "ocho"
+            | "nueve"
+            | "diez"
+            | "once"
+            | "doce"
+            | "veinte"
+            | "treinta"
+            | "cuarenta"
+            | "cincuenta"
+            | "sesenta"
+            | "setenta"
+            | "ochenta"
+            | "noventa"
+            | "cien"
+            | "ciento"
+            | "cientos"
+            | "mil"
+            | "millón"
+            | "millones"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -1084,5 +1190,23 @@ mod tests {
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(&text[diags[0].span.start..diags[0].span.end], "Cómo");
         assert_eq!(diags[0].suggestions[0].replacement, "¿Cómo");
+    }
+
+    #[test]
+    fn delete_guard_protects_digits_and_non_doubled_number_words() {
+        let mk = |ss: &[&str]| ss.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+        assert!(should_protect_from_delete(&mk(&["in", "2024", "was"]), 1));
+        assert!(should_protect_from_delete(&mk(&["118", "118"]), 1));
+        assert!(should_protect_from_delete(
+            &mk(&["son", "nueve", "días"]),
+            1
+        ));
+        assert!(should_protect_from_delete(
+            &mk(&["mit", "drei", "Daten"]),
+            1
+        ));
+        assert!(should_protect_from_delete(&mk(&["has", "two", "cats"]), 1));
+        assert!(!should_protect_from_delete(&mk(&["has", "two", "two"]), 1));
+        assert!(!should_protect_from_delete(&mk(&["is", "very", "good"]), 1));
     }
 }
