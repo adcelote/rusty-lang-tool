@@ -908,35 +908,7 @@ fn rank_and_take_suggestions<E: Engine>(
     }
 
     if let Some(cap) = cap_fallback {
-        let cap_freq = if has_freq {
-            engine.suggestion_frequency(&cap)
-        } else {
-            i32::MAX
-        };
-        // Let strictly more frequent same-case diacritic fixes (e.g. `nino` -> `niño`,
-        // `alla` -> `allá`) beat a rare capitalized proper noun (`Nino`, `Alla`), while
-        // keeping genuine lowercase-noun casing fixes (`haus` -> `Haus`) at rank 1.
-        for (tier, case_mismatch, freq, _, _, cand) in &ranked {
-            if out.len() >= MAX_SUGGESTIONS {
-                break;
-            }
-            if has_freq && *tier == 0 && *case_mismatch == 0 && *freq > cap_freq {
-                if !out.contains(cand) {
-                    out.push(cand.clone());
-                }
-            } else {
-                break;
-            }
-        }
-        if out.len() < MAX_SUGGESTIONS && !out.contains(&cap) {
-            out.push(cap);
-        }
-        if let Some(upper) = upper_fallback
-            && out.len() < MAX_SUGGESTIONS
-            && !out.contains(&upper)
-        {
-            out.push(upper);
-        }
+        push_cap_and_upper_fallbacks(engine, cap, upper_fallback, has_freq, &ranked, &mut out);
     }
 
     for (_, _, _, _, _, cand) in ranked {
@@ -951,6 +923,51 @@ fn rank_and_take_suggestions<E: Engine>(
         .take(MAX_SUGGESTIONS)
         .map(|replacement| Suggestion { replacement })
         .collect()
+}
+
+fn push_cap_and_upper_fallbacks<E: Engine>(
+    engine: &E,
+    cap: String,
+    upper_fallback: Option<String>,
+    has_freq: bool,
+    ranked: &[(u8, u8, i32, u8, usize, String)],
+    out: &mut Vec<String>,
+) {
+    let cap_freq = if has_freq {
+        engine.suggestion_frequency(&cap)
+    } else {
+        i32::MAX
+    };
+    // Let strictly more frequent same-case diacritic fixes (e.g. `nino` -> `niño`,
+    // `alla` -> `allá`) beat a rare capitalized proper noun (`Nino`, `Alla`), and let
+    // frequent same-case edit-1 fixes (e.g. `mus` -> `muss`, `wil` -> `will`) beat
+    // zero-frequency capitalized fallbacks (`Mus`, `Wil`), while keeping genuine
+    // lowercase-noun casing fixes (`haus` -> `Haus`) at rank 1.
+    for (tier, case_mismatch, freq, eff_cost, _, cand) in ranked {
+        if out.len() >= MAX_SUGGESTIONS {
+            break;
+        }
+        let beat_cap = has_freq
+            && *case_mismatch == 0
+            && ((*tier == 0 && *freq > cap_freq)
+                || (*tier == 1 && *eff_cost <= 2 && cap_freq == 0 && *freq >= 8));
+        if beat_cap {
+            if !out.contains(cand) {
+                out.push(cand.clone());
+            }
+        } else {
+            break;
+        }
+    }
+    if out.len() < MAX_SUGGESTIONS && !out.contains(&cap) {
+        out.push(cap);
+    }
+    if let Some(upper) = upper_fallback
+        && out.len() < MAX_SUGGESTIONS
+        && !out.contains(&upper)
+    {
+        out.push(upper);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2570,5 +2587,39 @@ mod tests {
         assert_eq!(top("ipod")[0], "iPod");
         assert_eq!(top("staps")[0], "steps");
         assert_eq!(top("Lsat")[0], "Last");
+    }
+
+    #[test]
+    fn freq_0_cap_fallback_yields_to_frequent_edit1() {
+        struct RareCapEngine;
+        impl Engine for RareCapEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                unreachable!()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "Wil" | "will" | "Mus" | "muss" | "Haus" | "raus")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn suggestion_frequency(&self, candidate: &str) -> i32 {
+                match candidate {
+                    "will" | "muss" => 22,
+                    "Haus" => 18,
+                    "raus" => 15,
+                    _ => 0,
+                }
+            }
+        }
+        let alpha: Vec<char> = ASCII_ALPHABET.chars().collect();
+        let top = |w: &str| {
+            suggestions(&RareCapEngine, w, &alpha)
+                .into_iter()
+                .map(|s| s.replacement)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(top("wil"), vec!["will", "Wil"]);
+        assert_eq!(top("mus"), vec!["muss", "Mus"]);
+        assert_eq!(top("haus")[0], "Haus");
     }
 }
