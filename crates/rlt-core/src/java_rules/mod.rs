@@ -2329,4 +2329,96 @@ mod tests {
             "{d3:?}"
         );
     }
+
+    #[test]
+    fn en_scientific_abbrevs_and_roman_list_skip_uppercase_start() {
+        let jr = rules("en", &JavaRulesData::default());
+        let text = "Term on the r.h.s. describes x.";
+        let toks = vec![
+            sent_start(0),
+            tok("Term", 0, &[], &[]),
+            tok("on", 5, &[], &[]),
+            tok("the", 8, &[], &[]),
+            tok("r", 12, &[], &[]),
+            tok(".", 13, &[], &[]),
+            tok("h", 14, &[], &[]),
+            tok(".", 15, &[], &[]),
+            tok("s", 16, &[], &[]),
+            tok(".", 17, &[], &[]),
+            sent_start(19),
+            tok("describes", 19, &[], &[]),
+            tok("x", 29, &[], &[]),
+            tok(".", 30, &[], &[]),
+        ];
+        let diags = jr.diagnostics(text, &toks, None, None);
+        assert!(
+            diags.iter().all(|d| d.code != "UPPERCASE_SENTENCE_START"),
+            "{diags:?}"
+        );
+
+        let text2 = "(iii) a toy model.";
+        let toks2 = vec![
+            sent_start(0),
+            tok("(", 0, &[], &[]),
+            tok("iii", 1, &[], &[]),
+            tok(")", 4, &[], &[]),
+            tok("a", 6, &[], &[]),
+            tok("toy", 8, &[], &[]),
+            tok("model", 12, &[], &[]),
+            tok(".", 17, &[], &[]),
+        ];
+        let diags2 = jr.diagnostics(text2, &toks2, None, None);
+        assert!(
+            diags2.iter().all(|d| d.code != "UPPERCASE_SENTENCE_START"),
+            "{diags2:?}"
+        );
+    }
+
+    #[test]
+    fn unpaired_brackets_closes_across_sentence_split_before_digit_paren() {
+        let jr = rules("en", &JavaRulesData::default());
+        let text = "Output (Sec. 1).";
+        let toks = vec![
+            sent_start(0),
+            tok("Output", 0, &[], &[]),
+            tok("(", 7, &[], &[]),
+            tok("Sec", 8, &[], &[]),
+            tok(".", 11, &[], &[]),
+            sent_start(13),
+            tok("1", 13, &[], &[]),
+            tok(")", 14, &[], &[]),
+            tok(".", 15, &[], &[]),
+        ];
+        let diags = jr.diagnostics(text, &toks, None, None);
+        assert!(
+            diags.iter().all(|d| d.code != "EN_UNPAIRED_BRACKETS"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn comma_whitespace_skips_colon_and_semicolon_in_en_de_es() {
+        for lang in ["en", "de", "es"] {
+            let jr = rules(lang, &JavaRulesData::default());
+            for text in ["Result : positive.", "First ; second."] {
+                let mut toks = vec![sent_start(0)];
+                let mut pos = 0;
+                for part in text.split(' ') {
+                    let clean = part.trim_end_matches('.');
+                    toks.push(tok(clean, pos, &[], &[]));
+                    if part.ends_with('.') {
+                        toks.push(tok(".", pos + clean.len(), &[], &[]));
+                    }
+                    pos += part.len() + 1;
+                }
+                let diags = jr.diagnostics(text, &toks, None, None);
+                assert!(
+                    diags
+                        .iter()
+                        .all(|d| d.code != "COMMA_PARENTHESIS_WHITESPACE"),
+                    "lang={lang} text={text:?} diags={diags:?}"
+                );
+            }
+        }
+    }
 }
