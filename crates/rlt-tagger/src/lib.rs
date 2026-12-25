@@ -253,6 +253,12 @@ impl<S: TagSource> Tagger<S> {
         }
     }
 
+    /// Return the active decoder config (e.g. bundle defaults loaded from `gector-meta.json`).
+    #[must_use]
+    pub const fn config(&self) -> TaggerConfig {
+        self.config
+    }
+
     /// Override the decoder thresholds/iteration limit.
     #[must_use]
     pub fn with_config(mut self, config: TaggerConfig) -> Self {

@@ -16,8 +16,12 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
-use rlt_core::{Checker, Composite, ConfusionChecker, Diagnostic, IrMatcher, Lexicon, Source};
+use rlt_core::{
+    Analysis, Checker, Composite, ConfusionChecker, Diagnostic, GrammarChecker, IrMatcher, Lexicon,
+    Source, WithGrammar,
+};
 use rlt_lang::LangConfig;
+use rlt_tagger::{RtenTagSource, Tagger};
 use serde::{Deserialize, Serialize};
 
 use crate::coverage;
@@ -79,6 +83,29 @@ pub struct Options {
     /// apples-to-apples comparison against LT 6.8's default level.
     #[arg(long)]
     pub exclude_picky: bool,
+    /// Optional L4 ONNX GECToR model directory (`gotutiyan` or Proofbird layout) to evaluate
+    /// via pure-Rust `rten`.
+    #[arg(long)]
+    pub l4_dir: Option<PathBuf>,
+    /// Override L4 `keep_confidence` (bonus added to `$KEEP`).
+    #[arg(long)]
+    pub l4_keep_confidence: Option<f32>,
+    /// Override L4 `min_error_probability` (sentence + token gate).
+    #[arg(long)]
+    pub l4_min_error_prob: Option<f32>,
+    /// Override L4 `max_iterations`.
+    #[arg(long)]
+    pub l4_max_iter: Option<usize>,
+    /// Diagnostic priority for `Source::Neural` matches (default `0`; negative lets L1/L2 win).
+    #[arg(long, default_value_t = 0)]
+    pub l4_priority: i32,
+    /// Run L4 sequentially on top of RLT's top-1 corrected text instead of stacking via
+    /// `WithGrammar` (so L1 spelling fixes are already applied before L4 tags grammar).
+    #[arg(long)]
+    pub l4_sequential: bool,
+    /// Run L4 alone (no L1/L2/L3) for standalone ablations.
+    #[arg(long)]
+    pub l4_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +261,8 @@ struct EvalReport {
     chars: usize,
     spell_artifact_loaded: bool,
     confusion_loaded: bool,
+    l4_loaded: bool,
+    l4_mode: Option<String>,
     latency: LatencyStats,
     rlt: RltCounts,
     lt: Option<LtCounts>,
@@ -280,8 +309,39 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
         Some(run_or_load_lt(&runtime, cfg.code, &version, &items)?)
     };
 
-    let (checker, spell_loaded, confusion_loaded) = build_checker(cfg, opts)?;
-    let (rlt_outputs, latency) = measure_rlt(&checker, &items, opts.exclude_picky);
+    let tagger = load_l4(opts)?;
+    let l4_loaded = tagger.is_some();
+    let l4_mode = tagger.as_ref().map(|_| {
+        if opts.l4_only {
+            "only".to_owned()
+        } else if opts.l4_sequential {
+            "sequential".to_owned()
+        } else {
+            "stacked".to_owned()
+        }
+    });
+
+    let (rlt_outputs, override_hyps, latency, spell_loaded, confusion_loaded) = match tagger {
+        Some(t) if opts.l4_only => {
+            let (diags, lat) = measure_l4_only(&t, &items);
+            (diags, None, lat, false, false)
+        }
+        Some(t) if opts.l4_sequential => {
+            let (checker, sl, cl) = build_checker(cfg, opts)?;
+            let (diags, hyps, lat) = measure_sequential(&checker, &t, &items, opts.exclude_picky);
+            (diags, Some(hyps), lat, sl, cl)
+        }
+        Some(t) => {
+            let (checker, sl, cl) = build_checker_with_l4(cfg, opts, t)?;
+            let (diags, lat) = measure_generic(&checker, &items, opts.exclude_picky);
+            (diags, None, lat, sl, cl)
+        }
+        None => {
+            let (checker, sl, cl) = build_checker(cfg, opts)?;
+            let (diags, lat) = measure_generic(&checker, &items, opts.exclude_picky);
+            (diags, None, lat, sl, cl)
+        }
+    };
 
     let report = compute_report(
         cfg,
@@ -289,9 +349,12 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
         opts,
         &items,
         &rlt_outputs,
+        override_hyps.as_deref(),
         lt_rows.as_deref(),
         spell_loaded,
         confusion_loaded,
+        l4_loaded,
+        l4_mode,
         latency,
     );
 
@@ -314,10 +377,31 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
     Ok(())
 }
 
-fn build_checker(
+fn load_l4(opts: &Options) -> Result<Option<Tagger<RtenTagSource>>> {
+    let Some(dir) = &opts.l4_dir else {
+        return Ok(None);
+    };
+    let tagger = Tagger::from_dir(dir)
+        .map_err(|e| anyhow::anyhow!("loading L4 model from {}: {e}", dir.display()))?;
+    let mut cfg = tagger.config();
+    if let Some(kc) = opts.l4_keep_confidence {
+        cfg.keep_confidence = kc;
+    }
+    if let Some(me) = opts.l4_min_error_prob {
+        cfg.min_error_probability = me;
+    }
+    if let Some(mi) = opts.l4_max_iter {
+        cfg.max_iterations = mi;
+    }
+    Ok(Some(
+        tagger.with_config(cfg).with_priority(opts.l4_priority),
+    ))
+}
+
+fn build_composite(
     cfg: &'static LangConfig,
     opts: &Options,
-) -> Result<(Checker<ConfusionComposite>, bool, bool)> {
+) -> Result<(ConfusionComposite, bool, bool)> {
     let mut engine = rlt_native::NativeEngine::for_lang(cfg)
         .map_err(|e| anyhow::anyhow!("loading {} native engine: {e}", cfg.code))?;
     if opts.no_spell_artifact {
@@ -380,8 +464,31 @@ fn build_checker(
         (ConfusionChecker::empty(), false)
     };
 
-    let checker = Checker::with_spell(
+    Ok((
         rlt_core::WithConfusion::new(Composite::new(engine, ir), confusion),
+        spell_loaded,
+        confusion_loaded,
+    ))
+}
+
+fn build_checker(
+    cfg: &'static LangConfig,
+    opts: &Options,
+) -> Result<(Checker<ConfusionComposite>, bool, bool)> {
+    let (comp, spell_loaded, confusion_loaded) = build_composite(cfg, opts)?;
+    let checker = Checker::with_spell(comp, cfg.spell.alphabet, cfg.spell.message)
+        .with_spell_priority(cfg.spell_priority());
+    Ok((checker, spell_loaded, confusion_loaded))
+}
+
+fn build_checker_with_l4(
+    cfg: &'static LangConfig,
+    opts: &Options,
+    tagger: Tagger<RtenTagSource>,
+) -> Result<(Checker<L4Composite>, bool, bool)> {
+    let (comp, spell_loaded, confusion_loaded) = build_composite(cfg, opts)?;
+    let checker = Checker::with_spell(
+        WithGrammar::new(comp, tagger),
         cfg.spell.alphabet,
         cfg.spell.message,
     )
@@ -390,6 +497,7 @@ fn build_checker(
 }
 
 type ConfusionComposite = rlt_core::WithConfusion<Composite<rlt_native::NativeEngine, IrMatcher>>;
+type L4Composite = WithGrammar<ConfusionComposite, Tagger<RtenTagSource>>;
 
 fn run_or_load_lt(
     runtime: &Path,
@@ -444,8 +552,8 @@ fn run_or_load_lt(
     clippy::cast_precision_loss,
     reason = "word/sentence counts fit cleanly in f64"
 )]
-fn measure_rlt(
-    checker: &Checker<ConfusionComposite>,
+fn measure_generic<C: rlt_core::Engine + GrammarChecker>(
+    checker: &Checker<C>,
     items: &[CorpusItem],
     exclude_picky: bool,
 ) -> (Vec<Vec<Diagnostic>>, LatencyStats) {
@@ -463,23 +571,98 @@ fn measure_rlt(
         lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         outputs.push(diags);
     }
+    let stats = finalize_latency(total_t0, items.len(), total_words, &mut lat_ms);
+    (outputs, stats)
+}
+
+fn measure_l4_only(
+    tagger: &Tagger<RtenTagSource>,
+    items: &[CorpusItem],
+) -> (Vec<Vec<Diagnostic>>, LatencyStats) {
+    let mut outputs = Vec::with_capacity(items.len());
+    let mut lat_ms = Vec::with_capacity(items.len());
+    let mut total_words = 0usize;
+    let empty_analysis = Analysis::default();
+    let total_t0 = Instant::now();
+    for item in items {
+        total_words += item.text.split_whitespace().count();
+        let t0 = Instant::now();
+        let diags = tagger.grammar_diagnostics(&item.text, &empty_analysis);
+        lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        outputs.push(diags);
+    }
+    let stats = finalize_latency(total_t0, items.len(), total_words, &mut lat_ms);
+    (outputs, stats)
+}
+
+fn measure_sequential(
+    checker: &Checker<ConfusionComposite>,
+    tagger: &Tagger<RtenTagSource>,
+    items: &[CorpusItem],
+    exclude_picky: bool,
+) -> (Vec<Vec<Diagnostic>>, Vec<String>, LatencyStats) {
+    let mut outputs = Vec::with_capacity(items.len());
+    let mut hyps = Vec::with_capacity(items.len());
+    let mut lat_ms = Vec::with_capacity(items.len());
+    let mut total_words = 0usize;
+    let empty_analysis = Analysis::default();
+    let total_t0 = Instant::now();
+    for item in items {
+        total_words += item.text.split_whitespace().count();
+        let t0 = Instant::now();
+        let mut rlt_diags = checker.check(&item.text);
+        if exclude_picky {
+            rlt_diags.retain(|d| d.priority >= i32::MIN / 2);
+        }
+        let rlt_edits: Vec<(usize, usize, String)> = rlt_diags
+            .iter()
+            .filter_map(|d| {
+                d.suggestions
+                    .first()
+                    .map(|s| (d.span.start, d.span.end, s.replacement.clone()))
+            })
+            .collect();
+        let mid_text = apply_top1_edits(&item.text, rlt_edits);
+        let l4_diags = tagger.grammar_diagnostics(&mid_text, &empty_analysis);
+        let l4_edits: Vec<(usize, usize, String)> = l4_diags
+            .iter()
+            .filter_map(|d| {
+                d.suggestions
+                    .first()
+                    .map(|s| (d.span.start, d.span.end, s.replacement.clone()))
+            })
+            .collect();
+        let final_text = apply_top1_edits(&mid_text, l4_edits);
+        lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        rlt_diags.extend(l4_diags);
+        outputs.push(rlt_diags);
+        hyps.push(final_text);
+    }
+    let stats = finalize_latency(total_t0, items.len(), total_words, &mut lat_ms);
+    (outputs, hyps, stats)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "word/sentence counts fit cleanly in f64"
+)]
+fn finalize_latency(
+    total_t0: Instant,
+    n_items: usize,
+    total_words: usize,
+    lat_ms: &mut [f64],
+) -> LatencyStats {
     let total_secs = total_t0.elapsed().as_secs_f64().max(1e-9);
     let total_ms = total_secs * 1000.0;
     lat_ms.sort_by(f64::total_cmp);
-    let p50_ms = percentile(&lat_ms, 50);
-    let p95_ms = percentile(&lat_ms, 95);
-    let mean_ms = total_ms / items.len().max(1) as f64;
-    (
-        outputs,
-        LatencyStats {
-            total_ms,
-            mean_ms,
-            p50_ms,
-            p95_ms,
-            sentences_per_sec: items.len() as f64 / total_secs,
-            words_per_sec: total_words as f64 / total_secs,
-        },
-    )
+    LatencyStats {
+        total_ms,
+        mean_ms: total_ms / n_items.max(1) as f64,
+        p50_ms: percentile(lat_ms, 50),
+        p95_ms: percentile(lat_ms, 95),
+        sentences_per_sec: n_items as f64 / total_secs,
+        words_per_sec: total_words as f64 / total_secs,
+    }
 }
 
 fn percentile(sorted: &[f64], pct: usize) -> f64 {
@@ -837,9 +1020,12 @@ fn compute_report(
     opts: &Options,
     items: &[CorpusItem],
     rlt_outputs: &[Vec<Diagnostic>],
+    override_hyps: Option<&[String]>,
     lt_rows: Option<&[LtProbeRow]>,
     spell_loaded: bool,
     confusion_loaded: bool,
+    l4_loaded: bool,
+    l4_mode: Option<String>,
     latency: LatencyStats,
 ) -> EvalReport {
     let words: usize = items
@@ -1045,7 +1231,10 @@ fn compute_report(
     let has_gec = items
         .iter()
         .any(|i| i.tgt.is_some() || i.gold_edits.is_some());
-    let gec_ours = has_gec.then(|| score_gec_rlt(items, rlt_outputs));
+    let gec_ours = has_gec.then(|| match override_hyps {
+        Some(hyps) => score_gec_items(items, hyps),
+        None => score_gec_rlt(items, rlt_outputs),
+    });
     let gec_ref = if has_gec {
         lt_rows.map(|rows| score_gec_lt(items, rows))
     } else {
@@ -1061,6 +1250,8 @@ fn compute_report(
         chars,
         spell_artifact_loaded: spell_loaded,
         confusion_loaded,
+        l4_loaded,
+        l4_mode,
         latency,
         rlt: rlt_counts,
         lt: lt_counts,
@@ -1386,8 +1577,10 @@ fn format_summary(r: &EvalReport) -> String {
     );
     let _ = writeln!(
         out,
-        "runtime config: spell.rkyv={}, confusion.rkyv={}",
-        r.spell_artifact_loaded, r.confusion_loaded
+        "runtime config: spell.rkyv={}, confusion.rkyv={}, l4={}",
+        r.spell_artifact_loaded,
+        r.confusion_loaded,
+        r.l4_mode.as_deref().unwrap_or("off")
     );
     let _ = writeln!(
         out,
