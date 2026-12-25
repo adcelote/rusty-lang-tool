@@ -979,12 +979,10 @@ pub(crate) fn unpaired_brackets(ctx: &RuleCtx<'_>, out: &mut Vec<Diagnostic>) {
                             return true;
                         }
                         if next.is_some_and(|n| {
-                            n.tags.iter().any(|t| {
-                                t == "_allow_apostrophe"
-                                    || t == "POS"
-                                    || t.starts_with('N')
-                                    || t.starts_with('A')
-                            }) && n.span.start == sent[i].span.end
+                            n.tags
+                                .iter()
+                                .any(|t| t == "_allow_apostrophe" || t == "POS")
+                                && n.span.start == sent[i].span.end
                         }) {
                             return true;
                         }
