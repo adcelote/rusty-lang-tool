@@ -47,13 +47,20 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
     let min_len = if has_dedicated_speller { 2 } else { MIN_LEN };
     let mut diagnostics = Vec::new();
     let is_de = alphabet.contains(&'ß');
+    let allow_latin_diacritics = has_dedicated_speller && alphabet.contains(&'a');
     for (i, token) in analysis.tokens.iter().enumerate() {
         // LT's spellers pass over immunized or ignore_spelling tokens (`HunspellRule.java:469`,
         // `MorfologikSpellerRule.java:270`, v6.8).
-        let is_plain = is_checkable_with_mask(&token.text, &alphabet, &ascii_ok, min_len);
+        let is_plain = is_checkable_with_mask(
+            &token.text,
+            &alphabet,
+            &ascii_ok,
+            min_len,
+            allow_latin_diacritics,
+        );
         let is_hyphen = !is_plain
             && has_dedicated_speller
-            && is_checkable_hyphenated(&token.text, &alphabet, &ascii_ok);
+            && is_checkable_hyphenated(&token.text, &alphabet, &ascii_ok, allow_latin_diacritics);
         if token.immunized
             || token.ignore_spelling
             || (!is_plain && !is_hyphen)
@@ -245,6 +252,7 @@ fn is_checkable_with_mask(
     alphabet: &[char],
     ascii_ok: &[bool; 128],
     min_len: usize,
+    allow_latin_diacritics: bool,
 ) -> bool {
     if word.is_ascii() {
         return word.len() >= min_len && word.bytes().all(|b| ascii_ok[usize::from(b)]);
@@ -255,7 +263,10 @@ fn is_checkable_with_mask(
             continue; // transparent: a diacritic neither disqualifies the word nor adds length
         }
         len += 1;
-        if !c.to_lowercase().all(|l| alphabet.contains(&l)) {
+        if !c
+            .to_lowercase()
+            .all(|l| alphabet.contains(&l) || (allow_latin_diacritics && base_latin(l) != l))
+        {
             return false;
         }
     }
@@ -264,12 +275,17 @@ fn is_checkable_with_mask(
 
 /// Internal hyphenated compound (`left-right`, no leading/trailing `-`, no empty segments, each
 /// segment checkable with length >= 2).
-fn is_checkable_hyphenated(word: &str, alphabet: &[char], ascii_ok: &[bool; 128]) -> bool {
+fn is_checkable_hyphenated(
+    word: &str,
+    alphabet: &[char],
+    ascii_ok: &[bool; 128],
+    allow_latin_diacritics: bool,
+) -> bool {
     if !word.contains('-') || word.starts_with('-') || word.ends_with('-') {
         return false;
     }
     word.split('-')
-        .all(|part| is_checkable_with_mask(part, alphabet, ascii_ok, 2))
+        .all(|part| is_checkable_with_mask(part, alphabet, ascii_ok, 2, allow_latin_diacritics))
 }
 
 /// Suggestions for an internal hyphenated misspelling: try joining without `-` (or normalizing
@@ -338,7 +354,7 @@ fn hyphen_suggestions<E: Engine>(engine: &E, word: &str, alphabet: &[char]) -> V
 
 #[cfg(test)]
 fn is_checkable(word: &str, alphabet: &[char]) -> bool {
-    is_checkable_with_mask(word, alphabet, &ascii_mask(alphabet), MIN_LEN)
+    is_checkable_with_mask(word, alphabet, &ascii_mask(alphabet), MIN_LEN, false)
 }
 
 /// Fuzz/test hook: the count of edit-distance-1 candidates for `word` over `alphabet`. Exercises the
@@ -2621,5 +2637,60 @@ mod tests {
         assert_eq!(top("wil"), vec!["will", "Wil"]);
         assert_eq!(top("mus"), vec!["muss", "Mus"]);
         assert_eq!(top("haus")[0], "Haus");
+    }
+
+    #[test]
+    fn latin_diacritics_checked_with_dedicated_speller() {
+        struct DiacriticSpellEngine;
+        impl Engine for DiacriticSpellEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "Café" | "nació")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+            fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+                match word {
+                    "Cáfe" => vec!["Café".to_owned()],
+                    "nacìo" => vec!["nació".to_owned()],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let de_alpha = "abcdefghijklmnopqrstuvwxyzäöüß";
+        let es_alpha = "abcdefghijklmnopqrstuvwxyzáéíóúüñ";
+        let mask_de = ascii_mask(&de_alpha.chars().collect::<Vec<_>>());
+        assert!(!is_checkable_with_mask(
+            "Cáfe",
+            &de_alpha.chars().collect::<Vec<_>>(),
+            &mask_de,
+            2,
+            false
+        ));
+        assert!(is_checkable_with_mask(
+            "Cáfe",
+            &de_alpha.chars().collect::<Vec<_>>(),
+            &mask_de,
+            2,
+            true
+        ));
+        let cafe = suggestions(
+            &DiacriticSpellEngine,
+            "Cáfe",
+            &de_alpha.chars().collect::<Vec<_>>(),
+        );
+        assert_eq!(cafe[0].replacement, "Café");
+        let nacio = suggestions(
+            &DiacriticSpellEngine,
+            "nacìo",
+            &es_alpha.chars().collect::<Vec<_>>(),
+        );
+        assert_eq!(nacio[0].replacement, "nació");
     }
 }
