@@ -314,6 +314,9 @@ pub struct Checker<B: Engine + GrammarChecker> {
     spell_priority: i32,
     /// Optional contextual bigram reranker for L1 spelling candidates `(lm, alpha)`.
     spell_lm: Option<(SpellLm, f32)>,
+    /// Optional custom/domain dictionary (e.g. scientific terms, units, author names) suppressed
+    /// from L1 spelling alerts (exact match, or lowercase match for sentence-initial/capitalized forms).
+    ignored_words: std::collections::HashSet<String>,
 }
 
 /// English default for the L1 spelling message when no language-specific one is supplied (the nlprule
@@ -330,6 +333,7 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             spell_message: DEFAULT_SPELL_MESSAGE,
             spell_priority: 0,
             spell_lm: None,
+            ignored_words: std::collections::HashSet::new(),
         }
     }
 
@@ -342,6 +346,7 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             spell_message,
             spell_priority: 0,
             spell_lm: None,
+            ignored_words: std::collections::HashSet::new(),
         }
     }
 
@@ -359,6 +364,39 @@ impl<B: Engine + GrammarChecker> Checker<B> {
         self
     }
 
+    /// Attach custom/domain words (e.g. scientific terms, units, acronyms, BibTeX author names)
+    /// that L1 spelling will ignore. Matches exact tokens, and also accepts capitalized forms when
+    /// the lowercase entry is present (so `qubit` ignores both `qubit` and sentence-initial `Qubit`).
+    #[must_use]
+    pub fn with_ignored_words<I, S>(mut self, words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for w in words {
+            let trimmed = w.as_ref().trim();
+            if !trimmed.is_empty() {
+                self.ignored_words.insert(trimmed.to_owned());
+            }
+        }
+        self
+    }
+
+    fn is_ignored_word(&self, word: &str) -> bool {
+        if self.ignored_words.contains(word) {
+            return true;
+        }
+        // Only fall back to lowercase for non-all-caps forms (e.g. sentence-initial `Qubit` matching
+        // `qubit`) so lowercase entries do not accidentally silence unrelated uppercase acronyms.
+        if word.chars().next().is_some_and(char::is_uppercase)
+            && !string_tools::is_all_uppercase(word)
+        {
+            let lower: String = word.chars().flat_map(char::to_lowercase).collect();
+            return self.ignored_words.contains(&lower);
+        }
+        false
+    }
+
     /// Run the full cascade (L1 spelling + L2 grammar) over `text` and return its diagnostics,
     /// ordered by start position, with the overlapping ones LanguageTool would drop removed
     /// ([`overlap::clean_overlapping`]). L1 spelling diagnostics take part with `self.spell_priority`
@@ -373,6 +411,14 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             self.spell_message,
             self.spell_priority,
         );
+        if !self.ignored_words.is_empty() {
+            diagnostics.retain(|d| {
+                d.source != Source::Spelling
+                    || !text
+                        .get(d.span.start..d.span.end)
+                        .is_some_and(|w| self.is_ignored_word(w))
+            });
+        }
         if let Some((lm, alpha)) = &self.spell_lm {
             lm.rerank_diagnostics(text, &mut diagnostics, *alpha);
         }
@@ -724,5 +770,53 @@ mod boundary_tests {
         assert!(!is_valid_span(S, 0, 3), "3 is mid-character");
         assert!(!is_valid_span(S, 0, 999), "past the end");
         assert!(!is_valid_span(S, 4, 2), "inverted");
+    }
+}
+
+#[cfg(test)]
+mod ignored_words_tests {
+    use super::*;
+
+    struct DummyBackend;
+
+    impl Engine for DummyBackend {
+        fn analyze(&self, text: &str) -> Analysis {
+            let mut tokens = Vec::new();
+            let mut at = 0usize;
+            for part in text.split(' ') {
+                tokens.push(Token {
+                    text: part.to_owned(),
+                    span: Span {
+                        start: at,
+                        end: at + part.len(),
+                    },
+                    ..Token::default()
+                });
+                at += part.len() + 1;
+            }
+            Analysis { tokens }
+        }
+
+        fn is_known(&self, word: &str) -> bool {
+            word == "and"
+        }
+    }
+
+    impl GrammarChecker for DummyBackend {
+        fn grammar_diagnostics(&self, _text: &str, _analysis: &Analysis) -> Vec<Diagnostic> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn ignored_words_suppress_exact_and_capitalized_but_not_all_caps() {
+        let checker = Checker::new(DummyBackend).with_ignored_words(["qubit", "keV", "EQ"]);
+        let diags = checker.check("Qubit qubit keV KEV QUBIT EQ");
+        let flagged: Vec<&str> = diags
+            .iter()
+            .map(|d| &("Qubit qubit keV KEV QUBIT EQ")[d.span.start..d.span.end])
+            .collect();
+        // `qubit` ignores `Qubit` and `qubit`, NOT `QUBIT`; `keV` is exact-case so `KEV` stays flagged.
+        assert_eq!(flagged, vec!["KEV", "QUBIT"]);
     }
 }
