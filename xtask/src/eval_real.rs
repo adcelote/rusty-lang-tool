@@ -645,8 +645,8 @@ fn measure_sequential(
                     .map(|s| (d.span.start, d.span.end, s.replacement.clone()))
             })
             .collect();
-        let mid_text = apply_top1_edits(&item.text, rlt_edits);
-        let l4_diags = tagger.grammar_diagnostics(&mid_text, &empty_analysis);
+        let (mid_text, applied) = apply_top1_edits_with_map(&item.text, rlt_edits);
+        let mut l4_diags = tagger.grammar_diagnostics(&mid_text, &empty_analysis);
         let l4_edits: Vec<(usize, usize, String)> = l4_diags
             .iter()
             .filter_map(|d| {
@@ -656,6 +656,11 @@ fn measure_sequential(
             })
             .collect();
         let final_text = apply_top1_edits(&mid_text, l4_edits);
+        for d in &mut l4_diags {
+            let (s, e) = remap_span_to_src(d.span.start, d.span.end, &applied);
+            d.span.start = s;
+            d.span.end = e;
+        }
         lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         rlt_diags.extend(l4_diags);
         outputs.push(rlt_diags);
@@ -1376,20 +1381,67 @@ fn parity_from_tally((tp, rlt_only, lt_only): (usize, usize, usize)) -> SpanPari
     }
 }
 
-/// Apply greedy non-overlapping top-1 edits `[start..end -> repl]` in document order.
-fn apply_top1_edits(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+struct AppliedEdit {
+    src_start: usize,
+    src_end: usize,
+    mid_start: usize,
+    mid_end: usize,
+}
+
+/// Apply greedy non-overlapping top-1 edits `[start..end -> repl]` in document order, returning
+/// the rewritten string and the applied edit offset map.
+fn apply_top1_edits_with_map(
+    text: &str,
+    mut edits: Vec<(usize, usize, String)>,
+) -> (String, Vec<AppliedEdit>) {
     edits.sort_by_key(|e| (e.0, e.1));
     let mut out = String::with_capacity(text.len());
+    let mut applied = Vec::new();
     let mut at = 0usize;
     for (s, e, repl) in edits {
         if s >= at && rlt_core::is_valid_span(text, s, e) {
             out.push_str(&text[at..s]);
+            let mid_start = out.len();
             out.push_str(&repl);
+            let mid_end = out.len();
+            applied.push(AppliedEdit {
+                src_start: s,
+                src_end: e,
+                mid_start,
+                mid_end,
+            });
             at = e;
         }
     }
     out.push_str(&text[at..]);
-    out
+    (out, applied)
+}
+
+fn remap_pos_to_src(pos: usize, applied: &[AppliedEdit], is_end: bool) -> usize {
+    let mut shift: isize = 0;
+    for ed in applied {
+        if pos < ed.mid_start {
+            break;
+        }
+        if pos < ed.mid_end {
+            return if is_end { ed.src_end } else { ed.src_start };
+        }
+        let src_len = isize::try_from(ed.src_end - ed.src_start).unwrap_or(0);
+        let mid_len = isize::try_from(ed.mid_end - ed.mid_start).unwrap_or(0);
+        shift += src_len - mid_len;
+    }
+    let mapped = isize::try_from(pos).unwrap_or(0) + shift;
+    usize::try_from(mapped.max(0)).unwrap_or(0)
+}
+
+fn remap_span_to_src(start: usize, end: usize, applied: &[AppliedEdit]) -> (usize, usize) {
+    let s = remap_pos_to_src(start, applied, false);
+    let e = remap_pos_to_src(end, applied, true);
+    (s, e.max(s))
+}
+
+fn apply_top1_edits(text: &str, edits: Vec<(usize, usize, String)>) -> String {
+    apply_top1_edits_with_map(text, edits).0
 }
 
 /// Extract minimal token-level edit spans from `src` to `tgt` via DP LCS.
@@ -1815,5 +1867,18 @@ mod tests {
         assert_eq!(classify_lt("MORFOLOGIK_RULE_ES", true), LtKind::Spelling);
         assert_eq!(classify_lt("DE_AGREEMENT", true), LtKind::JavaOther);
         assert_eq!(classify_lt("CONFUSION_RULE", false), LtKind::Xml);
+    }
+
+    #[test]
+    fn remaps_sequential_l4_spans_to_original_text() {
+        let src = "Teh cat are happy.";
+        let (mid, applied) = apply_top1_edits_with_map(src, vec![(0, 3, "There".into())]);
+        assert_eq!(mid, "There cat are happy.");
+        let are_mid = mid.find("are").expect("are in mid");
+        let (s, e) = remap_span_to_src(are_mid, are_mid + 3, &applied);
+        assert_eq!(&src[s..e], "are");
+        // Span inside a rewritten edit clamps cleanly to the original edit span.
+        let (cs, ce) = remap_span_to_src(0, 5, &applied);
+        assert_eq!(&src[cs..ce], "Teh");
     }
 }

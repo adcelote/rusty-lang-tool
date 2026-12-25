@@ -252,26 +252,34 @@ FP `43 / 3516` (`1.2%`); `es_native` `2312 / 2927` (`79.0%`), FP `36 / 3472` (`1
 In addition to the deterministic LT-6.8-parity baseline above, two optional, mobile-friendly
 layers can be benchmarked directly in pure Rust via `cargo xtask eval-real`:
 
-1. **`--spell-lm` (`spell-lm.rkyv`, quantized 1-byte bigram L1 reranker, PR #92):**
+1. **`--spell-lm` (`spell-lm.rkyv`, quantized 1-byte bigram L1 reranker, PR #92 + `protect_diacritic` guard PR #95):**
    - Build per language: `cargo xtask build-spell-lm --lang <en|de|es> --max-unigrams 120000 --max-bigrams 1000000`
    - Sizes: `en` **4.44 MB raw / 1.59 MB gz** (249.5k bigrams); `de` **14.03 MB raw / 4.41 MB gz** (1.0M bigrams); `es` **13.69 MB raw / 4.39 MB gz** (1.0M bigrams).
-2. **`--l4-dir` (`proofbird/gector-bert-{en,de,es}`, Apache-2.0 / CC BY 4.0, dynamically INT8-quantized, PR #89–#91):**
+   - With `protect_diacritic` (PR #95), default `alpha=1.0` beats LT 6.8 on **7/7 canonical suites without L4** (and also beats LT 6.8 on `BEA-2019 dev_detok`).
+   - Optional 3M-bigram DE/ES ablation (`--max-bigrams 3000000`): `38.6 / 37.9 MB` raw (`11.6 / 11.7 MB` gz) yields only `+0.05` to `+0.19 pp`, so 1M remains the mobile default.
+2. **`--l4-dir` (`proofbird/gector-bert-{en,de,es}`, Apache-2.0 / CC BY 4.0, dynamically INT8-quantized, PR #89–#91, #97):**
    - Sizes: `en` **109.1 MB INT8 / 69.1 MB gz** (635 labels); `de` **111.7 MB INT8 / 72.7 MB gz** (1,913 labels); `es` **110.3 MB INT8 / 72.5 MB gz** (219 labels).
-   - Pure-Rust `rten` inference with `--l4-sequential` (L1+L2 runs first, then L4 runs on the corrected text).
-   - `--l4-max-iter 1` cuts `p95` latency by **19–32%** vs `max_iter=2` with negligible/zero F0.5 loss on DE/EN.
+   - Pure-Rust `rten` inference with `--l4-sequential`, `--l4-max-iter 1`, and **`prepack_weights(true)` + cached `NodeId`s (PR #97)**, cutting latency **1.53×–2.09×** vs non-prepacked `rten` (0 diffs on `arxiv-gram-l4`; process peak RSS `498–529 MB` including the full RLT stack + `spell-lm.rkyv`).
 
-### Measured F0.5 Comparison (Release Build, Same Single-Reference Suites)
+### Measured F0.5 Comparison (Release Build, Same Single-Reference Suites, `alpha=1.0`, `iter=1`, `prepack_weights=true`)
 
-| Suite | LT 6.8 | RLT Base | `+ spell-lm` (`a=1.0`, no L4) | `+ spell-lm` + Proofbird L4 (`iter=2`) | `+ spell-lm` + L4 (`iter=1`) | Delta Best vs LT | Latency (`iter=1`, mean / p95) |
+| Suite | LT 6.8 | RLT Base | `+ spell-lm` (no L4) | `+ spell-lm` + Proofbird L4 (`iter=1`) | Delta Best vs LT | Latency (`iter=1`, mean / p95) | Speedup vs `v86` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `en-spell-500` | `55.60%` | `61.17%` | **`61.61%`** | `60.94%` (`274/163`) | — | **`+6.01 pp`** (`+5.34` w/ L4) | `75.5 / 104.6 ms` (`iter=2`) |
-| `fm-test-all-lt` | `30.91%` | `32.79%` | `33.83%` (`33.87%` at `a=2.0`) | — | **`36.66%`** (`1013/1329`) | **`+5.75 pp`** | `89.8 / 141.3 ms` |
-| `fm-dev-500` | `34.09%` | `35.58%` | `36.14%` | `38.97%` (`222/242`) | **`39.03%`** (`222/241`) | **`+4.94 pp`** | `99.0 / 167.6 ms` |
-| `cows-es-800` | `28.38%` | `28.19%` | `28.56%` | **`32.08%`** (`187/295`) | `31.95%` (`186/295`) | **`+3.70 pp`** | `78.2 / 111.6 ms` |
-| `jfleg-test` | `33.02%` | `33.50%` | `34.10%` | `35.57%` (`362/471`) | **`35.60%`** (`362/470`) | **`+2.58 pp`** | `85.9 / 127.2 ms` |
-| `cows-es-full` | `22.40%` | `22.36%` | `22.36%` (`22.40%` at `a=2.0`) | — | **`24.46%`** (`1072/2676`, `a=2.0`) | **`+2.06 pp`** | `81.7 / 119.8 ms` |
-| `jfleg-dev` | `26.83%` | `26.63%` | `27.34%` | **`28.25%`** (`303/530`) | `28.16%` (`302/531`) | **`+1.42 pp`** | `90.4 / 137.5 ms` |
+| `en-spell-500` | `55.60%` | `61.17%` | **`61.61%`** | `60.94%` (`274/163`, `v86 i2`) | **`+6.01 pp`** | `6.1 / 26.1 ms` (no L4) | — |
+| `fm-test-all-lt` | `30.91%` | `32.79%` | `33.72%` | **`36.55%`** (`1010/1332`) | **`+5.64 pp`** | **`47.5 / 95.4 ms`** | `1.89× / 1.48×` |
+| `fm-dev-500` | `34.09%` | `35.58%` | `36.33%` | **`39.38%`** (`224/239`) | **`+5.29 pp`** | **`54.2 / 108.5 ms`** | `1.83× / 1.55×` |
+| `cows-es-800` | `28.38%` | `28.19%` | `28.74%` | **`32.12%`** (`187/294`) | **`+3.74 pp`** | **`38.5 / 64.5 ms`** | `2.03× / 1.73×` |
+| `jfleg-test` | `33.02%` | `33.50%` | `34.10%` | **`35.56%`** (`363/474`) | **`+2.54 pp`** | **`45.6 / 78.1 ms`** | `1.89× / 1.63×` |
+| `cows-es-full` | `22.40%` | `22.36%` | `22.71%` | **`24.76%`** (`1085/2663`) | **`+2.36 pp`** | **`39.1 / 68.6 ms`** | `2.09× / 1.75×` |
+| `jfleg-dev` | `26.83%` | `26.63%` | `27.34%` | **`27.96%`** (`303/544`) | **`+1.13 pp`** | **`44.0 / 77.9 ms`** | `2.06× / 1.77×` |
+| `bea19-detok` (4,384, aux) | `19.97%` | `19.8%` | **`20.09%`** | — | **`+0.12 pp`** (no L4) | `6.6 / 11.0 ms` (no L4) | — |
+| `arxiv-gram` (304, aux) | `8.11%` | `7.02%` | `7.02%` | `7.30%` (`16/156`) | `-0.81 pp` | `68.8 / 122.4 ms` | `1.53× / 1.29×` |
 
+> **Scientific clean-prose FP check (`arxiv-clean`, 999 revised arXiv sentences):** After PR #96,
+> `L2 Java exact` rose from `96.46%` (`109/7/1`) to **`99.09%`** (`109/1/1`), and `Proofbird-EN L4`
+> emitted only **29 alerts (2.9%)** across 999 sentences (vs 459 L1 spelling alerts on domain terms
+> such as `Eq`, `Eqs`, `kpc`, `keV`, `TeV`, `Mpc`, `qubit`).
+>
 > **Note on L3 `confusion.rkyv` (ablation):** Enabling the existing L3 `confusion.rkyv` hurt
 > single-ref GEC F0.5 on DE/EN (`-0.05` to `-0.60 pp`, `+2 TP` vs `+58 FP`) and produced 0 hits on
 > ES and `en-spell-500`. Keep `--no-confusion` for canonical baselines.
@@ -283,7 +291,7 @@ Example command:
   --no-confusion --exclude-picky \
   --spell-lm resources/de/spell-lm.rkyv --spell-lm-alpha 1.0 \
   --l4-dir /tmp/proofbird/de --l4-sequential --l4-min-error-prob 0.0 --l4-max-iter 1 \
-  --out target/eval-real/v86-iter1/fm-dev
+  --out target/eval-real/v90-prepack/fm-dev-l4
 ```
 
 ---
