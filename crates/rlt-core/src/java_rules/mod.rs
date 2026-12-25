@@ -2150,6 +2150,24 @@ mod tests {
             .collect();
         assert_eq!(close_hits, vec![vec!["‘’", ""]]);
 
+        let paired_text = "Como 'Jane' hoy.";
+        let paired_toks = vec![
+            sent_start(0),
+            tok("Como", 0, &["CS"], &["como"]),
+            tok("'", 5, &[], &["'"]),
+            tok("Jane", 6, &["NP00000"], &["jane"]),
+            tok("'", 10, &[], &["'"]),
+            tok("hoy", 12, &["RG"], &["hoy"]),
+            tok(".", 15, &["Fp"], &["."]),
+        ];
+        let paired_diags = jr_es.diagnostics(paired_text, &paired_toks, None, None);
+        assert!(
+            paired_diags
+                .iter()
+                .all(|d| d.code != "ES_UNPAIRED_BRACKETS"),
+            "{paired_diags:?}"
+        );
+
         let english = rules("en", &JavaRulesData::default());
         let en_text = "Hello (world.";
         let en_toks = vec![
