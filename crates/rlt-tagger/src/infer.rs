@@ -87,7 +87,10 @@ pub struct RtenTagSource {
 impl RtenTagSource {
     /// Assemble from a loaded model, tokenizer, and the agreed indices.
     #[must_use]
-    pub fn new(model: Model, tokenizer: Tokenizer, meta: Meta) -> Self {
+    pub fn new(model: Model, mut tokenizer: Tokenizer, meta: Meta) -> Self {
+        // Avoid running BERT/RoBERTa on dozens of trailing [PAD] tokens when a HuggingFace
+        // tokenizer.json ships with fixed max_length padding baked in.
+        tokenizer.with_padding(None);
         let nodes = (|| {
             Some(GraphNodes {
                 input_ids: model.node_id("input_ids").ok()?,
@@ -131,11 +134,16 @@ impl RtenTagSource {
             .iter()
             .map(|&id| i32::try_from(id).unwrap_or(0))
             .collect();
+        let mask: Vec<i32> = enc
+            .get_attention_mask()
+            .iter()
+            .map(|&m| i32::try_from(m).unwrap_or(0))
+            .collect();
         let n = ids.len();
         let word_ids = enc.get_word_ids();
 
         let input_ids = Tensor::from_data(&[1, n], ids);
-        let attention_mask = Tensor::<i32>::full(&[1, n], 1);
+        let attention_mask = Tensor::from_data(&[1, n], mask);
         let inputs = vec![
             (nodes.input_ids, input_ids.view().into()),
             (nodes.attention_mask, attention_mask.view().into()),
