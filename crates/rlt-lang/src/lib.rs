@@ -574,6 +574,11 @@ impl LangConfig {
     pub fn confusion_path(&self) -> String {
         format!("resources/{}/confusion.rkyv", self.code)
     }
+    /// Optional compact bigram language model path for contextual L1 spelling reranking.
+    #[must_use]
+    pub fn spell_lm_path(&self) -> String {
+        format!("resources/{}/spell-lm.rkyv", self.code)
+    }
     /// The L4 neural-tagger artifact directory (English only).
     #[must_use]
     pub fn l4_dir(&self) -> String {

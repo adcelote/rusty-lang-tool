@@ -326,6 +326,19 @@ fn load_tagger(cfg: &rlt_lang::LangConfig) -> Option<Tagger<RtenTagSource>> {
     }
 }
 
+/// Load the optional compact bigram `spell-lm.rkyv` reranker when present on disk.
+fn load_spell_lm(cfg: &rlt_lang::LangConfig) -> Option<rlt_core::SpellLm> {
+    let path = cfg.spell_lm_path();
+    let bytes = std::fs::read(&path).ok()?;
+    match rlt_core::SpellLm::from_rkyv_bytes(&bytes) {
+        Ok(lm) => Some(lm),
+        Err(e) => {
+            tracing::warn!("spell-lm disabled ({path}): {e}");
+            None
+        }
+    }
+}
+
 /// Stack L3 confusion (always) and L4 neural tagging (when present) onto an L1/L2 backend and run
 /// the full cascade. Generic so both `--matcher` backends share one composition path.
 fn check_with_layers<B: Engine + GrammarChecker>(
@@ -335,18 +348,26 @@ fn check_with_layers<B: Engine + GrammarChecker>(
     cfg: &rlt_lang::LangConfig,
     text: &str,
 ) -> Vec<Diagnostic> {
+    let spell_lm = load_spell_lm(cfg);
     let confused = WithConfusion::new(backend, confusion);
-    match tagger {
-        Some(t) => Checker::with_spell(
+    if let Some(t) = tagger {
+        let mut checker = Checker::with_spell(
             WithGrammar::new(confused, t),
             cfg.spell.alphabet,
             cfg.spell.message,
         )
-        .with_spell_priority(cfg.spell_priority())
-        .check(text),
-        None => Checker::with_spell(confused, cfg.spell.alphabet, cfg.spell.message)
-            .with_spell_priority(cfg.spell_priority())
-            .check(text),
+        .with_spell_priority(cfg.spell_priority());
+        if let Some(lm) = spell_lm {
+            checker = checker.with_spell_lm(lm, rlt_core::spell_lm::DEFAULT_ALPHA);
+        }
+        checker.check(text)
+    } else {
+        let mut checker = Checker::with_spell(confused, cfg.spell.alphabet, cfg.spell.message)
+            .with_spell_priority(cfg.spell_priority());
+        if let Some(lm) = spell_lm {
+            checker = checker.with_spell_lm(lm, rlt_core::spell_lm::DEFAULT_ALPHA);
+        }
+        checker.check(text)
     }
 }
 
