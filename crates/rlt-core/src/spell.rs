@@ -423,6 +423,81 @@ fn base_latin(c: char) -> char {
     }
 }
 
+/// Compose decomposed (NFD) Western Latin base-letter + combining-mark sequences into NFC
+/// (e.g. `E\u{0301}l` -> `Él`, `ma\u{0301}s` -> `más`). Returns `None` when `word` holds no
+/// combining mark or nothing changed.
+fn compose_latin_nfc(word: &str) -> Option<String> {
+    if !word.chars().any(is_combining_mark) {
+        return None;
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut prev: Option<char> = None;
+    let mut changed = false;
+    for ch in word.chars() {
+        let composed = prev.and_then(|base| match (base, ch) {
+            ('a', '\u{0300}') => Some('à'),
+            ('a', '\u{0301}') => Some('á'),
+            ('a', '\u{0302}') => Some('â'),
+            ('a', '\u{0303}') => Some('ã'),
+            ('a', '\u{0308}') => Some('ä'),
+            ('e', '\u{0300}') => Some('è'),
+            ('e', '\u{0301}') => Some('é'),
+            ('e', '\u{0302}') => Some('ê'),
+            ('e', '\u{0308}') => Some('ë'),
+            ('i', '\u{0300}') => Some('ì'),
+            ('i', '\u{0301}') => Some('í'),
+            ('i', '\u{0302}') => Some('î'),
+            ('i', '\u{0308}') => Some('ï'),
+            ('o', '\u{0300}') => Some('ò'),
+            ('o', '\u{0301}') => Some('ó'),
+            ('o', '\u{0302}') => Some('ô'),
+            ('o', '\u{0303}') => Some('õ'),
+            ('o', '\u{0308}') => Some('ö'),
+            ('u', '\u{0300}') => Some('ù'),
+            ('u', '\u{0301}') => Some('ú'),
+            ('u', '\u{0302}') => Some('û'),
+            ('u', '\u{0308}') => Some('ü'),
+            ('n', '\u{0303}') => Some('ñ'),
+            ('c', '\u{0327}') => Some('ç'),
+            ('A', '\u{0300}') => Some('À'),
+            ('A', '\u{0301}') => Some('Á'),
+            ('A', '\u{0302}') => Some('Â'),
+            ('A', '\u{0303}') => Some('Ã'),
+            ('A', '\u{0308}') => Some('Ä'),
+            ('E', '\u{0300}') => Some('È'),
+            ('E', '\u{0301}') => Some('É'),
+            ('E', '\u{0302}') => Some('Ê'),
+            ('E', '\u{0308}') => Some('Ë'),
+            ('I', '\u{0300}') => Some('Ì'),
+            ('I', '\u{0301}') => Some('Í'),
+            ('I', '\u{0302}') => Some('Î'),
+            ('I', '\u{0308}') => Some('Ï'),
+            ('O', '\u{0300}') => Some('Ò'),
+            ('O', '\u{0301}') => Some('Ó'),
+            ('O', '\u{0302}') => Some('Ô'),
+            ('O', '\u{0303}') => Some('Õ'),
+            ('O', '\u{0308}') => Some('Ö'),
+            ('U', '\u{0300}') => Some('Ù'),
+            ('U', '\u{0301}') => Some('Ú'),
+            ('U', '\u{0302}') => Some('Û'),
+            ('U', '\u{0308}') => Some('Ü'),
+            ('N', '\u{0303}') => Some('Ñ'),
+            ('C', '\u{0327}') => Some('Ç'),
+            _ => None,
+        });
+        if let Some(c) = composed {
+            out.pop();
+            out.push(c);
+            prev = Some(c);
+            changed = true;
+        } else {
+            out.push(ch);
+            prev = Some(ch);
+        }
+    }
+    changed.then_some(out)
+}
+
 /// Edit-cost tier for replacing `orig` with `cand` (lower is better).
 fn replace_cost(orig: char, cand: char) -> u8 {
     if base_latin(orig) == base_latin(cand) {
@@ -714,6 +789,9 @@ fn collect_exact_fallbacks<E: Engine>(
     word_char_len: usize,
     out: &mut Vec<String>,
 ) -> (Option<String>, Option<String>) {
+    if let Some(nfc) = compose_latin_nfc(word) {
+        push_spelled(out, engine, word, &nfc);
+    }
     let mut cap_fallback: Option<String> = None;
     let cap_lower = capitalize_first(lower);
     if word_starts_upper {
@@ -2692,5 +2770,34 @@ mod tests {
             &es_alpha.chars().collect::<Vec<_>>(),
         );
         assert_eq!(nacio[0].replacement, "nació");
+    }
+
+    #[test]
+    fn nfd_latin_word_prefers_nfc_over_stripped_ascii() {
+        struct NfdEngine;
+        impl Engine for NfdEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "más" | "mas" | "Él" | "El" | "está" | "esta")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let alpha: Vec<char> = "abcdefghijklmnopqrstuvwxyzáéíóúüñ".chars().collect();
+        let top = |w: &str| {
+            suggestions(&NfdEngine, w, &alpha)
+                .into_iter()
+                .map(|s| s.replacement)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(top("ma\u{0301}s")[0], "más");
+        assert_eq!(top("E\u{0301}l")[0], "Él");
+        assert_eq!(top("esta\u{0301}")[0], "está");
     }
 }
