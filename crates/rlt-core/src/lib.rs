@@ -363,6 +363,7 @@ impl<B: Engine + GrammarChecker> Checker<B> {
         diagnostics.extend(self.backend.grammar_diagnostics(text, &analysis));
         strip_noop_suggestions(text, &mut diagnostics);
         suppress_statistical_next_to_errors(text, &mut diagnostics);
+        suppress_de_case_on_spelling(&mut diagnostics);
         diagnostics.sort_by_key(|d| d.span.start);
         overlap::clean_overlapping(text, diagnostics)
     }
@@ -421,6 +422,25 @@ fn suppress_statistical_next_to_errors(text: &str, diagnostics: &mut Vec<Diagnos
             .iter()
             .any(|o| ws_between(o.end, d.span.start) || ws_between(d.span.end, o.start))
     });
+}
+
+/// Drop `DE_CASE` diagnostics sharing an exact span with an L1 [`Source::Spelling`] finding:
+/// lowercasing a word the speller flags as misspelled (e.g. `Gestallt -> gestallt`,
+/// `Nebenkostet -> nebenkostet`, `Kriminal -> kriminal`) never fixes the typo and would otherwise
+/// mask `SPELL` because `DE_CASE` has higher priority (`0 > -3`).
+fn suppress_de_case_on_spelling(diagnostics: &mut Vec<Diagnostic>) {
+    if !diagnostics.iter().any(|d| d.code == "DE_CASE") {
+        return;
+    }
+    let spell_spans: Vec<Span> = diagnostics
+        .iter()
+        .filter(|d| d.source == Source::Spelling)
+        .map(|d| d.span)
+        .collect();
+    if spell_spans.is_empty() {
+        return;
+    }
+    diagnostics.retain(|d| d.code != "DE_CASE" || !spell_spans.contains(&d.span));
 }
 
 /// Composes a separate [`Engine`] and [`GrammarChecker`] into one backend — e.g. nlprule for
@@ -627,6 +647,25 @@ mod noop_guard_tests {
         let kept: Vec<(usize, usize)> = d.iter().map(|x| (x.span.start, x.span.end)).collect();
         // Adjacent L3 ("mit") dropped; distant L3 ("form") kept even next to a picky rule.
         assert_eq!(kept, vec![(4, 9), (23, 27), (28, 30)]);
+    }
+
+    #[test]
+    fn suppresses_de_case_on_exact_spelling_span() {
+        let mut spell = diag(0, 8, &["Gestalt"]);
+        spell.source = Source::Spelling;
+        spell.code = "SPELL".into();
+        let mut de_case_same = diag(0, 8, &["gestallt"]);
+        de_case_same.code = "DE_CASE".into();
+        let mut de_case_other = diag(10, 15, &["schön"]);
+        de_case_other.code = "DE_CASE".into();
+
+        let mut d = vec![spell, de_case_same, de_case_other];
+        suppress_de_case_on_spelling(&mut d);
+        let kept: Vec<(&str, usize, usize)> = d
+            .iter()
+            .map(|x| (x.code.as_str(), x.span.start, x.span.end))
+            .collect();
+        assert_eq!(kept, vec![("SPELL", 0, 8), ("DE_CASE", 10, 15)]);
     }
 }
 
