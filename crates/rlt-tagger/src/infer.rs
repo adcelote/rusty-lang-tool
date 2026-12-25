@@ -23,13 +23,21 @@ pub struct Meta {
     pub keep_label_index: usize,
     /// Detect-head logit index of `$INCORRECT`.
     pub detect_incorrect_index: usize,
-    /// The virtual start-of-sentence word prepended before encoding.
+    /// The virtual start-of-sentence word prepended before encoding (when `prepend_start` is true).
     #[serde(default = "default_start_token")]
     pub start_token: String,
+    /// Whether to prepend `start_token` as word 0 before encoding (`true` for gotutiyan RoBERTa
+    /// models; `false` for Proofbird BERT/WordPiece models where `[CLS]` stands for `$START`).
+    #[serde(default = "default_true")]
+    pub prepend_start: bool,
 }
 
 fn default_start_token() -> String {
     "$START".to_owned()
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Errors loading the L4 artifact tuple or running inference.
@@ -79,9 +87,12 @@ impl RtenTagSource {
 
     /// Run the graph and reduce to per-word predictions; `Err` on any backend failure.
     fn infer(&self, words: &[WordSpan], text: &str) -> Result<Vec<WordPred>, TaggerError> {
-        // "$START" + the surface words, as one pre-tokenized sequence.
-        let mut input: Vec<&str> = Vec::with_capacity(words.len() + 1);
-        input.push(self.meta.start_token.as_str());
+        // Optionally prepend "$START" as word 0 (gotutiyan); Proofbird uses [CLS] directly.
+        let extra = usize::from(self.meta.prepend_start);
+        let mut input: Vec<&str> = Vec::with_capacity(words.len() + extra);
+        if self.meta.prepend_start {
+            input.push(self.meta.start_token.as_str());
+        }
         input.extend(words.iter().map(|w| &text[w.start..w.end]));
 
         let enc = self.tokenizer.encode(input, true).map_err(backend)?;
@@ -122,8 +133,8 @@ impl RtenTagSource {
 
         let mut preds = Vec::with_capacity(words.len());
         for i in 0..words.len() {
-            // Model word index = i + 1 ($START is word 0); read its first subword position.
-            let model_word = u32::try_from(i + 1).unwrap_or(u32::MAX);
+            // Model word index = i + 1 when $START is prepended as word 0, else i.
+            let model_word = u32::try_from(i + extra).unwrap_or(u32::MAX);
             match word_ids.iter().position(|w| *w == Some(model_word)) {
                 Some(p) => preds.push(reduce_word(&labels, &dtags, p, &self.meta)),
                 None => preds.push(KEEP),
@@ -218,20 +229,131 @@ impl Tagger<RtenTagSource> {
         .with_verb_dict(verb_dict))
     }
 
-    /// Load the L4 artifact tuple from a directory (`model.int8.onnx` / `tokenizer.json` /
-    /// `labels.json` / `meta.json` / `verb-form-vocab.txt`) — the native path.
+    /// Load the L4 artifact tuple from a directory — supports both the repo's `gotutiyan` layout
+    /// (`model.int8.onnx` / `tokenizer.json` / `labels.json` / `meta.json`) and Proofbird's
+    /// HuggingFace layout (`model.int8.onnx` / `tokenizer.json` / `config.json` / optional
+    /// `gector-meta.json`). `verb-form-vocab.txt` is optional in both layouts.
     ///
     /// # Errors
     /// Returns [`TaggerError`] if any required artifact is missing or malformed.
     pub fn from_dir(dir: &Path) -> Result<Self, TaggerError> {
-        Self::from_bytes(
-            std::fs::read(dir.join("model.int8.onnx"))?,
-            &std::fs::read(dir.join("tokenizer.json"))?,
-            &std::fs::read(dir.join("labels.json"))?,
-            &std::fs::read(dir.join("meta.json"))?,
-            &std::fs::read(dir.join("verb-form-vocab.txt")).unwrap_or_default(),
-        )
+        if dir.join("meta.json").exists() {
+            return Self::from_bytes(
+                std::fs::read(dir.join("model.int8.onnx"))?,
+                &std::fs::read(dir.join("tokenizer.json"))?,
+                &std::fs::read(dir.join("labels.json"))?,
+                &std::fs::read(dir.join("meta.json"))?,
+                &std::fs::read(dir.join("verb-form-vocab.txt")).unwrap_or_default(),
+            );
+        }
+        Self::from_proofbird_dir(dir)
     }
+
+    /// Load a Proofbird ONNX GECToR bundle (`model.int8.onnx`, `tokenizer.json`, `config.json`,
+    /// optional `gector-meta.json` and `verb-form-vocab.txt`). Uses `[CLS]` as `$START` and
+    /// punctuation-aware pre-tokenization.
+    ///
+    /// # Errors
+    /// Returns [`TaggerError`] if any required artifact is missing or malformed.
+    pub fn from_proofbird_dir(dir: &Path) -> Result<Self, TaggerError> {
+        let model_bytes = std::fs::read(dir.join("model.int8.onnx"))?;
+        let tokenizer_bytes = std::fs::read(dir.join("tokenizer.json"))?;
+        let config_bytes = std::fs::read(dir.join("config.json"))?;
+        let gector_meta_bytes = std::fs::read(dir.join("gector-meta.json")).ok();
+        let verb_dict_bytes = std::fs::read(dir.join("verb-form-vocab.txt")).unwrap_or_default();
+
+        let (labels, meta, config) =
+            parse_proofbird_config(&config_bytes, gector_meta_bytes.as_deref())?;
+        let model = Model::load(model_bytes).map_err(backend)?;
+        let tokenizer = Tokenizer::from_bytes(&tokenizer_bytes).map_err(backend)?;
+        let verb_dict = VerbDict::parse(&String::from_utf8_lossy(&verb_dict_bytes));
+        Ok(Tagger::new(
+            RtenTagSource::new(model, tokenizer, meta),
+            Labels::new(labels),
+            config,
+        )
+        .with_verb_dict(verb_dict)
+        .with_punctuation_split(true))
+    }
+}
+
+#[derive(Deserialize)]
+struct ProofbirdConfig {
+    id2label: std::collections::BTreeMap<String, String>,
+    d_id2label: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_keep_label")]
+    keep_label: String,
+    #[serde(default = "default_incorrect_label")]
+    incorrect_label: String,
+}
+
+fn default_keep_label() -> String {
+    "$KEEP".to_owned()
+}
+
+fn default_incorrect_label() -> String {
+    "$INCORRECT".to_owned()
+}
+
+#[derive(Deserialize)]
+struct ProofbirdMetaFile {
+    #[serde(default)]
+    defaults: ProofbirdDefaults,
+}
+
+#[derive(Default, Deserialize)]
+struct ProofbirdDefaults {
+    keep_confidence: Option<f32>,
+    min_error_prob: Option<f32>,
+    n_iteration: Option<usize>,
+}
+
+fn parse_proofbird_config(
+    config_json: &[u8],
+    gector_meta_json: Option<&[u8]>,
+) -> Result<(Vec<String>, Meta, TaggerConfig), TaggerError> {
+    let cfg: ProofbirdConfig = serde_json::from_slice(config_json)?;
+    let mut labels = vec![String::new(); cfg.id2label.len()];
+    for (k, v) in cfg.id2label {
+        let idx = k
+            .parse::<usize>()
+            .map_err(|e| TaggerError::Backend(format!("bad id2label key {k:?}: {e}")))?;
+        if idx >= labels.len() {
+            labels.resize(idx + 1, String::new());
+        }
+        labels[idx] = v;
+    }
+    let keep_label_index = labels
+        .iter()
+        .position(|t| t == &cfg.keep_label)
+        .ok_or_else(|| TaggerError::Backend(format!("keep label {:?} missing", cfg.keep_label)))?;
+    let detect_incorrect_index = cfg
+        .d_id2label
+        .iter()
+        .find_map(|(k, v)| {
+            (v == &cfg.incorrect_label)
+                .then(|| k.parse::<usize>().ok())
+                .flatten()
+        })
+        .ok_or_else(|| {
+            TaggerError::Backend(format!("incorrect label {:?} missing", cfg.incorrect_label))
+        })?;
+    let defaults = match gector_meta_json {
+        Some(bytes) => serde_json::from_slice::<ProofbirdMetaFile>(bytes)?.defaults,
+        None => ProofbirdDefaults::default(),
+    };
+    let meta = Meta {
+        keep_label_index,
+        detect_incorrect_index,
+        start_token: default_start_token(),
+        prepend_start: false,
+    };
+    let tagger_cfg = TaggerConfig {
+        keep_confidence: defaults.keep_confidence.unwrap_or(0.0),
+        min_error_probability: defaults.min_error_prob.unwrap_or(0.0),
+        max_iterations: defaults.n_iteration.unwrap_or(5),
+    };
+    Ok((labels, meta, tagger_cfg))
 }
 
 #[cfg(test)]
@@ -266,5 +388,38 @@ mod tests {
             }),
             "expected was->were neural correction, got {diags:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "needs local Proofbird INT8 ONNX models under /tmp/proofbird/{en,de,es}"]
+    fn proofbird_models_load_and_correct_via_rten() {
+        let cases = [
+            ("/tmp/proofbird/en", "My brother have two cat.", "has"),
+            ("/tmp/proofbird/de", "Er gehen nach Hause.", "geht"),
+            ("/tmp/proofbird/es", "La casa es muy bonito.", "bonita"),
+        ];
+        for (path, text, expect_substr) in cases {
+            let dir = Path::new(path);
+            if !dir.join("model.int8.onnx").exists() {
+                eprintln!("skipping missing {path}");
+                continue;
+            }
+            let tagger = Tagger::from_dir(dir)
+                .expect("load Proofbird model via rten")
+                .with_config(TaggerConfig {
+                    keep_confidence: 0.0,
+                    min_error_probability: 0.0,
+                    max_iterations: 3,
+                });
+            let diags = tagger.grammar_diagnostics(text, &Analysis::default());
+            eprintln!("{path}: {text:?} -> {diags:?}");
+            assert!(
+                diags.iter().any(|d| d
+                    .suggestions
+                    .iter()
+                    .any(|s| s.replacement.contains(expect_substr))),
+                "expected {expect_substr:?} in diagnostics for {path}: {diags:?}"
+            );
+        }
     }
 }
