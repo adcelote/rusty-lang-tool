@@ -248,51 +248,79 @@ fn reduce_word(
     }
 }
 
-/// Full softmax label distribution + detect error probability at subword position `p`.
-fn row_probs(
+/// Accumulate one row's temperature-scaled softmax (or log-softmax) label distribution directly
+/// into `acc` (length = canonical `n_labels`), returning the detect head's `error_prob`.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_row(
     labels: &NdTensor<f32, 3>,
     dtags: &NdTensor<f32, 3>,
     p: usize,
     meta: &Meta,
-) -> (Vec<f32>, f32) {
+    temperature: f32,
+    weight: f32,
+    remap: Option<&[usize]>,
+    log_prob: bool,
+    acc: &mut [f32],
+) -> f32 {
+    let inv_t = if temperature > 0.0 && temperature.is_finite() {
+        1.0 / temperature
+    } else {
+        1.0
+    };
     let n_labels = labels.shape()[2];
-    let max = (0..n_labels).fold(f32::NEG_INFINITY, |m, c| m.max(labels[[0, p, c]]));
-    let mut probs = vec![0.0f32; n_labels];
+    let max = (0..n_labels).fold(f32::NEG_INFINITY, |m, c| m.max(labels[[0, p, c]] * inv_t));
     let mut sum = 0.0f32;
-    for (c, slot) in probs.iter_mut().enumerate() {
-        let e = (labels[[0, p, c]] - max).exp();
-        *slot = e;
-        sum += e;
+    for c in 0..n_labels {
+        sum += (labels[[0, p, c]] * inv_t - max).exp();
     }
     if sum > 0.0 {
-        for slot in &mut probs {
-            *slot /= sum;
+        let log_sum = sum.ln();
+        let inv_sum = 1.0 / sum;
+        for c in 0..n_labels {
+            let scaled = labels[[0, p, c]] * inv_t - max;
+            let val = if log_prob {
+                scaled - log_sum
+            } else {
+                scaled.exp() * inv_sum
+            };
+            let dst = remap.map_or(c, |m| m.get(c).copied().unwrap_or(usize::MAX));
+            if let Some(slot) = acc.get_mut(dst) {
+                *slot += weight * val;
+            }
         }
     }
+
     let n_d = dtags.shape()[2];
-    let dmax = (0..n_d).fold(f32::NEG_INFINITY, |m, c| m.max(dtags[[0, p, c]]));
+    let dmax = (0..n_d).fold(f32::NEG_INFINITY, |m, c| m.max(dtags[[0, p, c]] * inv_t));
     let mut dsum = 0.0f32;
     let mut incorrect = 0.0f32;
     for c in 0..n_d {
-        let e = (dtags[[0, p, c]] - dmax).exp();
+        let e = (dtags[[0, p, c]] * inv_t - dmax).exp();
         dsum += e;
         if c == meta.detect_incorrect_index {
             incorrect = e;
         }
     }
-    let error_prob = if dsum > 0.0 { incorrect / dsum } else { 0.0 };
-    (probs, error_prob)
+    if dsum > 0.0 { incorrect / dsum } else { 0.0 }
 }
 
-type WordProbs = (Vec<f32>, f32);
-
 impl RtenTagSource {
-    /// Run the graph and return full softmax distributions for optional `$START` + each word.
-    fn infer_probs(
+    /// Run the graph and accumulate temperature-scaled distributions directly into caller-owned
+    /// flat buffers (`start_acc` len `n_labels`, `word_acc` len `words.len() * n_labels`).
+    /// Returns `(had_start, start_error_prob)` and adds weighted detect probs into `word_err_acc`.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_into(
         &self,
         words: &[WordSpan],
         text: &str,
-    ) -> Result<(Option<WordProbs>, Vec<WordProbs>), TaggerError> {
+        temperature: f32,
+        weight: f32,
+        remap: Option<&[usize]>,
+        log_prob: bool,
+        start_acc: &mut [f32],
+        word_acc: &mut [f32],
+        word_err_acc: &mut [f32],
+    ) -> Result<Option<f32>, TaggerError> {
         let nodes = self.nodes.ok_or_else(|| {
             TaggerError::Backend(
                 "model missing required nodes (input_ids, attention_mask, logits_labels, logits_d)"
@@ -332,40 +360,80 @@ impl RtenTagSource {
             .map_err(backend)?;
         let labels: NdTensor<f32, 3> = labels.try_into().map_err(backend)?;
         let dtags: NdTensor<f32, 3> = dtags.try_into().map_err(backend)?;
-        let n_labels = labels.shape()[2];
+        let n_canon = start_acc.len();
 
-        let start_probs = if self.meta.prepend_start {
-            word_ids
-                .iter()
-                .position(|w| *w == Some(0))
-                .map(|p| row_probs(&labels, &dtags, p, &self.meta))
+        let start_pos = if self.meta.prepend_start {
+            word_ids.iter().position(|w| *w == Some(0))
         } else {
-            (n > 0).then(|| row_probs(&labels, &dtags, 0, &self.meta))
+            (n > 0).then_some(0)
         };
-        let mut out = Vec::with_capacity(words.len());
+        let start_err = start_pos.map(|p| {
+            weight
+                * accumulate_row(
+                    &labels,
+                    &dtags,
+                    p,
+                    &self.meta,
+                    temperature,
+                    weight,
+                    remap,
+                    log_prob,
+                    start_acc,
+                )
+        });
+
         for i in 0..words.len() {
+            let row = &mut word_acc[i * n_canon..(i + 1) * n_canon];
             let model_word = u32::try_from(i + extra).unwrap_or(u32::MAX);
             if let Some(p) = word_ids.iter().position(|w| *w == Some(model_word)) {
-                out.push(row_probs(&labels, &dtags, p, &self.meta));
-            } else {
-                let mut keep = vec![0.0f32; n_labels];
-                if let Some(slot) = keep.get_mut(self.meta.keep_label_index) {
-                    *slot = 1.0;
+                let ep = accumulate_row(
+                    &labels,
+                    &dtags,
+                    p,
+                    &self.meta,
+                    temperature,
+                    weight,
+                    remap,
+                    log_prob,
+                    row,
+                );
+                word_err_acc[i] += weight * ep;
+            } else if !log_prob {
+                let keep_dst = remap.map_or(self.meta.keep_label_index, |m| {
+                    m.get(self.meta.keep_label_index)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
+                if let Some(slot) = row.get_mut(keep_dst) {
+                    *slot += weight;
                 }
-                out.push((keep, 0.0));
+            } else {
+                // In log-prob mode, treat missing subword as log(1)=0 on $KEEP and strongly negative elsewhere.
+                let keep_dst = remap.map_or(self.meta.keep_label_index, |m| {
+                    m.get(self.meta.keep_label_index)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
+                for (c, slot) in row.iter_mut().enumerate() {
+                    if c != keep_dst {
+                        *slot += weight * -20.0;
+                    }
+                }
             }
         }
-        Ok((start_probs, out))
+        Ok(start_err)
     }
 }
 
-/// Weighted probability-averaging ensemble over multiple [`RtenTagSource`] models. Members may
-/// have differently ordered (or partially overlapping) `labels.json` vocabularies; each member's
-/// distribution is remapped onto the first member's canonical tag order by exact tag string.
+/// Weighted probability-averaging (or log-prob-averaging) ensemble over multiple
+/// [`RtenTagSource`] models. Members may have differently ordered (or partially overlapping)
+/// `labels.json` vocabularies; each member's distribution is remapped onto the first member's
+/// canonical tag order by exact tag string.
 pub struct EnsembleTagSource {
-    members: Vec<(f32, RtenTagSource, Option<Vec<usize>>)>,
+    members: Vec<(f32, f32, RtenTagSource, Option<Vec<usize>>)>,
     keep_label_index: usize,
     n_labels: usize,
+    log_prob_avg: bool,
 }
 
 impl EnsembleTagSource {
@@ -377,41 +445,81 @@ impl EnsembleTagSource {
         keep_label_index: usize,
         n_labels: usize,
     ) -> Self {
+        let weighted = members
+            .into_iter()
+            .map(|(w, s, r)| (w, 1.0f32, s, r))
+            .collect();
         Self {
-            members,
+            members: weighted,
             keep_label_index,
             n_labels,
+            log_prob_avg: false,
         }
     }
 
-    fn reduce_avg(&self, probs: &[f32], error_prob: f32) -> WordPred {
-        let keep_prob = probs.get(self.keep_label_index).copied().unwrap_or(0.0);
+    /// Override per-member softmax temperatures (missing entries stay `1.0`).
+    #[must_use]
+    pub fn with_temperatures(mut self, temperatures: &[f32]) -> Self {
+        for (i, member) in self.members.iter_mut().enumerate() {
+            if let Some(&t) = temperatures.get(i) {
+                member.1 = t;
+            }
+        }
+        self
+    }
+
+    /// Average log-probabilities (geometric mean / product-of-experts) instead of probabilities.
+    #[must_use]
+    pub const fn with_log_prob_avg(mut self, enabled: bool) -> Self {
+        self.log_prob_avg = enabled;
+        self
+    }
+
+    fn reduce_avg(&self, raw: &[f32], inv_w: f32, error_prob: f32) -> WordPred {
+        if self.log_prob_avg {
+            let max = raw.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v * inv_w));
+            let mut sum = 0.0f32;
+            let mut keep_exp = 0.0f32;
+            let (mut best_label, mut best_exp) = (0usize, -1.0f32);
+            for (c, &v) in raw.iter().enumerate() {
+                let e = (v * inv_w - max).exp();
+                sum += e;
+                if c == self.keep_label_index {
+                    keep_exp = e;
+                } else if e > best_exp {
+                    best_exp = e;
+                    best_label = c;
+                }
+            }
+            let (keep_prob, edit_prob) = if sum > 0.0 {
+                (keep_exp / sum, best_exp.max(0.0) / sum)
+            } else {
+                (0.0, 0.0)
+            };
+            return WordPred {
+                edit_label: best_label,
+                edit_prob,
+                keep_prob,
+                error_prob,
+            };
+        }
+        let keep_prob = raw
+            .get(self.keep_label_index)
+            .copied()
+            .unwrap_or(0.0)
+            * inv_w;
         let (mut best_label, mut edit_prob) = (0usize, -1.0f32);
-        for (c, &p) in probs.iter().enumerate() {
-            if c != self.keep_label_index && p > edit_prob {
-                edit_prob = p;
+        for (c, &v) in raw.iter().enumerate() {
+            if c != self.keep_label_index && v > edit_prob {
+                edit_prob = v;
                 best_label = c;
             }
         }
         WordPred {
             edit_label: best_label,
-            edit_prob: edit_prob.max(0.0),
+            edit_prob: (edit_prob * inv_w).max(0.0),
             keep_prob,
             error_prob,
-        }
-    }
-}
-
-fn add_weighted_probs(acc_p: &mut [f32], probs: &[f32], weight: f32, remap: Option<&[usize]>) {
-    if let Some(map) = remap {
-        for (&src_p, &dst_idx) in probs.iter().zip(map) {
-            if let Some(slot) = acc_p.get_mut(dst_idx) {
-                *slot += weight * src_p;
-            }
-        }
-    } else {
-        for (a, &p) in acc_p.iter_mut().zip(probs) {
-            *a += weight * p;
         }
     }
 }
@@ -430,47 +538,46 @@ impl TagSource for EnsembleTagSource {
             return (None, vec![KEEP; words.len()]);
         }
         let mut w_sum = 0.0f32;
-        let mut start_acc: Option<(Vec<f32>, f32)> = None;
-        let mut word_acc: Vec<(Vec<f32>, f32)> = (0..words.len())
-            .map(|_| (vec![0.0f32; self.n_labels], 0.0f32))
-            .collect();
-        for (weight, member, remap) in &self.members {
+        let mut start_w_sum = 0.0f32;
+        let mut start_err_acc = 0.0f32;
+        let mut start_acc = vec![0.0f32; self.n_labels];
+        let mut word_acc = vec![0.0f32; words.len() * self.n_labels];
+        let mut word_err_acc = vec![0.0f32; words.len()];
+
+        for (weight, temperature, member, remap) in &self.members {
             if *weight <= 0.0 {
                 continue;
             }
-            let Ok((sp, wp)) = member.infer_probs(words, text) else {
-                continue;
-            };
-            w_sum += *weight;
-            let map_ref = remap.as_deref();
-            if let Some((probs, ep)) = sp {
-                let (acc_p, acc_e) =
-                    start_acc.get_or_insert_with(|| (vec![0.0f32; self.n_labels], 0.0));
-                add_weighted_probs(acc_p, &probs, *weight, map_ref);
-                *acc_e += weight * ep;
-            }
-            for ((acc_p, acc_e), (probs, ep)) in word_acc.iter_mut().zip(&wp) {
-                add_weighted_probs(acc_p, probs, *weight, map_ref);
-                *acc_e += weight * ep;
+            if let Ok(se) = member.accumulate_into(
+                words,
+                text,
+                *temperature,
+                *weight,
+                remap.as_deref(),
+                self.log_prob_avg,
+                &mut start_acc,
+                &mut word_acc,
+                &mut word_err_acc,
+            ) {
+                w_sum += *weight;
+                if let Some(err) = se {
+                    start_w_sum += *weight;
+                    start_err_acc += err;
+                }
             }
         }
         if w_sum <= 0.0 {
             return (None, vec![KEEP; words.len()]);
         }
         let inv = 1.0 / w_sum;
-        let start_pred = start_acc.map(|(mut p, e)| {
-            for v in &mut p {
-                *v *= inv;
-            }
-            self.reduce_avg(&p, e * inv)
+        let start_pred = (start_w_sum > 0.0).then(|| {
+            let s_inv = 1.0 / start_w_sum;
+            self.reduce_avg(&start_acc, s_inv, start_err_acc * s_inv)
         });
-        let preds = word_acc
-            .into_iter()
-            .map(|(mut p, e)| {
-                for v in &mut p {
-                    *v *= inv;
-                }
-                self.reduce_avg(&p, e * inv)
+        let preds = (0..words.len())
+            .map(|i| {
+                let row = &word_acc[i * self.n_labels..(i + 1) * self.n_labels];
+                self.reduce_avg(row, inv, word_err_acc[i] * inv)
             })
             .collect();
         (start_pred, preds)
@@ -491,6 +598,20 @@ impl Tagger<EnsembleTagSource> {
     /// # Errors
     /// Returns [`TaggerError`] if no directories are given or loading any member fails.
     pub fn from_ensemble_dirs(dirs: &[&Path], weights: &[f32]) -> Result<Self, TaggerError> {
+        Self::from_ensemble_dirs_with_options(dirs, weights, &[], false)
+    }
+
+    /// Load a weighted ensemble with optional per-member softmax temperatures and log-probability
+    /// averaging (`true` = product-of-experts / geometric mean).
+    ///
+    /// # Errors
+    /// Returns [`TaggerError`] if no directories are given or loading any member fails.
+    pub fn from_ensemble_dirs_with_options(
+        dirs: &[&Path],
+        weights: &[f32],
+        temperatures: &[f32],
+        log_prob_avg: bool,
+    ) -> Result<Self, TaggerError> {
         if dirs.is_empty() {
             return Err(TaggerError::Backend("empty ensemble".to_owned()));
         }
@@ -532,12 +653,10 @@ impl Tagger<EnsembleTagSource> {
         }
         let labels = ref_labels.unwrap_or_default();
         let n_labels = labels.len();
-        Ok(Tagger::new(
-            EnsembleTagSource::new(members, ref_keep, n_labels),
-            Labels::new(labels),
-            TaggerConfig::default(),
-        )
-        .with_verb_dict(verb_dict))
+        let src = EnsembleTagSource::new(members, ref_keep, n_labels)
+            .with_temperatures(temperatures)
+            .with_log_prob_avg(log_prob_avg);
+        Ok(Tagger::new(src, Labels::new(labels), TaggerConfig::default()).with_verb_dict(verb_dict))
     }
 }
 
@@ -690,6 +809,7 @@ fn parse_proofbird_config(
         keep_confidence: defaults.keep_confidence.unwrap_or(0.0),
         min_error_probability: defaults.min_error_prob.unwrap_or(0.0),
         max_iterations: defaults.n_iteration.unwrap_or(5),
+        ..TaggerConfig::default()
     };
     Ok((labels, meta, tagger_cfg))
 }
@@ -748,6 +868,7 @@ mod tests {
                     keep_confidence: 0.0,
                     min_error_probability: 0.0,
                     max_iterations: 3,
+                    ..TaggerConfig::default()
                 });
             let diags = tagger.grammar_diagnostics(text, &Analysis::default());
             eprintln!("{path}: {text:?} -> {diags:?}");
