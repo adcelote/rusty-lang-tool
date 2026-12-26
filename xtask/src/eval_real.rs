@@ -792,10 +792,24 @@ fn measure_sequential<S: TagSource>(
             })
             .collect();
         let final_text = apply_top1_edits(&mid_text, l4_edits);
-        for d in &mut l4_diags {
+        let mut reverted_spans = Vec::new();
+        l4_diags.retain_mut(|d| {
             let (s, e) = remap_span_to_src(d.span.start, d.span.end, &applied);
             d.span.start = s;
             d.span.end = e;
+            let is_noop = d
+                .suggestions
+                .first()
+                .zip(item.text.get(s..e))
+                .is_some_and(|(sug, orig)| sug.replacement == orig);
+            if is_noop {
+                reverted_spans.push((s, e));
+                return false;
+            }
+            true
+        });
+        if !reverted_spans.is_empty() {
+            rlt_diags.retain(|d| !reverted_spans.contains(&(d.span.start, d.span.end)));
         }
         lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         rlt_diags.extend(l4_diags);
