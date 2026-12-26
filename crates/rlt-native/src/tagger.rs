@@ -44,18 +44,23 @@ struct TaggerData {
 }
 
 /// Magic header prefixing compact v2 tagger artifacts (`RLTG2\0\0\0`).
-/// Artifacts without this prefix fall back to the legacy v1 rkyv layout (`TaggerData`).
+/// Artifacts without `RLTG2` or `RLTG3` fall back to the legacy v1 rkyv layout (`TaggerData`).
 const V2_MAGIC: &[u8; 8] = b"RLTG2\0\0\0";
 
-/// The compact v2 serialized tagger artifact:
+/// Magic header prefixing compact v3 tagger artifacts (`RLTG3\0\0\0`), usually wrapped inside
+/// [`rlt_ir::GZIP_MAGIC`]. Extends v2 by also run-length grouping consecutive same-lemma pairs
+/// inside `multi_pairs` into `(lemma_id, tagset_id)` entries referencing the shared `tagsets` table.
+const V3_MAGIC: &[u8; 8] = b"RLTG3\0\0\0";
+
+/// The compact v2/v3 serialized tagger artifact:
 ///
 /// - **Single-lemma words** (94–99.5% of entries in DE/EN/ES) store `(lemma_id, tagset_id)`
 ///   directly in the `fst::Map` `u64` value as `((lemma_id as u64) << tagset_bits) | (tagset_id + 1)`.
 ///   Because neighboring surface forms in a minimized FST share prefixes and often share the same
 ///   `lemma_id`, the FST absorbs the high bits nearly for free and eliminates the per-word side-table.
-/// - **Multi-lemma words** (≥ 2 distinct lemmas) store `(multi_idx << tagset_bits) | 0` in the FST
-///   and keep their exact original `(lemma_id, tag_id)` sequence in `multi_offsets`/`multi_pairs`,
-///   preserving 100% identical analysis order.
+/// - **Multi-lemma words** (≥ 2 distinct lemmas) store `(multi_idx << tagset_bits) | 0` in the FST:
+///   in v2 `multi_pairs` holds raw `(lemma_id, tag_id)` pairs; in v3 it holds order-preserving
+///   run-length `(lemma_id, tagset_id)` pairs referencing `tagset_offsets`/`tagset_tags`.
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct TaggerDataV2 {
     /// Serialized `fst::Map` bytes mapping surface form → packed entry value.
@@ -76,7 +81,8 @@ struct TaggerDataV2 {
     tagset_bits: u8,
     /// CSR offsets into `multi_pairs` (`multi_entries.len() + 1` entries).
     multi_offsets: Vec<u32>,
-    /// Flattened `(lemma_id, tag_id)` pairs for words with ≥ 2 distinct lemmas (original order).
+    /// Flattened pairs for words with ≥ 2 distinct lemmas: `(lemma_id, tag_id)` in v2, or
+    /// `(lemma_id, tagset_id)` in v3 (always in exact original analysis order).
     multi_pairs: Vec<(u32, u32)>,
 }
 
@@ -94,14 +100,14 @@ pub enum TaggerError {
     Invalid(String),
 }
 
-/// Decoded side-table storage for [`Tagger`]: compact v2 or legacy v1.
+/// Decoded side-table storage for [`Tagger`]: compact v2/v3 or legacy v1.
 enum EntryStore {
     /// Legacy v1 CSR `(lemma_id, tag_id)` pairs indexed by the raw FST value.
     V1 {
         entry_offsets: Vec<u32>,
         entry_pairs: Vec<(u32, u32)>,
     },
-    /// Compact v2: single-lemma entries live directly in the FST value, referencing interned
+    /// Compact v2/v3: single-lemma entries live directly in the FST value, referencing interned
     /// ordered `tagset` slices; multi-lemma entries live in `multi_*`.
     V2 {
         tagset_offsets: Vec<u32>,
@@ -110,6 +116,7 @@ enum EntryStore {
         tagset_mask: u64,
         multi_offsets: Vec<u32>,
         multi_pairs: Vec<(u32, u32)>,
+        multi_uses_tagsets: bool,
     },
 }
 
@@ -126,19 +133,25 @@ pub struct Tagger {
 enum DecodedEntry<'a> {
     Single { lemma_id: u32, tag_ids: &'a [u32] },
     Pairs(&'a [(u32, u32)]),
+    MultiTagsets(&'a [(u32, u32)]),
 }
 
 impl Tagger {
-    /// Load from the rkyv artifact bytes (native + wasm). Accepts both compact v2 (`RLTG2`) and
-    /// legacy v1 artifacts.
+    /// Load from the artifact bytes (native + wasm). Accepts gzip-wrapped or raw `RLTG3`, `RLTG2`,
+    /// and legacy v1 artifacts.
     ///
     /// # Errors
     /// Returns [`TaggerError`] if the artifact or its embedded fst is malformed.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TaggerError> {
-        if let Some(rest) = bytes.strip_prefix(V2_MAGIC) {
-            Self::from_bytes_v2(rest)
+        let decompressed =
+            rlt_ir::unwrap_gzip(bytes).map_err(|e| TaggerError::Rkyv(e.to_string()))?;
+        let inner = decompressed.as_deref().unwrap_or(bytes);
+        if let Some(rest) = inner.strip_prefix(V3_MAGIC) {
+            Self::from_bytes_v2_or_v3(rest, true)
+        } else if let Some(rest) = inner.strip_prefix(V2_MAGIC) {
+            Self::from_bytes_v2_or_v3(rest, false)
         } else {
-            Self::from_bytes_v1(bytes)
+            Self::from_bytes_v1(inner)
         }
     }
 
@@ -257,7 +270,7 @@ impl Tagger {
         Ok(out)
     }
 
-    fn from_bytes_v2(bytes: &[u8]) -> Result<Self, TaggerError> {
+    fn from_bytes_v2_or_v3(bytes: &[u8], multi_uses_tagsets: bool) -> Result<Self, TaggerError> {
         let aligned_buf;
         let aligned = if bytes.as_ptr().align_offset(16) == 0 {
             bytes
@@ -337,17 +350,13 @@ impl Tagger {
             multi_raw.len(),
             "multi_offsets",
         )?;
-        let mut multi_pairs = Vec::with_capacity(multi_raw.len());
-        for pair in multi_raw {
-            let li = pair.0.to_native();
-            let ti = pair.1.to_native();
-            if li as usize >= lemmas_len || ti as usize >= tags_len {
-                return Err(TaggerError::Invalid(format!(
-                    "multi pair ({li}, {ti}) out of bounds ({lemmas_len} lemmas, {tags_len} tags)"
-                )));
-            }
-            multi_pairs.push((li, ti));
-        }
+        let tagsets_len = tagset_offsets.len() - 1;
+        let second_limit = if multi_uses_tagsets {
+            tagsets_len
+        } else {
+            tags_len
+        };
+        let multi_pairs = Self::validate_pairs(multi_raw, lemmas_len, second_limit)?;
 
         Ok(Self {
             fst,
@@ -361,8 +370,28 @@ impl Tagger {
                 tagset_mask,
                 multi_offsets,
                 multi_pairs,
+                multi_uses_tagsets,
             },
         })
+    }
+
+    fn validate_pairs(
+        raw: &[rkyv::tuple::ArchivedTuple2<rkyv::rend::u32_le, rkyv::rend::u32_le>],
+        lemmas_len: usize,
+        second_limit: usize,
+    ) -> Result<Vec<(u32, u32)>, TaggerError> {
+        let mut out = Vec::with_capacity(raw.len());
+        for pair in raw {
+            let li = pair.0.to_native();
+            let ti = pair.1.to_native();
+            if li as usize >= lemmas_len || ti as usize >= second_limit {
+                return Err(TaggerError::Invalid(format!(
+                    "multi pair ({li}, {ti}) out of bounds ({lemmas_len} lemmas, {second_limit} limit)"
+                )));
+            }
+            out.push((li, ti));
+        }
+        Ok(out)
     }
 
     #[inline]
@@ -392,6 +421,7 @@ impl Tagger {
                 tagset_mask,
                 multi_offsets,
                 multi_pairs,
+                multi_uses_tagsets,
             } => {
                 let low = val & *tagset_mask;
                 let high = val >> *tagset_bits;
@@ -399,7 +429,12 @@ impl Tagger {
                     let idx = usize::try_from(high).ok()?;
                     let start = *multi_offsets.get(idx)? as usize;
                     let end = *multi_offsets.get(idx + 1)? as usize;
-                    Some(DecodedEntry::Pairs(multi_pairs.get(start..end)?))
+                    let slice = multi_pairs.get(start..end)?;
+                    if *multi_uses_tagsets {
+                        Some(DecodedEntry::MultiTagsets(slice))
+                    } else {
+                        Some(DecodedEntry::Pairs(slice))
+                    }
                 } else {
                     let lemma_id = u32::try_from(high).ok()?;
                     if (lemma_id as usize) + 1 >= self.lemma_offsets.len() {
@@ -425,6 +460,21 @@ impl Tagger {
             .or_else(|| self.fst.get(word.to_lowercase().as_bytes()))
     }
 
+    fn tagset_slice(&self, ts_id: u32) -> &[u32] {
+        let EntryStore::V2 {
+            tagset_offsets,
+            tagset_tags,
+            ..
+        } = &self.store
+        else {
+            return &[];
+        };
+        let i = ts_id as usize;
+        let start = tagset_offsets[i] as usize;
+        let end = tagset_offsets[i + 1] as usize;
+        &tagset_tags[start..end]
+    }
+
     fn push_entry(&self, entry: DecodedEntry<'_>, token: &mut Token) -> bool {
         match entry {
             DecodedEntry::Single { lemma_id, tag_ids } => {
@@ -442,6 +492,20 @@ impl Tagger {
                     push_unique(&mut token.lemmas, self.lemma(li));
                 }
                 !pairs.is_empty()
+            }
+            DecodedEntry::MultiTagsets(runs) => {
+                let mut any = false;
+                for &(li, ts_id) in runs {
+                    let tag_ids = self.tagset_slice(ts_id);
+                    for &ti in tag_ids {
+                        push_unique(&mut token.tags, &self.tags[ti as usize]);
+                    }
+                    if !tag_ids.is_empty() {
+                        push_unique(&mut token.lemmas, self.lemma(li));
+                        any = true;
+                    }
+                }
+                any
             }
         }
     }
@@ -465,6 +529,19 @@ impl Tagger {
                     tag: self.tags[ti as usize].to_string(),
                 })
                 .collect(),
+            DecodedEntry::MultiTagsets(runs) => {
+                let mut out = Vec::new();
+                for &(li, ts_id) in runs {
+                    let lemma = self.lemma(li);
+                    for &ti in self.tagset_slice(ts_id) {
+                        out.push(WordData {
+                            lemma: lemma.to_owned(),
+                            tag: self.tags[ti as usize].to_string(),
+                        });
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -654,9 +731,35 @@ fn sort_tagsets_by_freq(
     })
 }
 
-/// Build the tagger artifact bytes in the compact v2 (`RLTG2`) format from a word → analyses map
-/// (offline). The `BTreeMap` gives the sorted key order the fst requires; keys are used verbatim
-/// (case-sensitive).
+fn push_multi_runs(
+    entry: &[(u32, u32)],
+    intern_tagset: &mut impl FnMut(Vec<u32>) -> usize,
+    multi_offsets: &mut Vec<u32>,
+    multi_pairs: &mut Vec<(u32, u32)>,
+) -> Result<usize, TaggerError> {
+    let multi_idx = multi_offsets.len() - 1;
+    let mut i = 0;
+    while i < entry.len() {
+        let li = entry[i].0;
+        let mut tseq = vec![entry[i].1];
+        i += 1;
+        while i < entry.len() && entry[i].0 == li {
+            tseq.push(entry[i].1);
+            i += 1;
+        }
+        let raw_ts = u32::try_from(intern_tagset(tseq))
+            .map_err(|_| TaggerError::Invalid("tagset id exceeds u32".to_owned()))?;
+        multi_pairs.push((li, raw_ts));
+    }
+    let end = u32::try_from(multi_pairs.len())
+        .map_err(|_| TaggerError::Invalid("multi pair table exceeds u32".to_owned()))?;
+    multi_offsets.push(end);
+    Ok(multi_idx)
+}
+
+/// Build the tagger artifact bytes in the compact v3 (`RLTG3` + `RLGZ1`) format from a word →
+/// analyses map (offline). The `BTreeMap` gives the sorted key order the fst requires; keys are
+/// used verbatim (case-sensitive).
 ///
 /// # Errors
 /// Returns [`TaggerError`] if the fst cannot be built, an offset overflows `u32`, or the side-table
@@ -712,9 +815,8 @@ pub fn build_artifact(words: &BTreeMap<String, Vec<WordData>>) -> Result<Vec<u8>
             entry.push((li, ti));
         }
 
-        let pe = if let (true, Some(lemma_id)) = (single_lemma, first_lemma) {
-            let tseq: Vec<u32> = entry.iter().map(|&(_, ti)| ti).collect();
-            let raw_ts = if let Some(&id) = tagset_ids.get(&tseq) {
+        let mut intern_tagset = |tseq: Vec<u32>| -> usize {
+            if let Some(&id) = tagset_ids.get(&tseq) {
                 tagset_counts[id] += 1;
                 id
             } else {
@@ -723,20 +825,31 @@ pub fn build_artifact(words: &BTreeMap<String, Vec<WordData>>) -> Result<Vec<u8>
                 tagset_counts.push(1);
                 tagset_ids.insert(tseq, id);
                 id
-            };
+            }
+        };
+
+        let pe = if let (true, Some(lemma_id)) = (single_lemma, first_lemma) {
+            let tseq: Vec<u32> = entry.iter().map(|&(_, ti)| ti).collect();
+            let raw_ts = intern_tagset(tseq);
             PendingEntry::Single { lemma_id, raw_ts }
         } else {
-            let multi_idx = multi_offsets.len() - 1;
-            multi_pairs.extend_from_slice(&entry);
-            let end = u32::try_from(multi_pairs.len())
-                .map_err(|_| TaggerError::Invalid("multi pair table exceeds u32".to_owned()))?;
-            multi_offsets.push(end);
+            // Order-preserving run-length grouping of consecutive same-lemma pairs.
+            let multi_idx = push_multi_runs(
+                &entry,
+                &mut intern_tagset,
+                &mut multi_offsets,
+                &mut multi_pairs,
+            )?;
             PendingEntry::Multi(multi_idx)
         };
         pending.push((word.as_bytes(), pe));
     }
 
     let ts = sort_tagsets_by_freq(&tagsets, &tagset_counts)?;
+    for pair in &mut multi_pairs {
+        pair.1 = u32::try_from(ts.remap[pair.1 as usize])
+            .map_err(|_| TaggerError::Invalid("remapped tagset id exceeds u32".to_owned()))?;
+    }
     let fst_bytes = build_fst_v2(pending, &ts.remap, ts.bits)?;
     let data = TaggerDataV2 {
         fst_bytes,
@@ -752,10 +865,10 @@ pub fn build_artifact(words: &BTreeMap<String, Vec<WordData>>) -> Result<Vec<u8>
     };
     let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&data)
         .map_err(|e| TaggerError::Rkyv(e.to_string()))?;
-    let mut out = Vec::with_capacity(V2_MAGIC.len() + payload.len());
-    out.extend_from_slice(V2_MAGIC);
-    out.extend_from_slice(&payload);
-    Ok(out)
+    let mut framed = Vec::with_capacity(V3_MAGIC.len() + payload.len());
+    framed.extend_from_slice(V3_MAGIC);
+    framed.extend_from_slice(&payload);
+    rlt_ir::wrap_gzip(&framed).map_err(|e| TaggerError::Rkyv(e.to_string()))
 }
 
 #[cfg(test)]
@@ -835,17 +948,18 @@ mod tests {
         let err = Tagger::from_bytes(&bad_v1).err().expect("rejected v1");
         assert!(matches!(err, TaggerError::Fst(_)), "{err}");
 
-        // Compact v2 checksum rejection.
-        let good_v2 = build_artifact(&words).expect("builds v2");
-        let mut data_v2 = rkyv::from_bytes::<TaggerDataV2, rkyv::rancor::Error>(
-            &rlt_ir::align_bytes(&good_v2[V2_MAGIC.len()..]),
+        // Compact v3 (RLTG3 + RLGZ1) checksum rejection.
+        let good_v3 = build_artifact(&words).expect("builds v3");
+        let inner_v3 = rlt_ir::unwrap_gzip(&good_v3).unwrap().unwrap();
+        let mut data_v3 = rkyv::from_bytes::<TaggerDataV2, rkyv::rancor::Error>(
+            &rlt_ir::align_bytes(&inner_v3[V3_MAGIC.len()..]),
         )
-        .expect("reads v2");
-        data_v2.fst_bytes[10] ^= 0x40;
-        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&data_v2).expect("writes v2");
-        let mut bad_v2 = V2_MAGIC.to_vec();
-        bad_v2.extend_from_slice(&payload);
-        let err = Tagger::from_bytes(&bad_v2).err().expect("rejected v2");
+        .expect("reads v3");
+        data_v3.fst_bytes[10] ^= 0x40;
+        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&data_v3).expect("writes v3");
+        let mut bad_v3 = V3_MAGIC.to_vec();
+        bad_v3.extend_from_slice(&payload);
+        let err = Tagger::from_bytes(&bad_v3).err().expect("rejected v3");
         assert!(matches!(err, TaggerError::Fst(_)), "{err}");
     }
 
@@ -869,16 +983,17 @@ mod tests {
         assert!(matches!(err, TaggerError::Invalid(_)), "{err}");
         assert!(Tagger::from_bytes(&good_v1).is_ok());
 
-        // Compact v2 bounds checks (tagset tag + multi pair).
-        let good_v2 = build_artifact(&map).expect("builds v2");
-        assert!(Tagger::from_bytes(&good_v2).is_ok());
+        // Compact v3 bounds checks (tagset tag + multi pair tagset id).
+        let good_v3 = build_artifact(&map).expect("builds v3");
+        assert!(Tagger::from_bytes(&good_v3).is_ok());
+        let inner_v3 = rlt_ir::unwrap_gzip(&good_v3).unwrap().unwrap();
 
         let mut bad_ts = rkyv::from_bytes::<TaggerDataV2, rkyv::rancor::Error>(
-            &rlt_ir::align_bytes(&good_v2[V2_MAGIC.len()..]),
+            &rlt_ir::align_bytes(&inner_v3[V3_MAGIC.len()..]),
         )
-        .expect("reads v2");
+        .expect("reads v3");
         bad_ts.tagset_tags[0] = 99;
-        let mut buf = V2_MAGIC.to_vec();
+        let mut buf = V3_MAGIC.to_vec();
         buf.extend_from_slice(&rkyv::to_bytes::<rkyv::rancor::Error>(&bad_ts).expect("writes"));
         assert!(matches!(
             Tagger::from_bytes(&buf).err().expect("rejected"),
@@ -886,11 +1001,11 @@ mod tests {
         ));
 
         let mut bad_multi = rkyv::from_bytes::<TaggerDataV2, rkyv::rancor::Error>(
-            &rlt_ir::align_bytes(&good_v2[V2_MAGIC.len()..]),
+            &rlt_ir::align_bytes(&inner_v3[V3_MAGIC.len()..]),
         )
-        .expect("reads v2");
-        bad_multi.multi_pairs[0].0 = 99;
-        let mut buf = V2_MAGIC.to_vec();
+        .expect("reads v3");
+        bad_multi.multi_pairs[0].1 = 99;
+        let mut buf = V3_MAGIC.to_vec();
         buf.extend_from_slice(&rkyv::to_bytes::<rkyv::rancor::Error>(&bad_multi).expect("writes"));
         assert!(matches!(
             Tagger::from_bytes(&buf).err().expect("rejected"),
@@ -914,6 +1029,16 @@ mod tests {
         words.insert(
             "left".to_owned(),
             vec![wd("leave", "VBD"), wd("leave", "VBN"), wd("left", "JJ")],
+        );
+        // Interleaved lemmas must preserve exact analysis order.
+        words.insert(
+            "mix".to_owned(),
+            vec![
+                wd("alpha", "T1"),
+                wd("alpha", "T2"),
+                wd("beta", "T3"),
+                wd("alpha", "T4"),
+            ],
         );
         let t1 = Tagger::from_bytes(&build_artifact_v1(&words).unwrap()).unwrap();
         let t2 = Tagger::from_bytes(&build_artifact(&words).unwrap()).unwrap();
