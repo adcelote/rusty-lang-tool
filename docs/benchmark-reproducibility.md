@@ -477,18 +477,18 @@ Combined bundle (all three languages **under Mobile max `400 MB`**, **100% comme
 |---|---|---:|---:|---:|---:|---:|
 | **EN** | `en-spell-500` | `55.60%` | `61.2%` | **`61.3%`** (`275/161/225`, `rb-qhead`, `0.2/0.66`) | **`+5.7 pp`** | `33.0 / 27.5 ms` |
 | **EN** | `jfleg-test` | `33.02%` | `33.5%` | **`35.2%`** (`427/652/1329`, no `--spell-lm`) | **`+2.2 pp`** | `65.1 / 55.7 ms` |
-| **DE** | `fm-test` (full) | `30.91%` | `32.8%` | **`35.9%`** (`993/1349/3454`, `me=0.45`, P `42.4%`) | **`+5.0 pp`** | `58.2 / 46.3 ms` |
+| **DE** | `fm-test` (full) | `30.91%` | `32.8%` | **`36.0%`** (`995/1349/3452`, `me=0.20`, P `42.4%`) | **`+5.1 pp`** | `59.5 / 47.4 ms` |
 | **ES** | `cows-es-full` | `22.40%` | `22.4%` | **`24.7%`** (`1081/2652/5839`, `me=0.45`, P `29.0%`) | **`+2.3 pp`** | `46.7 / 37.7 ms` |
 
-*Added L4-only precision on learner corpora: **`65.2%` on DE** (`+146 TP / +78 FP` vs `L1+L2`) and **`70.1%` on ES** (`+136 TP / +58 FP` vs `L1+L2`).*
+*Added L4-only precision on learner corpora: **`65.5%` on DE** (`+148 TP / +78 FP` vs `L1+L2`) and **`70.1%` on ES** (`+136 TP / +58 FP` vs `L1+L2`).*
 
 ### Clean Scientific Prose FPs (`--sci-glossary` + PascalCase Guard + L4 Guards)
 
-| Suite | LT 6.8 total | Pre-v107 RLT (L1 / L4) | **Post-v110 RLT (L1 / L4 / total)** | L4 alert rate |
+| Suite | LT 6.8 total | Pre-v107 RLT (L1 / L4) | **Post-v111 RLT (L1 / L4 / total)** | L4 alert rate |
 |---|---:|---:|---:|---:|
 | `arxiv-clean` (EN, 999) | `644` (`463` L1) | `459` / `189` (`829` tot) | **`311` / `142` (`634` tot, `-23.5%`)** | `14.2%` |
 | `de_sci_500` (DE, 352) | `212` (`131` L1) | `153` / — (`240` tot) | **`132` / `6` (`225` tot)** | **`1.7%`** |
-| `es_sci_500` (ES, 500) | `392` (`315` L1) | `308` / — (`386` tot) | **`283` / `5` (`366` tot)** | **`1.0%`** |
+| `es_sci_500` (ES, 500) | `392` (`315` L1) | `308` / — (`386` tot) | **`283` / `4` (`364` tot)** | **`0.8%`** |
 
 ---
 
