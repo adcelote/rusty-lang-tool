@@ -91,7 +91,9 @@ pub(crate) fn spelling_diagnostics<E: Engine>(
                 .text
                 .chars()
                 .any(char::is_alphanumeric);
-        if (preceded_by_host_dot && is_domain_tld(&token.text))
+        if (preceded_by_host_dot
+            && (is_domain_tld(&token.text) || is_file_extension(&token.text)))
+            || is_code_or_directive_token(&analysis.tokens, i)
             || is_camel_tech_word(&token.text)
             || (has_dedicated_speller && is_in_known_multiword_phrase(engine, &analysis.tokens, i))
         {
@@ -207,6 +209,73 @@ fn is_domain_tld(word: &str) -> bool {
             | "ai"
             | "dev"
     )
+}
+
+/// Common scientific, code, archive, and office file extensions when immediately preceded by
+/// `<alnum>.` (e.g. `report.pdf`, `harmlos.txt`, `Antivirus.exe`, `aufnahme_datei.nut`).
+fn is_file_extension(word: &str) -> bool {
+    matches!(
+        word,
+        "txt"
+            | "exe"
+            | "pdf"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "svg"
+            | "eps"
+            | "tex"
+            | "bib"
+            | "py"
+            | "rs"
+            | "js"
+            | "ts"
+            | "md"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "wav"
+            | "mp3"
+            | "mp4"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "nut"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "sql"
+            | "log"
+            | "cfg"
+            | "ini"
+    )
+}
+
+/// Skip tokens directly glued to `#` (directives/hashtags like `#cs`, `#comments-start`) or `_`
+/// (snake_case identifiers and filenames like `aufnahme_datei`).
+fn is_code_or_directive_token(tokens: &[crate::Token], idx: usize) -> bool {
+    let tok = &tokens[idx];
+    let prev = idx
+        .checked_sub(1)
+        .and_then(|p| tokens.get(p))
+        .filter(|p| p.span.end == tok.span.start);
+    let next = tokens
+        .get(idx + 1)
+        .filter(|n| n.span.start == tok.span.end);
+    prev.is_some_and(|p| p.text == "#" || p.text == "_") || next.is_some_and(|n| n.text == "_")
 }
 
 fn is_camel_tech_word(word: &str) -> bool {
@@ -2799,5 +2868,48 @@ mod tests {
         assert_eq!(top("ma\u{0301}s")[0], "más");
         assert_eq!(top("E\u{0301}l")[0], "Él");
         assert_eq!(top("esta\u{0301}")[0], "está");
+    }
+
+    #[test]
+    fn skips_file_extensions_hash_directives_and_snake_case() {
+        struct SimpleEngine;
+        impl Engine for SimpleEngine {
+            fn analyze(&self, _text: &str) -> Analysis {
+                Analysis::default()
+            }
+            fn is_known(&self, word: &str) -> bool {
+                matches!(word, "See" | "and" | "or" | "harmlos" | "data")
+            }
+            fn is_spelled_correctly(&self, word: &str) -> bool {
+                self.is_known(word)
+            }
+            fn checks_two_letter_words(&self) -> bool {
+                true
+            }
+        }
+        let tok = |text: &str, start: usize| crate::Token {
+            text: text.to_owned(),
+            span: Span {
+                start,
+                end: start + text.len(),
+            },
+            ..crate::Token::default()
+        };
+        let analysis = Analysis {
+            tokens: vec![
+                tok("harmlos", 0),
+                tok(".", 7),
+                tok("txt", 8),
+                tok("#", 12),
+                tok("cs", 13),
+                tok("aufnahme", 16),
+                tok("_", 24),
+                tok("datei", 25),
+                tok("recieve", 31),
+            ],
+        };
+        let diags = spelling_diagnostics(&SimpleEngine, &analysis, ASCII_ALPHABET, "typo", 0);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].span, Span { start: 31, end: 38 });
     }
 }
