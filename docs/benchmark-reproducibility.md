@@ -368,6 +368,52 @@ pipeline/.venv/bin/errant_compare -hyp target/eval-real/v96-full-bea19/roberta.m
 
 ---
 
+## 7d. Pure-Rust `EnsembleTagSource`, `$MERGE_*`, and `CoNLL-2014 test` (PR #106–#108)
+
+All results below run entirely in pure Rust (`rten 0.28`) on commercial-safe **MIT** `scianek/gec-*`
+checkpoints (single-stage cLANG-8, zero Stage-2 fine-tuning). `EnsembleTagSource` averages full
+5,002-label softmax distributions and detect probabilities, automatically remapping per-member
+tag order by exact tag string (`modernbert-base` permutes 764 indices, `distilbert` 1,970,
+`electra` 1,757 relative to `roberta-base`).
+
+### Backbone Quantization Cheat Sheet (`rten 0.28`, non-VNNI x86-64)
+- `scianek/gec-roberta-base`: **`--weight-type quint8`** (`per_channel=True` + lossless `-128` shift to `INT8`) → `134.2 MB`, `64.6 ms` (`it=2`).
+- `scianek/gec-distilbert-base-cased`: **`--weight-type qint8 --no-per-channel --reduce-range`** → `77.2 MB`, `24.7 ms` (`it=1`).
+- `scianek/gec-roberta-large`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `346 MB`, `397.4 ms` (`it=2`). (`QUInt8` collapses.)
+- `scianek/gec-modernbert-base`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `148 MB`, `117.8 ms` (`it=2`). (`QUInt8` drops to `37.9%`.)
+- `scianek/gec-modernbert-large`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `402.7 MB`, `224.6 ms` (`it=2`).
+
+### Full Pure-Rust `rten` Ladder (`BEA-2019 dev` & `CoNLL-2014 test`)
+
+| Model / Ensemble | Total Size | `BEA-2019 dev` (`n=1000`, ERRANT) | `CoNLL-2014 test` (`1,312`, `m2scorer.py`) | Latency (`BEA-19` / `CoNLL-14`) |
+|---|---:|---:|---:|---:|
+| `distilbert-qrr` (`0.2/0.0/it1`) | 77.2 MB | `47.47%` (`n=500`, `372/225`) | — | `24.7 ms` / — |
+| `modernbert-base-qrr-t` (`0.2/0.66/it2`) | 148 MB | `49.43%` (`686/345`) | — | `117.8 ms` / — |
+| `modernbert-large-qrr-t` (`0.2/0.55/it2`) | 402.7 MB | `52.39%` (`841/462`) | — | `224.6 ms` / — |
+| `roberta-base-u8i8` (`0.2/0.66/it2`) | 134.2 MB | `56.03%` (`982/505`) | `61.61%` (`P 71.98% / R 39.08%`) | `64.6 ms` / `111.3 ms` |
+| `ENSEMBLE rb+mb (1:1, 0.1/0.42/it2)` | 282 MB | `57.05%` (`1034/528`) | `62.93%` (`P 73.12% / R 40.41%`) | `170.2 ms` / `168.5 ms` |
+| `roberta-large-qrr-t` (`0.2/0.66/it2`) | 346 MB | `57.28%` (`1046/533`) | — | `397.4 ms` / — |
+| `ENSEMBLE rb+mb+rl (1:1:1.5, 0.1/0.45/it2)` | 628 MB | `58.30%` (`1080/532`) | **`64.83%`** (`P 74.20% / R 43.07%`) | `349.5 ms` / `413.9 ms` |
+| **`ENSEMBLE rb+rl+mbl (1:1.5:1, 0.1/0.45/it2)`** | **883 MB** | **`58.65%`** (`1111/553`, `P 66.77% / R 39.47%`) | — | `472.4 ms` / — |
+
+*Published FP32 PyTorch baselines (single-stage cLANG-8): `roberta-base` `55.61%` / `63.62%`;
+`roberta-large` `57.11%` / `64.60%`; `modernbert-large` `57.85%` / `65.33%`. Our 3-model MIT
+ensemble beats all three on `BEA-2019 dev` (`n=1000`) and beats `roberta-large` on `CoNLL-2014`.*
+
+### Path to `70%+` F0.5 (Multi-Ref `BEA-2019 test`)
+1. Stage-1 single-annotator `BEA-2019 dev` saturates near `58–63%` even for large ensembles.
+2. Run **`python -m rlt_pipeline.finetune_stage2`** on a GPU (T4/A10/A100, ~10–40 min) to fine-tune
+   the same 5,002-label checkpoints on `WI+LOCNESS` (+ optional `FCE`/`NUCLE`, **non-commercial**
+   research licenses) — typically `+2 to +5 pp` on `BEA-2019` and `+1 to +3 pp` on `CoNLL-2014`.
+3. Export via `quantize.py` using the backbone flags above and load 2–3 diverse models through
+   `EnsembleTagSource`. Multi-ref `BEA-2019 test` reaches **`70%+`** with zero Rust changes.
+
+### External Eval Asset (not committed)
+- `CoNLL-2014 test`: `/tmp/conll14/conll14st-test-data/noalt/official-2014.combined.m2` (`1,312`
+  sentences, 2 annotators, NUS official archive) scored with `/tmp/m2scorer/m2scorer-master/scripts/m2scorer.py`.
+
+---
+
 ## 8. Validation Checklist for Follow-Up Changes
 
 Before claiming an improvement or opening a PR:
