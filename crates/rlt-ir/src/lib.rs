@@ -384,20 +384,101 @@ pub fn quantize_ngram_count(count: u64) -> u8 {
     q.clamp(0.0, 255.0) as u8
 }
 
-/// Serialize a [`SpellLmModel`] to `rkyv` bytes.
+const SPELL_LM_MAGIC: &[u8; 4] = b"RLSL";
+const SPELL_LM_VERSION: u8 = 1;
+
+/// Serialize a [`SpellLmModel`] to the compact columnar delta+varint `RLSL1` format.
+///
+/// Replaces rkyv's padded 12-byte `(u32, u32, u8)` bigram structs with three homogeneous columns:
+/// delta-varint `prev`, within-run delta-varint `next`, and raw `u8` quantized scores.
 ///
 /// # Errors
-/// Returns an `rkyv` serialization error if encoding fails.
+/// Infallible in practice (signature preserved for existing callers).
 pub fn serialize_spell_lm(model: &SpellLmModel) -> Result<Vec<u8>, rkyv::rancor::Error> {
-    rkyv::to_bytes::<rkyv::rancor::Error>(model).map(rkyv::util::AlignedVec::into_vec)
+    let mut out = Vec::new();
+    out.extend_from_slice(SPELL_LM_MAGIC);
+    out.push(SPELL_LM_VERSION);
+    write_len(&mut out, model.vocab.len());
+    for s in &model.vocab {
+        write_str(&mut out, s);
+    }
+    write_len(&mut out, model.unigrams.len());
+    out.extend_from_slice(&model.unigrams);
+    write_len(&mut out, model.bigrams.len());
+    let mut prev_a = 0u32;
+    for &(a, _, _) in &model.bigrams {
+        write_varint(&mut out, u64::from(a.wrapping_sub(prev_a)));
+        prev_a = a;
+    }
+    for (i, &(a, b, _)) in model.bigrams.iter().enumerate() {
+        if i > 0 && model.bigrams[i - 1].0 == a {
+            write_varint(&mut out, u64::from(b.wrapping_sub(model.bigrams[i - 1].1)));
+        } else {
+            write_varint(&mut out, u64::from(b));
+        }
+    }
+    for &(_, _, score) in &model.bigrams {
+        out.push(score);
+    }
+    Ok(out)
 }
 
-/// Deserialize a [`SpellLmModel`] from `rkyv` bytes.
+fn decode_spell_lm_v1(bytes: &[u8]) -> Result<SpellLmModel, ConfusionDecodeError> {
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != SPELL_LM_MAGIC || r.byte()? != SPELL_LM_VERSION {
+        return Err(ConfusionDecodeError("bad spell-lm magic or version"));
+    }
+    let n_vocab = r.count()?;
+    let mut vocab = Vec::with_capacity(r.cap(n_vocab));
+    for _ in 0..n_vocab {
+        vocab.push(r.string()?);
+    }
+    let n_uni = r.count()?;
+    let unigrams = r.take(n_uni)?.to_vec();
+    let n_bi = r.count()?;
+    let mut col_a = Vec::with_capacity(r.cap(n_bi));
+    let mut prev = 0u32;
+    for _ in 0..n_bi {
+        prev = prev.wrapping_add(r.u32v()?);
+        col_a.push(prev);
+    }
+    let mut col_b: Vec<u32> = Vec::with_capacity(r.cap(n_bi));
+    for i in 0..n_bi {
+        let delta = r.u32v()?;
+        let val = if i > 0 && col_a[i] == col_a[i - 1] {
+            col_b[i - 1].wrapping_add(delta)
+        } else {
+            delta
+        };
+        col_b.push(val);
+    }
+    let scores = r.take(n_bi)?;
+    let mut bigrams = Vec::with_capacity(r.cap(n_bi));
+    for i in 0..n_bi {
+        bigrams.push((col_a[i], col_b[i], scores[i]));
+    }
+    if r.remaining() != 0 {
+        return Err(ConfusionDecodeError("trailing bytes in spell-lm"));
+    }
+    Ok(SpellLmModel {
+        vocab,
+        unigrams,
+        bigrams,
+    })
+}
+
+/// Deserialize a [`SpellLmModel`] from compact `RLSL1` bytes (falling back to legacy `rkyv`).
 ///
 /// # Errors
-/// Returns an error if `bytes` is not a valid archived [`SpellLmModel`].
+/// Returns an error if `bytes` is not a valid `RLSL1` or legacy archived [`SpellLmModel`].
 pub fn deserialize_spell_lm(bytes: &[u8]) -> Result<SpellLmModel, rkyv::rancor::Error> {
-    rkyv::from_bytes::<SpellLmModel, rkyv::rancor::Error>(bytes)
+    if bytes.starts_with(SPELL_LM_MAGIC) {
+        decode_spell_lm_v1(bytes).map_err(|e| {
+            <rkyv::rancor::Error as rkyv::rancor::Source>::new(e)
+        })
+    } else {
+        rkyv::from_bytes::<SpellLmModel, rkyv::rancor::Error>(&align_bytes(bytes))
+    }
 }
 
 // ── L3 confusion artifact codec ──────────────────────────────────────────────────────────────
@@ -1390,6 +1471,33 @@ mod tests {
         for cut in 0..good.len() {
             // Every truncation of a valid artifact must error, never panic.
             let _ = deserialize_confusion(&good[..cut]);
+        }
+    }
+
+    #[test]
+    fn spell_lm_round_trips_and_reads_legacy_rkyv() {
+        let model = SpellLmModel {
+            vocab: vec!["the".into(), "cat".into(), "sat".into(), "mat".into()],
+            unigrams: vec![200, 120, 90, 80],
+            bigrams: vec![(0, 1, 150), (0, 3, 100), (1, 2, 110), (2, 0, 95)],
+        };
+        let compact = serialize_spell_lm(&model).expect("serialize RLSL1");
+        assert!(compact.starts_with(SPELL_LM_MAGIC));
+        let back = deserialize_spell_lm(&compact).expect("deserialize RLSL1");
+        assert_eq!(back.vocab, model.vocab);
+        assert_eq!(back.unigrams, model.unigrams);
+        assert_eq!(back.bigrams, model.bigrams);
+
+        // Legacy rkyv fallback.
+        let legacy = rkyv::to_bytes::<rkyv::rancor::Error>(&model).expect("legacy rkyv");
+        let back_legacy = deserialize_spell_lm(&legacy).expect("deserialize legacy");
+        assert_eq!(back_legacy.vocab, model.vocab);
+        assert_eq!(back_legacy.unigrams, model.unigrams);
+        assert_eq!(back_legacy.bigrams, model.bigrams);
+
+        // Truncation never panics.
+        for cut in 0..compact.len() {
+            assert!(deserialize_spell_lm(&compact[..cut]).is_err());
         }
     }
 }
