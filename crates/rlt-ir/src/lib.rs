@@ -493,7 +493,9 @@ pub fn serialize_spell_lm(model: &SpellLmModel) -> Result<Vec<u8>, rkyv::rancor:
     for &(_, _, score) in &model.bigrams {
         out.push(score);
     }
-    Ok(out)
+    wrap_gzip(&out).map_err(|e| {
+        <rkyv::rancor::Error as rkyv::rancor::Source>::new(GzipArtifactError(e.to_string()))
+    })
 }
 
 fn decode_spell_lm_v1(bytes: &[u8]) -> Result<SpellLmModel, ConfusionDecodeError> {
@@ -540,17 +542,19 @@ fn decode_spell_lm_v1(bytes: &[u8]) -> Result<SpellLmModel, ConfusionDecodeError
     })
 }
 
-/// Deserialize a [`SpellLmModel`] from compact `RLSL1` bytes (falling back to legacy `rkyv`).
+/// Deserialize a [`SpellLmModel`] from gzipped/raw `RLSL1` bytes (falling back to legacy `rkyv`).
 ///
 /// # Errors
 /// Returns an error if `bytes` is not a valid `RLSL1` or legacy archived [`SpellLmModel`].
 pub fn deserialize_spell_lm(bytes: &[u8]) -> Result<SpellLmModel, rkyv::rancor::Error> {
-    if bytes.starts_with(SPELL_LM_MAGIC) {
-        decode_spell_lm_v1(bytes).map_err(|e| {
+    let owned = unwrap_gzip_rkyv(bytes)?;
+    let inner = owned.as_deref().unwrap_or(bytes);
+    if inner.starts_with(SPELL_LM_MAGIC) {
+        decode_spell_lm_v1(inner).map_err(|e| {
             <rkyv::rancor::Error as rkyv::rancor::Source>::new(e)
         })
     } else {
-        rkyv::from_bytes::<SpellLmModel, rkyv::rancor::Error>(&align_bytes(bytes))
+        rkyv::from_bytes::<SpellLmModel, rkyv::rancor::Error>(&align_bytes(inner))
     }
 }
 
@@ -661,7 +665,7 @@ pub fn serialize_confusion(model: &ConfusionModel) -> Vec<u8> {
     write_triples(&mut out, &model.bigrams);
     write_triples(&mut out, &model.left_pos);
     write_triples(&mut out, &model.right_pos);
-    out
+    wrap_gzip(&out).unwrap_or(out)
 }
 
 /// Bounds-checked cursor over the artifact bytes — every read returns `Err` rather than panicking, so
@@ -818,7 +822,9 @@ fn decode_confusion(bytes: &[u8]) -> Result<ConfusionModel, ConfusionDecodeError
 /// Returns an error if `bytes` is not a valid confusion artifact (bad magic/version, truncated, or
 /// malformed) — never panics, so it is safe on untrusted input.
 pub fn deserialize_confusion(bytes: &[u8]) -> Result<ConfusionModel, rkyv::rancor::Error> {
-    decode_confusion(bytes).map_err(rkyv::rancor::Source::new)
+    let owned = unwrap_gzip_rkyv(bytes)?;
+    let inner = owned.as_deref().unwrap_or(bytes);
+    decode_confusion(inner).map_err(rkyv::rancor::Source::new)
 }
 
 /// One element of a rule's pattern. Known constructs get explicit variants; the `<filter>` escape
@@ -1559,7 +1565,9 @@ mod tests {
             bigrams: vec![(0, 1, 150), (0, 3, 100), (1, 2, 110), (2, 0, 95)],
         };
         let compact = serialize_spell_lm(&model).expect("serialize RLSL1");
-        assert!(compact.starts_with(SPELL_LM_MAGIC));
+        assert!(compact.starts_with(GZIP_MAGIC));
+        let inner = unwrap_gzip(&compact).expect("gunzip").expect("wrapped");
+        assert!(inner.starts_with(SPELL_LM_MAGIC));
         let back = deserialize_spell_lm(&compact).expect("deserialize RLSL1");
         assert_eq!(back.vocab, model.vocab);
         assert_eq!(back.unigrams, model.unigrams);
