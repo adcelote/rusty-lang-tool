@@ -43,6 +43,43 @@ struct TaggerData {
     entries: Vec<Vec<(u32, u32)>>,
 }
 
+/// Magic header prefixing compact v2 tagger artifacts (`RLTG2\0\0\0`).
+/// Artifacts without this prefix fall back to the legacy v1 rkyv layout (`TaggerData`).
+const V2_MAGIC: &[u8; 8] = b"RLTG2\0\0\0";
+
+/// The compact v2 serialized tagger artifact:
+///
+/// - **Single-lemma words** (94–99.5% of entries in DE/EN/ES) store `(lemma_id, tagset_id)`
+///   directly in the `fst::Map` `u64` value as `((lemma_id as u64) << tagset_bits) | (tagset_id + 1)`.
+///   Because neighboring surface forms in a minimized FST share prefixes and often share the same
+///   `lemma_id`, the FST absorbs the high bits nearly for free and eliminates the per-word side-table.
+/// - **Multi-lemma words** (≥ 2 distinct lemmas) store `(multi_idx << tagset_bits) | 0` in the FST
+///   and keep their exact original `(lemma_id, tag_id)` sequence in `multi_offsets`/`multi_pairs`,
+///   preserving 100% identical analysis order.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct TaggerDataV2 {
+    /// Serialized `fst::Map` bytes mapping surface form → packed entry value.
+    fst_bytes: Vec<u8>,
+    /// Concatenated UTF-8 lemma strings, indexed by `lemma_offsets`.
+    lemma_bytes: Vec<u8>,
+    /// CSR offsets into `lemma_bytes` (`lemmas.len() + 1` entries).
+    lemma_offsets: Vec<u32>,
+    /// Concatenated UTF-8 tag strings, indexed by `tag_offsets`.
+    tag_bytes: Vec<u8>,
+    /// CSR offsets into `tag_bytes` (`tags.len() + 1` entries).
+    tag_offsets: Vec<u32>,
+    /// CSR offsets into `tagset_tags` (`tagsets.len() + 1` entries).
+    tagset_offsets: Vec<u32>,
+    /// Interned ordered tag sequences (each element is a `tag_id` index into `tag_offsets`).
+    tagset_tags: Vec<u32>,
+    /// Bit width of the low tagset field in FST values (`tagset_id + 1`, with `0` marking multi).
+    tagset_bits: u8,
+    /// CSR offsets into `multi_pairs` (`multi_entries.len() + 1` entries).
+    multi_offsets: Vec<u32>,
+    /// Flattened `(lemma_id, tag_id)` pairs for words with ≥ 2 distinct lemmas (original order).
+    multi_pairs: Vec<(u32, u32)>,
+}
+
 /// Errors loading or building the tagger.
 #[derive(Debug, thiserror::Error)]
 pub enum TaggerError {
@@ -57,22 +94,55 @@ pub enum TaggerError {
     Invalid(String),
 }
 
+/// Decoded side-table storage for [`Tagger`]: compact v2 or legacy v1.
+enum EntryStore {
+    /// Legacy v1 CSR `(lemma_id, tag_id)` pairs indexed by the raw FST value.
+    V1 {
+        entry_offsets: Vec<u32>,
+        entry_pairs: Vec<(u32, u32)>,
+    },
+    /// Compact v2: single-lemma entries live directly in the FST value, referencing interned
+    /// ordered `tagset` slices; multi-lemma entries live in `multi_*`.
+    V2 {
+        tagset_offsets: Vec<u32>,
+        tagset_tags: Vec<u32>,
+        tagset_bits: u8,
+        tagset_mask: u64,
+        multi_offsets: Vec<u32>,
+        multi_pairs: Vec<(u32, u32)>,
+    },
+}
+
 /// A loaded POS tagger, packed in flat CSR arrays to avoid per-word heap allocations.
 pub struct Tagger {
     fst: Map<Vec<u8>>,
     lemma_data: String,
     lemma_offsets: Vec<u32>,
     tags: Vec<Box<str>>,
-    entry_offsets: Vec<u32>,
-    entry_pairs: Vec<(u32, u32)>,
+    store: EntryStore,
+}
+
+#[derive(Clone, Copy)]
+enum DecodedEntry<'a> {
+    Single { lemma_id: u32, tag_ids: &'a [u32] },
+    Pairs(&'a [(u32, u32)]),
 }
 
 impl Tagger {
-    /// Load from the rkyv artifact bytes (native + wasm).
+    /// Load from the rkyv artifact bytes (native + wasm). Accepts both compact v2 (`RLTG2`) and
+    /// legacy v1 artifacts.
     ///
     /// # Errors
     /// Returns [`TaggerError`] if the artifact or its embedded fst is malformed.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TaggerError> {
+        if let Some(rest) = bytes.strip_prefix(V2_MAGIC) {
+            Self::from_bytes_v2(rest)
+        } else {
+            Self::from_bytes_v1(bytes)
+        }
+    }
+
+    fn from_bytes_v1(bytes: &[u8]) -> Result<Self, TaggerError> {
         let aligned_buf;
         let aligned = if bytes.as_ptr().align_offset(16) == 0 {
             bytes
@@ -149,8 +219,149 @@ impl Tagger {
             lemma_data,
             lemma_offsets,
             tags,
-            entry_offsets,
-            entry_pairs,
+            store: EntryStore::V1 {
+                entry_offsets,
+                entry_pairs,
+            },
+        })
+    }
+
+    fn validate_offsets(
+        offsets: &[rkyv::rend::u32_le],
+        data_len: usize,
+        name: &str,
+    ) -> Result<Vec<u32>, TaggerError> {
+        let mut out = Vec::with_capacity(offsets.len());
+        let mut prev = 0u32;
+        for (i, off) in offsets.iter().enumerate() {
+            let v = off.to_native();
+            if i == 0 && v != 0 {
+                return Err(TaggerError::Invalid(format!("{name}[0] = {v}, expected 0")));
+            }
+            if v < prev || v as usize > data_len {
+                return Err(TaggerError::Invalid(format!(
+                    "{name}[{i}] = {v} out of order or past {data_len}"
+                )));
+            }
+            prev = v;
+            out.push(v);
+        }
+        if out.is_empty() {
+            return Err(TaggerError::Invalid(format!("{name} is empty")));
+        }
+        if prev as usize != data_len {
+            return Err(TaggerError::Invalid(format!(
+                "{name} ends at {prev}, expected {data_len}"
+            )));
+        }
+        Ok(out)
+    }
+
+    fn from_bytes_v2(bytes: &[u8]) -> Result<Self, TaggerError> {
+        let aligned_buf;
+        let aligned = if bytes.as_ptr().align_offset(16) == 0 {
+            bytes
+        } else {
+            aligned_buf = rlt_ir::align_bytes(bytes);
+            &aligned_buf
+        };
+        // `aligned` is 16-byte aligned (verified above or copied via `rlt_ir::align_bytes`).
+        // nosemgrep: use-rlt-ir-align-bytes
+        let data = rkyv::access::<ArchivedTaggerDataV2, rkyv::rancor::Error>(aligned)
+            .map_err(|e| TaggerError::Rkyv(e.to_string()))?;
+        let fst = Map::new(data.fst_bytes.as_slice().to_vec())
+            .map_err(|e| TaggerError::Fst(e.to_string()))?;
+        fst.as_fst()
+            .verify()
+            .map_err(|e| TaggerError::Fst(format!("checksum: {e}")))?;
+
+        let lemma_raw = data.lemma_bytes.as_slice();
+        let lemma_offsets = Self::validate_offsets(
+            data.lemma_offsets.as_slice(),
+            lemma_raw.len(),
+            "lemma_offsets",
+        )?;
+        let lemma_data = String::from_utf8(lemma_raw.to_vec())
+            .map_err(|e| TaggerError::Invalid(format!("lemma_bytes UTF-8: {e}")))?;
+        for w in lemma_offsets.windows(2) {
+            if lemma_data.get(w[0] as usize..w[1] as usize).is_none() {
+                return Err(TaggerError::Invalid(
+                    "lemma_offsets splits UTF-8 codepoint".to_owned(),
+                ));
+            }
+        }
+        let lemmas_len = lemma_offsets.len() - 1;
+
+        let tag_raw = data.tag_bytes.as_slice();
+        let tag_offsets =
+            Self::validate_offsets(data.tag_offsets.as_slice(), tag_raw.len(), "tag_offsets")?;
+        let tag_str = std::str::from_utf8(tag_raw)
+            .map_err(|e| TaggerError::Invalid(format!("tag_bytes UTF-8: {e}")))?;
+        let mut tags = Vec::with_capacity(tag_offsets.len() - 1);
+        for w in tag_offsets.windows(2) {
+            let s = tag_str
+                .get(w[0] as usize..w[1] as usize)
+                .ok_or_else(|| TaggerError::Invalid("tag_offsets splits UTF-8".to_owned()))?;
+            tags.push(Box::<str>::from(s));
+        }
+        let tags_len = tags.len();
+
+        let tagset_raw = data.tagset_tags.as_slice();
+        let tagset_offsets = Self::validate_offsets(
+            data.tagset_offsets.as_slice(),
+            tagset_raw.len(),
+            "tagset_offsets",
+        )?;
+        let mut tagset_tags = Vec::with_capacity(tagset_raw.len());
+        for &ti in tagset_raw {
+            let ti = ti.to_native();
+            if ti as usize >= tags_len {
+                return Err(TaggerError::Invalid(format!(
+                    "tagset tag {ti} >= {tags_len} tags"
+                )));
+            }
+            tagset_tags.push(ti);
+        }
+
+        let tagset_bits = data.tagset_bits;
+        if tagset_bits == 0 || tagset_bits >= 64 {
+            return Err(TaggerError::Invalid(format!(
+                "invalid tagset_bits {tagset_bits}"
+            )));
+        }
+        let tagset_mask = (1u64 << tagset_bits) - 1;
+
+        let multi_raw = data.multi_pairs.as_slice();
+        let multi_offsets = Self::validate_offsets(
+            data.multi_offsets.as_slice(),
+            multi_raw.len(),
+            "multi_offsets",
+        )?;
+        let mut multi_pairs = Vec::with_capacity(multi_raw.len());
+        for pair in multi_raw {
+            let li = pair.0.to_native();
+            let ti = pair.1.to_native();
+            if li as usize >= lemmas_len || ti as usize >= tags_len {
+                return Err(TaggerError::Invalid(format!(
+                    "multi pair ({li}, {ti}) out of bounds ({lemmas_len} lemmas, {tags_len} tags)"
+                )));
+            }
+            multi_pairs.push((li, ti));
+        }
+
+        Ok(Self {
+            fst,
+            lemma_data,
+            lemma_offsets,
+            tags,
+            store: EntryStore::V2 {
+                tagset_offsets,
+                tagset_tags,
+                tagset_bits,
+                tagset_mask,
+                multi_offsets,
+                multi_pairs,
+            },
         })
     }
 
@@ -163,42 +374,112 @@ impl Tagger {
     }
 
     #[inline]
-    fn entry_slice(&self, idx: usize) -> Option<&[(u32, u32)]> {
-        let start = *self.entry_offsets.get(idx)? as usize;
-        let end = *self.entry_offsets.get(idx + 1)? as usize;
-        self.entry_pairs.get(start..end)
+    fn decode_value(&self, val: u64) -> Option<DecodedEntry<'_>> {
+        match &self.store {
+            EntryStore::V1 {
+                entry_offsets,
+                entry_pairs,
+            } => {
+                let idx = usize::try_from(val).ok()?;
+                let start = *entry_offsets.get(idx)? as usize;
+                let end = *entry_offsets.get(idx + 1)? as usize;
+                Some(DecodedEntry::Pairs(entry_pairs.get(start..end)?))
+            }
+            EntryStore::V2 {
+                tagset_offsets,
+                tagset_tags,
+                tagset_bits,
+                tagset_mask,
+                multi_offsets,
+                multi_pairs,
+            } => {
+                let low = val & *tagset_mask;
+                let high = val >> *tagset_bits;
+                if low == 0 {
+                    let idx = usize::try_from(high).ok()?;
+                    let start = *multi_offsets.get(idx)? as usize;
+                    let end = *multi_offsets.get(idx + 1)? as usize;
+                    Some(DecodedEntry::Pairs(multi_pairs.get(start..end)?))
+                } else {
+                    let lemma_id = u32::try_from(high).ok()?;
+                    if (lemma_id as usize) + 1 >= self.lemma_offsets.len() {
+                        return None;
+                    }
+                    let ts_idx = usize::try_from(low - 1).ok()?;
+                    let start = *tagset_offsets.get(ts_idx)? as usize;
+                    let end = *tagset_offsets.get(ts_idx + 1)? as usize;
+                    Some(DecodedEntry::Single {
+                        lemma_id,
+                        tag_ids: tagset_tags.get(start..end)?,
+                    })
+                }
+            }
+        }
     }
 
-    /// The `entries` index for `word` — exact match first, then a lower-cased fallback (so sentence-
+    /// The FST value for `word` — exact match first, then a lower-cased fallback (so sentence-
     /// initial capitalization still resolves). `None` if the word is unknown.
-    fn index(&self, word: &str) -> Option<usize> {
-        let idx = self
-            .fst
+    fn lookup_value(&self, word: &str) -> Option<u64> {
+        self.fst
             .get(word.as_bytes())
-            .or_else(|| self.fst.get(word.to_lowercase().as_bytes()))?;
-        usize::try_from(idx).ok()
+            .or_else(|| self.fst.get(word.to_lowercase().as_bytes()))
     }
 
-    /// The analyses for `word` as owned `(lemma, tag)` pairs (resolving the interned indices). `None`
-    /// if unknown. Not the hot path — [`tag_token`](Self::tag_token) writes directly without allocating.
-    #[must_use]
-    pub fn analyses(&self, word: &str) -> Option<Vec<WordData>> {
-        let entry = self.entry_slice(self.index(word)?)?;
-        Some(
-            entry
+    fn push_entry(&self, entry: DecodedEntry<'_>, token: &mut Token) -> bool {
+        match entry {
+            DecodedEntry::Single { lemma_id, tag_ids } => {
+                for &ti in tag_ids {
+                    push_unique(&mut token.tags, &self.tags[ti as usize]);
+                }
+                if !tag_ids.is_empty() {
+                    push_unique(&mut token.lemmas, self.lemma(lemma_id));
+                }
+                !tag_ids.is_empty()
+            }
+            DecodedEntry::Pairs(pairs) => {
+                for &(li, ti) in pairs {
+                    push_unique(&mut token.tags, &self.tags[ti as usize]);
+                    push_unique(&mut token.lemmas, self.lemma(li));
+                }
+                !pairs.is_empty()
+            }
+        }
+    }
+
+    fn collect_entry(&self, entry: DecodedEntry<'_>) -> Vec<WordData> {
+        match entry {
+            DecodedEntry::Single { lemma_id, tag_ids } => {
+                let lemma = self.lemma(lemma_id);
+                tag_ids
+                    .iter()
+                    .map(|&ti| WordData {
+                        lemma: lemma.to_owned(),
+                        tag: self.tags[ti as usize].to_string(),
+                    })
+                    .collect()
+            }
+            DecodedEntry::Pairs(pairs) => pairs
                 .iter()
                 .map(|&(li, ti)| WordData {
                     lemma: self.lemma(li).to_owned(),
                     tag: self.tags[ti as usize].to_string(),
                 })
                 .collect(),
-        )
+        }
+    }
+
+    /// The analyses for `word` as owned `(lemma, tag)` pairs (resolving the interned indices). `None`
+    /// if unknown. Not the hot path — [`tag_token`](Self::tag_token) writes directly without allocating.
+    #[must_use]
+    pub fn analyses(&self, word: &str) -> Option<Vec<WordData>> {
+        let entry = self.decode_value(self.lookup_value(word)?)?;
+        Some(self.collect_entry(entry))
     }
 
     /// Whether `word` is in the lexicon (the L1 spelling membership oracle).
     #[must_use]
     pub fn is_known(&self, word: &str) -> bool {
-        self.index(word).is_some()
+        self.lookup_value(word).is_some()
     }
 
     /// Whether `word` itself, without the lower-case fallback, has an analysis.
@@ -207,43 +488,32 @@ impl Tagger {
         self.fst.get(word.as_bytes()).is_some()
     }
 
-    /// Fill `token.tags` and `token.lemmas` from its analyses (deduplicated, order-preserving —
-    /// matching the vendored engine's behaviour). Resolves interned indices in place.
-    /// The entry of exactly `key` (no lower-case fallback).
-    fn exact_entry(&self, key: &str) -> Option<&[(u32, u32)]> {
-        let i = usize::try_from(self.fst.get(key.as_bytes())?).ok()?;
-        self.entry_slice(i)
-    }
-
     /// The analyses of exactly `word` (no lower-case fallback), in dictionary order; empty if none.
     #[must_use]
     pub fn analyses_exact(&self, word: &str) -> Vec<WordData> {
-        self.exact_entry(word)
+        self.fst
+            .get(word.as_bytes())
+            .and_then(|v| self.decode_value(v))
+            .map(|e| self.collect_entry(e))
             .unwrap_or_default()
-            .iter()
-            .map(|&(li, ti)| WordData {
-                lemma: self.lemma(li).to_owned(),
-                tag: self.tags[ti as usize].to_string(),
-            })
-            .collect()
     }
 
     /// Add the analyses of exactly `key` (no lower-case fallback) to `token`; whether it had any.
     pub fn tag_token_exact(&self, token: &mut Token, key: &str) -> bool {
-        let entry = self.exact_entry(key).unwrap_or_default();
-        for &(li, ti) in entry {
-            push_unique(&mut token.tags, &self.tags[ti as usize]);
-            push_unique(&mut token.lemmas, self.lemma(li));
-        }
-        !entry.is_empty()
+        self.fst
+            .get(key.as_bytes())
+            .and_then(|v| self.decode_value(v))
+            .is_some_and(|e| self.push_entry(e, token))
     }
 
+    /// Fill `token.tags` and `token.lemmas` from its analyses (deduplicated, order-preserving —
+    /// matching the vendored engine's behaviour). Resolves interned indices in place.
     pub fn tag_token(&self, token: &mut Token) {
-        if let Some(entry) = self.index(&token.text).and_then(|i| self.entry_slice(i)) {
-            for &(li, ti) in entry {
-                push_unique(&mut token.tags, &self.tags[ti as usize]);
-                push_unique(&mut token.lemmas, self.lemma(li));
-            }
+        if let Some(entry) = self
+            .lookup_value(&token.text)
+            .and_then(|v| self.decode_value(v))
+        {
+            self.push_entry(entry, token);
         }
     }
 
@@ -251,11 +521,8 @@ impl Tagger {
     /// normalization (e.g. Arabic tashkeel stripped), so a vocalized word resolves to its unvocalized
     /// dict entry while `token.text`/`span` keep the original marked bytes.
     pub fn tag_token_as(&self, token: &mut Token, key: &str) {
-        if let Some(entry) = self.index(key).and_then(|i| self.entry_slice(i)) {
-            for &(li, ti) in entry {
-                push_unique(&mut token.tags, &self.tags[ti as usize]);
-                push_unique(&mut token.lemmas, self.lemma(li));
-            }
+        if let Some(entry) = self.lookup_value(key).and_then(|v| self.decode_value(v)) {
+            self.push_entry(entry, token);
         }
     }
 }
@@ -285,11 +552,115 @@ where
     build_artifact(&words)
 }
 
-/// Build the tagger artifact bytes from a word → analyses map (offline). The `BTreeMap` gives the
-/// sorted key order the fst requires; keys are used verbatim (case-sensitive).
+enum PendingEntry {
+    Single { lemma_id: u32, raw_ts: usize },
+    Multi(usize),
+}
+
+fn build_fst_v2(
+    pending: Vec<(&[u8], PendingEntry)>,
+    remap: &[usize],
+    tagset_bits: u8,
+) -> Result<Vec<u8>, TaggerError> {
+    let mut builder = MapBuilder::memory();
+    for (key, pe) in pending {
+        let val = match pe {
+            PendingEntry::Single { lemma_id, raw_ts } => {
+                let ts_id = remap[raw_ts] as u64 + 1;
+                let high = (u64::from(lemma_id))
+                    .checked_shl(u32::from(tagset_bits))
+                    .ok_or_else(|| {
+                        TaggerError::Invalid("lemma_id overflows FST value".to_owned())
+                    })?;
+                if (high >> u32::from(tagset_bits)) != u64::from(lemma_id) {
+                    return Err(TaggerError::Invalid(
+                        "lemma_id overflows FST value bits".to_owned(),
+                    ));
+                }
+                high | ts_id
+            }
+            PendingEntry::Multi(multi_idx) => {
+                let idx = multi_idx as u64;
+                let high = idx.checked_shl(u32::from(tagset_bits)).ok_or_else(|| {
+                    TaggerError::Invalid("multi_idx overflows FST value".to_owned())
+                })?;
+                if (high >> u32::from(tagset_bits)) != idx {
+                    return Err(TaggerError::Invalid(
+                        "multi_idx overflows FST value bits".to_owned(),
+                    ));
+                }
+                high
+            }
+        };
+        builder
+            .insert(key, val)
+            .map_err(|e| TaggerError::Fst(e.to_string()))?;
+    }
+    builder
+        .into_inner()
+        .map_err(|e| TaggerError::Fst(e.to_string()))
+}
+
+fn push_interned_str(
+    bytes: &mut Vec<u8>,
+    offsets: &mut Vec<u32>,
+    s: &str,
+    kind: &str,
+) -> Result<(), TaggerError> {
+    bytes.extend_from_slice(s.as_bytes());
+    let end = u32::try_from(bytes.len())
+        .map_err(|_| TaggerError::Invalid(format!("{kind} byte table exceeds u32")))?;
+    offsets.push(end);
+    Ok(())
+}
+
+struct PackedTagsets {
+    remap: Vec<usize>,
+    offsets: Vec<u32>,
+    tags: Vec<u32>,
+    bits: u8,
+}
+
+fn sort_tagsets_by_freq(
+    tagsets: &[Vec<u32>],
+    tagset_counts: &[usize],
+) -> Result<PackedTagsets, TaggerError> {
+    let mut order: Vec<usize> = (0..tagsets.len()).collect();
+    order.sort_by(|&a, &b| tagset_counts[b].cmp(&tagset_counts[a]).then(a.cmp(&b)));
+    let mut remap: Vec<usize> = vec![0; tagsets.len()];
+    let mut offsets: Vec<u32> = vec![0];
+    let mut tags: Vec<u32> = Vec::new();
+    for (new_id, &old_id) in order.iter().enumerate() {
+        remap[old_id] = new_id;
+        tags.extend_from_slice(&tagsets[old_id]);
+        let end = u32::try_from(tags.len())
+            .map_err(|_| TaggerError::Invalid("tagset table exceeds u32".to_owned()))?;
+        offsets.push(end);
+    }
+    // Low field encodes `0` = multi, `1..=tagsets.len()` = single tagset.
+    let bits =
+        u8::try_from((u64::BITS - (tagsets.len() as u64).leading_zeros()).max(1)).expect("<= 64");
+    if bits >= 64 {
+        return Err(TaggerError::Invalid(format!(
+            "too many distinct tagsets ({})",
+            tagsets.len()
+        )));
+    }
+    Ok(PackedTagsets {
+        remap,
+        offsets,
+        tags,
+        bits,
+    })
+}
+
+/// Build the tagger artifact bytes in the compact v2 (`RLTG2`) format from a word → analyses map
+/// (offline). The `BTreeMap` gives the sorted key order the fst requires; keys are used verbatim
+/// (case-sensitive).
 ///
 /// # Errors
-/// Returns [`TaggerError`] if the fst cannot be built or the table cannot be serialized.
+/// Returns [`TaggerError`] if the fst cannot be built, an offset overflows `u32`, or the side-table
+/// cannot be serialized.
 ///
 /// # Panics
 /// Panics if the dictionary interns more than `u32::MAX` (~4 billion) distinct lemmas or tags — far
@@ -297,8 +668,100 @@ where
 pub fn build_artifact(words: &BTreeMap<String, Vec<WordData>>) -> Result<Vec<u8>, TaggerError> {
     use std::collections::HashMap;
 
-    // Intern lemmas + tags into tables keyed by string slices borrowed from `words` (which outlives the
-    // build), so the side-table stores small `u32` indices instead of repeating the strings.
+    let mut lemma_ids: HashMap<&str, u32> = HashMap::new();
+    let mut tag_ids: HashMap<&str, u32> = HashMap::new();
+    let mut lemma_bytes: Vec<u8> = Vec::new();
+    let mut lemma_offsets: Vec<u32> = vec![0];
+    let mut tag_bytes: Vec<u8> = Vec::new();
+    let mut tag_offsets: Vec<u32> = vec![0];
+
+    let mut tagset_ids: HashMap<Vec<u32>, usize> = HashMap::new();
+    let mut tagsets: Vec<Vec<u32>> = Vec::new();
+    let mut tagset_counts: Vec<usize> = Vec::new();
+    let mut multi_offsets: Vec<u32> = vec![0];
+    let mut multi_pairs: Vec<(u32, u32)> = Vec::new();
+    let mut pending: Vec<(&[u8], PendingEntry)> = Vec::with_capacity(words.len());
+
+    for (word, analyses) in words {
+        let mut entry: Vec<(u32, u32)> = Vec::with_capacity(analyses.len());
+        let mut first_lemma: Option<u32> = None;
+        let mut single_lemma = true;
+
+        for wd in analyses {
+            let li = if let Some(&id) = lemma_ids.get(wd.lemma.as_str()) {
+                id
+            } else {
+                let id = u32::try_from(lemma_offsets.len() - 1).expect("< 4B lemmas");
+                push_interned_str(&mut lemma_bytes, &mut lemma_offsets, &wd.lemma, "lemma")?;
+                lemma_ids.insert(wd.lemma.as_str(), id);
+                id
+            };
+            let ti = if let Some(&id) = tag_ids.get(wd.tag.as_str()) {
+                id
+            } else {
+                let id = u32::try_from(tag_offsets.len() - 1).expect("< 4B tags");
+                push_interned_str(&mut tag_bytes, &mut tag_offsets, &wd.tag, "tag")?;
+                tag_ids.insert(wd.tag.as_str(), id);
+                id
+            };
+            match first_lemma {
+                None => first_lemma = Some(li),
+                Some(fl) if fl != li => single_lemma = false,
+                Some(_) => {}
+            }
+            entry.push((li, ti));
+        }
+
+        let pe = if let (true, Some(lemma_id)) = (single_lemma, first_lemma) {
+            let tseq: Vec<u32> = entry.iter().map(|&(_, ti)| ti).collect();
+            let raw_ts = if let Some(&id) = tagset_ids.get(&tseq) {
+                tagset_counts[id] += 1;
+                id
+            } else {
+                let id = tagsets.len();
+                tagsets.push(tseq.clone());
+                tagset_counts.push(1);
+                tagset_ids.insert(tseq, id);
+                id
+            };
+            PendingEntry::Single { lemma_id, raw_ts }
+        } else {
+            let multi_idx = multi_offsets.len() - 1;
+            multi_pairs.extend_from_slice(&entry);
+            let end = u32::try_from(multi_pairs.len())
+                .map_err(|_| TaggerError::Invalid("multi pair table exceeds u32".to_owned()))?;
+            multi_offsets.push(end);
+            PendingEntry::Multi(multi_idx)
+        };
+        pending.push((word.as_bytes(), pe));
+    }
+
+    let ts = sort_tagsets_by_freq(&tagsets, &tagset_counts)?;
+    let fst_bytes = build_fst_v2(pending, &ts.remap, ts.bits)?;
+    let data = TaggerDataV2 {
+        fst_bytes,
+        lemma_bytes,
+        lemma_offsets,
+        tag_bytes,
+        tag_offsets,
+        tagset_offsets: ts.offsets,
+        tagset_tags: ts.tags,
+        tagset_bits: ts.bits,
+        multi_offsets,
+        multi_pairs,
+    };
+    let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&data)
+        .map_err(|e| TaggerError::Rkyv(e.to_string()))?;
+    let mut out = Vec::with_capacity(V2_MAGIC.len() + payload.len());
+    out.extend_from_slice(V2_MAGIC);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+#[cfg(test)]
+fn build_artifact_v1(words: &BTreeMap<String, Vec<WordData>>) -> Result<Vec<u8>, TaggerError> {
+    use std::collections::HashMap;
+
     let mut builder = MapBuilder::memory();
     let mut lemma_ids: HashMap<&str, u32> = HashMap::new();
     let mut tag_ids: HashMap<&str, u32> = HashMap::new();
@@ -362,31 +825,121 @@ mod tests {
             .iter()
             .map(|w| ((*w).to_owned(), vec![wd("walk", "VB")]))
             .collect();
-        let good = build_artifact(&words).expect("builds");
-        let mut data =
-            rkyv::from_bytes::<TaggerData, rkyv::rancor::Error>(&rlt_ir::align_bytes(&good))
-                .expect("reads");
-        data.fst_bytes[10] ^= 0x40;
-        let bad = rkyv::to_bytes::<rkyv::rancor::Error>(&data).expect("writes");
-        let err = Tagger::from_bytes(&bad).err().expect("rejected");
+        // Legacy v1 checksum rejection.
+        let good_v1 = build_artifact_v1(&words).expect("builds v1");
+        let mut data_v1 =
+            rkyv::from_bytes::<TaggerData, rkyv::rancor::Error>(&rlt_ir::align_bytes(&good_v1))
+                .expect("reads v1");
+        data_v1.fst_bytes[10] ^= 0x40;
+        let bad_v1 = rkyv::to_bytes::<rkyv::rancor::Error>(&data_v1).expect("writes v1");
+        let err = Tagger::from_bytes(&bad_v1).err().expect("rejected v1");
+        assert!(matches!(err, TaggerError::Fst(_)), "{err}");
+
+        // Compact v2 checksum rejection.
+        let good_v2 = build_artifact(&words).expect("builds v2");
+        let mut data_v2 = rkyv::from_bytes::<TaggerDataV2, rkyv::rancor::Error>(
+            &rlt_ir::align_bytes(&good_v2[V2_MAGIC.len()..]),
+        )
+        .expect("reads v2");
+        data_v2.fst_bytes[10] ^= 0x40;
+        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&data_v2).expect("writes v2");
+        let mut bad_v2 = V2_MAGIC.to_vec();
+        bad_v2.extend_from_slice(&payload);
+        let err = Tagger::from_bytes(&bad_v2).err().expect("rejected v2");
         assert!(matches!(err, TaggerError::Fst(_)), "{err}");
     }
 
     #[test]
     fn rejects_an_artifact_whose_analyses_point_past_the_tables() {
-        let good = build_artifact(&BTreeMap::from([(
-            "walks".to_owned(),
-            vec![wd("walk", "VBZ")],
-        )]))
-        .expect("builds");
-        let mut data =
-            rkyv::from_bytes::<TaggerData, rkyv::rancor::Error>(&rlt_ir::align_bytes(&good))
-                .expect("reads");
-        data.entries[0][0].1 = 7;
-        let bad = rkyv::to_bytes::<rkyv::rancor::Error>(&data).expect("writes");
-        let err = Tagger::from_bytes(&bad).err().expect("rejected");
+        let map = BTreeMap::from([
+            ("walks".to_owned(), vec![wd("walk", "VBZ")]),
+            (
+                "left".to_owned(),
+                vec![wd("leave", "VBD"), wd("left", "JJ")],
+            ),
+        ]);
+        // Legacy v1 bounds check.
+        let good_v1 = build_artifact_v1(&map).expect("builds v1");
+        let mut data_v1 =
+            rkyv::from_bytes::<TaggerData, rkyv::rancor::Error>(&rlt_ir::align_bytes(&good_v1))
+                .expect("reads v1");
+        data_v1.entries[0][0].1 = 7;
+        let bad_v1 = rkyv::to_bytes::<rkyv::rancor::Error>(&data_v1).expect("writes v1");
+        let err = Tagger::from_bytes(&bad_v1).err().expect("rejected v1");
         assert!(matches!(err, TaggerError::Invalid(_)), "{err}");
-        assert!(Tagger::from_bytes(&good).is_ok());
+        assert!(Tagger::from_bytes(&good_v1).is_ok());
+
+        // Compact v2 bounds checks (tagset tag + multi pair).
+        let good_v2 = build_artifact(&map).expect("builds v2");
+        assert!(Tagger::from_bytes(&good_v2).is_ok());
+
+        let mut bad_ts = rkyv::from_bytes::<TaggerDataV2, rkyv::rancor::Error>(
+            &rlt_ir::align_bytes(&good_v2[V2_MAGIC.len()..]),
+        )
+        .expect("reads v2");
+        bad_ts.tagset_tags[0] = 99;
+        let mut buf = V2_MAGIC.to_vec();
+        buf.extend_from_slice(&rkyv::to_bytes::<rkyv::rancor::Error>(&bad_ts).expect("writes"));
+        assert!(matches!(
+            Tagger::from_bytes(&buf).err().expect("rejected"),
+            TaggerError::Invalid(_)
+        ));
+
+        let mut bad_multi = rkyv::from_bytes::<TaggerDataV2, rkyv::rancor::Error>(
+            &rlt_ir::align_bytes(&good_v2[V2_MAGIC.len()..]),
+        )
+        .expect("reads v2");
+        bad_multi.multi_pairs[0].0 = 99;
+        let mut buf = V2_MAGIC.to_vec();
+        buf.extend_from_slice(&rkyv::to_bytes::<rkyv::rancor::Error>(&bad_multi).expect("writes"));
+        assert!(matches!(
+            Tagger::from_bytes(&buf).err().expect("rejected"),
+            TaggerError::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn v2_matches_v1_for_single_multi_and_empty_entries() {
+        let mut words = BTreeMap::new();
+        words.insert("empty".to_owned(), vec![]);
+        words.insert("cat".to_owned(), vec![wd("cat", "NN")]);
+        words.insert(
+            "haus".to_owned(),
+            vec![wd("Haus", "SUB:NOM:SIN"), wd("Haus", "SUB:AKK:SIN")],
+        );
+        words.insert(
+            "maus".to_owned(),
+            vec![wd("Maus", "SUB:NOM:SIN"), wd("Maus", "SUB:AKK:SIN")],
+        );
+        words.insert(
+            "left".to_owned(),
+            vec![wd("leave", "VBD"), wd("leave", "VBN"), wd("left", "JJ")],
+        );
+        let t1 = Tagger::from_bytes(&build_artifact_v1(&words).unwrap()).unwrap();
+        let t2 = Tagger::from_bytes(&build_artifact(&words).unwrap()).unwrap();
+        for key in words.keys() {
+            let a1: Vec<_> = t1
+                .analyses_exact(key)
+                .into_iter()
+                .map(|w| (w.lemma, w.tag))
+                .collect();
+            let a2: Vec<_> = t2
+                .analyses_exact(key)
+                .into_iter()
+                .map(|w| (w.lemma, w.tag))
+                .collect();
+            assert_eq!(a1, a2, "mismatch for {key}");
+
+            let mut tok1 = Token {
+                text: key.clone(),
+                ..Default::default()
+            };
+            let mut tok2 = tok1.clone();
+            t1.tag_token(&mut tok1);
+            t2.tag_token(&mut tok2);
+            assert_eq!(tok1.tags, tok2.tags, "tags mismatch for {key}");
+            assert_eq!(tok1.lemmas, tok2.lemmas, "lemmas mismatch for {key}");
+        }
     }
 
     fn fixture() -> Tagger {
