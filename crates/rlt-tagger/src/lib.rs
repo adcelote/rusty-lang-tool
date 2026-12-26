@@ -18,7 +18,7 @@
 
 mod infer;
 
-pub use infer::{Meta, RtenTagSource, TaggerError};
+pub use infer::{EnsembleTagSource, Meta, RtenTagSource, TaggerError};
 
 use std::collections::HashMap;
 
