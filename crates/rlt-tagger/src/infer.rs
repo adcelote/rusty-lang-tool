@@ -155,8 +155,14 @@ impl RtenTagSource {
         let labels: NdTensor<f32, 3> = labels.try_into().map_err(backend)?;
         let dtags: NdTensor<f32, 3> = dtags.try_into().map_err(backend)?;
 
-        let start_pred = (!self.meta.prepend_start && n > 0)
-            .then(|| reduce_word(&labels, &dtags, 0, &self.meta));
+        let start_pred = if self.meta.prepend_start {
+            word_ids
+                .iter()
+                .position(|w| *w == Some(0))
+                .map(|p| reduce_word(&labels, &dtags, p, &self.meta))
+        } else {
+            (n > 0).then(|| reduce_word(&labels, &dtags, 0, &self.meta))
+        };
         let mut preds = Vec::with_capacity(words.len());
         for i in 0..words.len() {
             // Model word index = i + 1 when $START is prepended as word 0, else i.

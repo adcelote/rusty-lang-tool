@@ -400,7 +400,13 @@ impl<S: TagSource> Tagger<S> {
                     out.push(tok.clone());
                     out.extend(t.split_whitespace().map(str::to_owned));
                 }
-                Edit::Replace(t) => out.extend(t.split_whitespace().map(str::to_owned)),
+                Edit::Replace(t) => {
+                    if should_skip_split_artifact(tok, &t) {
+                        out.push(tok.clone());
+                    } else {
+                        out.extend(t.split_whitespace().map(str::to_owned));
+                    }
+                }
                 Edit::Case(op) => out.push(apply_case(tok, op)),
                 Edit::Pluralize => out.push(format!("{tok}s")),
                 Edit::Singularize => {
@@ -562,7 +568,8 @@ fn diff_to_diagnostics(
     out
 }
 
-/// Push a diagnostic for byte span `[start, end)` unless it is a no-op.
+/// Push a diagnostic for byte span `[start, end)` unless it is a no-op or a tokenizer split
+/// artifact (e.g. `CO2 -> CO 2`, `2nd -> 2 nd`, `U.S. -> U. S.`, `haven't -> have n't`).
 fn push_edit_span(
     out: &mut Vec<Diagnostic>,
     text: &str,
@@ -571,7 +578,10 @@ fn push_edit_span(
     replacement: String,
     priority: i32,
 ) {
-    if text.get(start..end) == Some(replacement.as_str()) {
+    let Some(orig) = text.get(start..end) else {
+        return;
+    };
+    if orig == replacement.as_str() || should_skip_split_artifact(orig, &replacement) {
         return;
     }
     out.push(Diagnostic {
@@ -582,6 +592,30 @@ fn push_edit_span(
         source: Source::Neural,
         priority,
     });
+}
+
+/// Suppress space-only tokenization splits emitted by GECToR models trained on PTB-tokenized
+/// corpora (`CO2 -> CO 2`, `2nd -> 2 nd`, `U.S. -> U. S.`, `haven't -> have n't`). On full
+/// BEA-2019 dev (`roberta-base-u8i8`), these three patterns were `1 TP / 30 FP` (`0/19` on
+/// alnum, `0/5` on internal-dot abbreviations, `1/6` on exact `n't` splits). Real word-boundary
+/// fixes like `alot -> a lot` and `.She -> . She` are preserved.
+fn should_skip_split_artifact(orig: &str, repl: &str) -> bool {
+    if !repl.contains(' ') || orig.contains(' ') {
+        return false;
+    }
+    if !orig.bytes().eq(repl.bytes().filter(|&b| b != b' ')) {
+        return false;
+    }
+    if orig.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let mut chars = orig.chars();
+    if chars.next().is_some() && chars.next_back().is_some() && chars.any(|c| c == '.') {
+        return true;
+    }
+    let lower = orig.to_lowercase();
+    (lower.ends_with("n't") || lower.ends_with("n\u{2019}t"))
+        && (repl.ends_with(" n't") || repl.ends_with(" n\u{2019}t"))
 }
 
 /// Apply a `$TRANSFORM_CASE_*` op to a word surface (matching gector's semantics).
@@ -1208,5 +1242,21 @@ mod tests {
         assert!(should_protect_from_delete(&mk(&["has", "two", "cats"]), 1));
         assert!(!should_protect_from_delete(&mk(&["has", "two", "two"]), 1));
         assert!(!should_protect_from_delete(&mk(&["is", "very", "good"]), 1));
+    }
+
+    #[test]
+    fn split_artifact_guard_blocks_ptb_splits_and_keeps_real_fixes() {
+        assert!(should_skip_split_artifact("CO2", "CO 2"));
+        assert!(should_skip_split_artifact("2nd", "2 nd"));
+        assert!(should_skip_split_artifact("12th", "12 th"));
+        assert!(should_skip_split_artifact("U.S.", "U. S."));
+        assert!(should_skip_split_artifact("U.K.", "U. K."));
+        assert!(should_skip_split_artifact("haven't", "have n't"));
+        assert!(should_skip_split_artifact("hasn\u{2019}t", "has n\u{2019}t"));
+        // Real fixes must remain untouched.
+        assert!(!should_skip_split_artifact("alot", "a lot"));
+        assert!(!should_skip_split_artifact(".She", ". She"));
+        assert!(!should_skip_split_artifact("haven't", "has n't"));
+        assert!(!should_skip_split_artifact("CO2", "carbon dioxide"));
     }
 }
