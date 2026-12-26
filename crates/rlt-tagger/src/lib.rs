@@ -877,6 +877,15 @@ fn should_protect_from_delete(tokens: &[String], idx: usize) -> bool {
     if tok.eq_ignore_ascii_case("al.") && idx > 0 && tokens[idx - 1].eq_ignore_ascii_case("et") {
         return true;
     }
+    // Proofbird `keep_repeated_names`: repeated capitalized words mid-sentence (`Baden Baden`,
+    // `Lang Lang`) are proper names rather than doubled typos.
+    if idx > 0
+        && tok.chars().next().is_some_and(char::is_uppercase)
+        && (tokens.get(idx - 1).is_some_and(|p| p == tok)
+            || tokens.get(idx + 1).is_some_and(|n| n == tok))
+    {
+        return true;
+    }
     let lower = tok.to_lowercase();
     if !is_cardinal_number_word(&lower) {
         return false;
@@ -1340,6 +1349,11 @@ mod tests {
         ));
         assert!(should_protect_from_delete(&mk(&["et", "al.", "(2024)"]), 1));
         assert!(!should_protect_from_delete(&mk(&["see", "al.", "below"]), 1));
+        assert!(should_protect_from_delete(
+            &mk(&["in", "Baden", "Baden", "today"]),
+            2
+        ));
+        assert!(!should_protect_from_delete(&mk(&["the", "the", "cat"]), 1));
     }
 
     #[test]
