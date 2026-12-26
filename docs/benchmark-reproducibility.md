@@ -296,6 +296,78 @@ Example command:
 
 ---
 
+## 7c. MIT `scianek/gec-*` L4 & Official ERRANT `BEA-2019 dev` (PR #101–#103)
+
+To push English GEC cleanly past **50%+ F0.5** under a commercial-safe **MIT** license without
+increasing bundle RAM or disk over Proofbird-sized models, `scianek/gec-*` checkpoints (single-stage
+cLANG-8, 5,002 labels, `keep_label_index=1`, `detect_incorrect_index=1`, `prepend_start=true`)
+were exported to ONNX and dynamically quantized via `pipeline/rlt_pipeline/quantize.py`.
+
+### Key Findings & Zero-RAM Fixes
+- **Tokenizer padding (PR #101)**: `scianek/gec-*` ships `padding: Fixed(80)` in `tokenizer.json`;
+  `RtenTagSource::new` disables padding and passes the real `attention_mask` (`2.60×` faster).
+- **Lossless `QUInt8 → INT8` shift (PR #102)**: In `rten 0.28.0`, `MatMulInteger::prepack` only
+  accepts `i8` weights (`src/ops/matmul.rs:733`). Shifting `QUInt8` (`per_channel=True`) weights
+  and zero-points by `-128` to `INT8` preserves exact bit-identical outputs (`481/345` on `n=500`)
+  while cutting latency **2.45×** (`103.0 ms → 42.1 ms`) at identical size (`134.2 MB`).
+  - Backbone note: `distilbert` requires `--weight-type qint8 --no-per-channel --reduce-range` to
+    avoid non-VNNI `vpmaddubsw` saturation in `rten`. `deberta-v3-base` (`247.5 MB`) works in
+    PyTorch FP32 but currently emits 0 edits under dynamic quantization in both ORT and `rten`.
+- **PTB split-artifact guard + `$START` (PR #103)**: `should_skip_split_artifact` (applied in both
+  `push_edit_span` and `Edit::Replace`) removes `CO2 -> CO 2`, `2nd -> 2 nd`, `U.S. -> U. S.`, and
+  `haven't -> have n't` (`1 TP / 30 FP` before → **`0 / 0 / 0`** on full 4,384 sents).
+- **Why `eval-real` LCS vs official ERRANT differ**: `resources/l4/eval/dev.gold.m2` has **938
+  adjacent gold edits** (out of 7,461). `eval_real::extract_token_edits` merges adjacent edits into
+  one span, capping **even the 100% oracle gold target at `80.83%` F0.5** (`5563/1175/1898`). Use
+  `--dump-hyps` + `errant_parallel` + `errant_compare` for standard `BEA-2019 dev` reporting, and
+  **always pass `--l4-only`** on pre-tokenized `.m2` inputs (use `dev_detok.jsonl` for hybrid runs).
+
+### Official ERRANT — `BEA-2019 dev` (Single Annotator, Pure Rust `rten 0.28`, MIT)
+
+| Subset | Model / Config | Size | Latency (mean / p50 / p95) | `eval-real` LCS | Official ERRANT TP / FP / FN | P / R / **F0.5** |
+|---|---|---:|---:|---:|---:|---:|
+| first 500 | `distilbert-qrr` (`0.2/0.0/it1`) | 77.2 MB | `24.7 ms` | `42.3%` | `372 / 225 / 1158` | `62.31% / 24.31% / 47.47%` |
+| first 500 | `electra-base-qrr` (`0.0/0.0/it1`) | 113.9 MB | `57.6 ms`* | `29.2%` | `188 / 157 / 1342` | `54.49% / 12.29% / 32.30%` |
+| first 500 | `roberta-base-u8i8` (`0.2/0.0/it1`) | 134.2 MB | `41.5 ms` | `49.5%` | `570 / 320 / 960` | `64.04% / 37.25% / 55.99%` |
+| first 1,000 | `roberta-base-u8i8` (`0.2/0.60/it1`) | 134.2 MB | `37.7 ms` | `49.3%` | `908 / 468 / 1907` | `65.99% / 32.26% / 54.57%` |
+| first 1,000 | `roberta-base-u8i8` (`0.2/0.66/it2`) | 134.2 MB | `64.6 ms` | `49.7%` | `982 / 505 / 1833` | `66.04% / 34.88% / 56.03%` |
+| **all 4,384** | `roberta-base-u8i8` (`0.2/0.0/it1`, PR #102) | 134.2 MB | `41.5 ms`† | `47.8%` | `2572 / 1872 / 4889` | `57.88% / 34.47% / 50.96%` |
+| **all 4,384** | **`roberta-base-u8i8` (`0.2/0.66/it2`, PR #103)** | **134.2 MB** | **`62.6 / 51.8 / 132.0 ms`** | **`49.7%`** | **`2493 / 1464 / 4968`** | **`63.00% / 33.41% / 53.52%`** |
+
+*Measured concurrently with another job on 2 vCPUs. †Solo `n=500` latency (`63.1 ms` under contention).
+Published FP32 PyTorch score for `scianek/gec-roberta-base`: `55.61%` (`64.77% P / 35.51% R`, ~512 MB).
+
+### RLT Hybrid (`L1+L2+SpellLm + roberta-base-u8i8`, `--l4-sequential`, `kc=0.2, me=0.66, it=2`)
+
+| Suite | LT 6.8 | Proofbird-EN Hybrid | `L4-only` (`roberta`) | **`RLT + SpellLm + roberta-base-u8i8`** | Delta vs LT 6.8 | Latency (mean / p95) |
+|---|---:|---:|---:|---:|---:|---:|
+| `en-spell-500` | `55.60%` | `60.94%` (`61.61%` no L4) | — | **`61.72%`** (`277/159/223`, 3 L4 edits) | **`+6.12 pp`** | `31.4 / 51.5 ms` |
+| `jfleg-test` | `33.02%` | `35.56%` (`363/474`) | `24.4%` (`185/323`) | **`36.02%`** (`434/633/1322`) | **`+3.00 pp`** | `61.1 / 120.0 ms` |
+| `jfleg-dev` | `26.83%` | `27.96%` (`303/544`) | — | **`28.67%`** (`363/712/1667`) | **`+1.84 pp`** | `59.7 / 121.0 ms` |
+| `bea19-detok` (`n=1000`) | `20.7%` | — | — | **`28.7%`** (`422/843/1872`) | **`+8.0 pp`** | `60.8 / 135.4 ms` |
+| `arxiv-gram` (304, aux) | `8.11%` | `7.30%` (`16/156`) | — | `7.76%` (`20/200/388`) | `-0.35 pp` | `79.2 / 167.1 ms` |
+
+> **Scientific clean-prose FP check (`arxiv-clean`, 999 sents):** `roberta-base-u8i8` emitted **189**
+> L4 alerts (18.9%) vs 29 (2.9%) for Proofbird-EN and 459 L1 spelling alerts on domain terms.
+
+Reproducing the full official ERRANT `BEA-2019 dev` run:
+
+```bash
+./target/release/xtask eval-real --lang en --format m2 --input resources/l4/eval/dev.gold.m2 \
+  --exclude-picky --no-confusion --no-lt --l4-only \
+  --l4-dir /tmp/scianek/roberta-base-u8i8 \
+  --l4-keep-confidence 0.2 --l4-min-error-prob 0.66 --l4-max-iter 2 \
+  --dump-hyps target/eval-real/v96-full-bea19/roberta.hyp \
+  --out target/eval-real/v96-full-bea19/roberta
+grep "^S " resources/l4/eval/dev.gold.m2 | sed 's/^S //' > target/eval-real/v96-full-bea19/orig.txt
+pipeline/.venv/bin/errant_parallel -orig target/eval-real/v96-full-bea19/orig.txt \
+  -cor target/eval-real/v96-full-bea19/roberta.hyp -out target/eval-real/v96-full-bea19/roberta.m2
+pipeline/.venv/bin/errant_compare -hyp target/eval-real/v96-full-bea19/roberta.m2 \
+  -ref resources/l4/eval/dev.gold.m2
+```
+
+---
+
 ## 8. Validation Checklist for Follow-Up Changes
 
 Before claiming an improvement or opening a PR:
