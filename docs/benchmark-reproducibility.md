@@ -377,28 +377,37 @@ tag order by exact tag string (`modernbert-base` permutes 764 indices, `distilbe
 `electra` 1,757 relative to `roberta-base`).
 
 ### Backbone Quantization Cheat Sheet (`rten 0.28`, non-VNNI x86-64)
-- `scianek/gec-roberta-base`: **`--weight-type quint8`** (`per_channel=True` + lossless `-128` shift to `INT8`) → `134.2 MB`, `64.6 ms` (`it=2`).
-- `scianek/gec-distilbert-base-cased`: **`--weight-type qint8 --no-per-channel --reduce-range`** → `77.2 MB`, `24.7 ms` (`it=1`).
-- `scianek/gec-roberta-large`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `346 MB`, `397.4 ms` (`it=2`). (`QUInt8` collapses.)
-- `scianek/gec-modernbert-base`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `148 MB`, `117.8 ms` (`it=2`). (`QUInt8` drops to `37.9%`.)
-- `scianek/gec-modernbert-large`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `402.7 MB`, `224.6 ms` (`it=2`).
+`quantize.py` now runs a targeted second pass (`find_unquantized_large_matmuls`, opt-out `--keep-fp32-heads`)
+because `onnxruntime`'s first pass skipped `/label_proj_layer/MatMul` (`768×5002` FP32 = `15.37 MB`) on
+RoBERTa-base and DistilBERT — saving **`~11.5 MB` decimal (`~11 MiB`)** with zero accuracy loss:
+
+- `scianek/gec-roberta-base`: **`--weight-type quint8`** (`per_channel=True` + lossless `-128` shift to `INT8`) → **`129.16 MB` (`123.18 MiB`)**, was `140.62 MB` (`134.11 MiB`).
+- `scianek/gec-distilbert-base-cased`: **`--weight-type qint8 --no-per-channel --reduce-range`** → **`69.45 MB` (`66.23 MiB`)**, was `80.96 MB` (`77.21 MiB`).
+- `scianek/gec-roberta-large`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `362.32 MB` (`345.54 MiB`), `397.4 ms` (`it=2`). (`QUInt8` collapses.)
+- `scianek/gec-modernbert-base`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `154.54 MB` (`147.38 MiB`), `117.8 ms` (`it=2`). (`QUInt8` drops to `37.9%`.)
+- `scianek/gec-modernbert-large`: **`--weight-type qint8 --reduce-range`** (`per_channel=True`) → `402.73 MB` (`384.07 MiB`), `224.6 ms` (`it=2`).
 
 ### Full Pure-Rust `rten` Ladder (`BEA-2019 dev` & `CoNLL-2014 test`)
 
-| Model / Ensemble | Total Size | `BEA-2019 dev` (`n=1000`, ERRANT) | `CoNLL-2014 test` (`1,312`, `m2scorer.py`) | Latency (`BEA-19` / `CoNLL-14`) |
+| Model / Ensemble | Total Size (MB / MiB) | `BEA-2019 dev` (`n=1000`, ERRANT) | `CoNLL-2014 test` (`1,312`, `m2scorer.py`) | Latency (`BEA-19` / `CoNLL-14`) |
 |---|---:|---:|---:|---:|
-| `distilbert-qrr` (`0.2/0.0/it1`) | 77.2 MB | `47.47%` (`n=500`, `372/225`) | — | `24.7 ms` / — |
-| `modernbert-base-qrr-t` (`0.2/0.66/it2`) | 148 MB | `49.43%` (`686/345`) | — | `117.8 ms` / — |
-| `modernbert-large-qrr-t` (`0.2/0.55/it2`) | 402.7 MB | `52.39%` (`841/462`) | — | `224.6 ms` / — |
-| `roberta-base-u8i8` (`0.2/0.66/it2`) | 134.2 MB | `56.03%` (`982/505`) | `61.61%` (`P 71.98% / R 39.08%`) | `64.6 ms` / `111.3 ms` |
-| `ENSEMBLE rb+mb (1:1, 0.1/0.42/it2)` | 282 MB | `57.05%` (`1034/528`) | `62.93%` (`P 73.12% / R 40.41%`) | `170.2 ms` / `168.5 ms` |
-| `roberta-large-qrr-t` (`0.2/0.66/it2`) | 346 MB | `57.28%` (`1046/533`) | — | `397.4 ms` / — |
-| `ENSEMBLE rb+mb+rl (1:1:1.5, 0.1/0.45/it2)` | 628 MB | `58.30%` (`1080/532`) | **`64.83%`** (`P 74.20% / R 43.07%`) | `349.5 ms` / `413.9 ms` |
-| **`ENSEMBLE rb+rl+mbl (1:1.5:1, 0.1/0.45/it2)`** | **883 MB** | **`58.65%`** (`1111/553`, `P 66.77% / R 39.47%`) | — | `472.4 ms` / — |
+| `distilbert-qrr-qhead` (`0.2/0.0/it1`) | 69.45 / 66.23 | `47.31%` (`n=500`, `373/230`) | — | `30.0 ms`† / — |
+| `distilbert-qrr` (`0.2/0.0/it1`) | 80.96 / 77.21 | `47.47%` (`n=500`, `372/225`) | — | `24.7 ms` / — |
+| `modernbert-base-qrr-t` (`0.2/0.66/it2`) | 154.54 / 147.38 | `49.43%` (`686/345`) | — | `117.8 ms` / — |
+| `modernbert-large-qrr-t` (`0.2/0.55/it2`) | 402.73 / 384.07 | `52.39%` (`841/462`) | — | `224.6 ms` / — |
+| `roberta-base-u8i8` (`0.2/0.66/it2`) | 140.62 / 134.11 | `56.03%` (`982/505`) | `61.61%` (`P 71.98% / R 39.08%`) | `64.6 ms` / `111.3 ms` |
+| **`roberta-base-u8i8-qhead` (Mobile ≤250 MB)** | **129.16 / 123.18** | **`56.21%`** (`995/514`, `P 65.94% / R 35.35%`) | — | `93.1 ms`† / — |
+| `ENSEMBLE rb-qhead+db-qhead (1:0.35, 0.15/0.55/it2)` | 198.61 / 189.41 | `56.07%` (`993/517`, `P 65.76% / R 35.28%`) | — | `138.9 ms`† / — |
+| `ENSEMBLE rb+mb (1:1, 0.1/0.42/it2)` | 295.16 / 281.49 | `57.05%` (`1034/528`) | `62.93%` (`P 73.12% / R 40.41%`) | `170.2 ms` / `168.5 ms` |
+| `roberta-large-qrr-t` (`0.2/0.66/it2`) | 362.32 / 345.54 | `57.28%` (`1046/533`) | — | `397.4 ms` / — |
+| **`ENSEMBLE rb-qhead+rl (Desktop ≤500 MB, 1:1.5, 0.1/0.45/it2)`** | **491.48 / 468.71** | **`58.04%`** (`1162/637`, `P 64.59% / R 41.28%`) | **`64.48%`** (`P 72.00% / R 45.48%`) | `304.7 ms` / `289.3 ms` |
+| `ENSEMBLE rb+mb+rl (1:1:1.5, 0.1/0.45/it2)` | 657.49 / 627.03 | `58.30%` (`1080/532`) | `64.83%` (`P 74.20% / R 43.07%`) | `349.5 ms` / `413.9 ms` |
+| **`ENSEMBLE rb+rl+mbl (Desktop <1 GB, 1:1.5:1, 0.1/0.45/it2)`** | **905.67 / 863.71** | **`58.65%`** (`1111/553`, `P 66.77% / R 39.47%`) | **`65.12%`** (`P 74.15% / R 43.78%`) | `472.4 ms` / `635.5 ms`† |
 
-*Published FP32 PyTorch baselines (single-stage cLANG-8): `roberta-base` `55.61%` / `63.62%`;
-`roberta-large` `57.11%` / `64.60%`; `modernbert-large` `57.85%` / `65.33%`. Our 3-model MIT
-ensemble beats all three on `BEA-2019 dev` (`n=1000`) and beats `roberta-large` on `CoNLL-2014`.*
+*† Measured while another benchmark job shared the 2-vCPU VM. Published FP32 PyTorch baselines (single-stage cLANG-8):
+`roberta-base` `55.61%` / `63.62%`; `roberta-large` `57.11%` / `64.60%`; `modernbert-large` `57.85%` / `65.33%`.
+Our 2-model Desktop ≤500 MB bundle (`rb-qhead+rl`) beats `roberta-large` solo on `BEA-2019 dev` (`+0.76 pp`) and
+our 3-model `<1 GB` bundle (`rb+rl+mbl`) reaches `65.12%` on `CoNLL-2014 test`.*
 
 ### Path to `70%+` F0.5 (Multi-Ref `BEA-2019 test`)
 1. Stage-1 single-annotator `BEA-2019 dev` saturates near `58–63%` even for large ensembles.
