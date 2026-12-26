@@ -463,6 +463,35 @@ vs INT8 (**`5.4–6.4×` vs FP32**):
 
 ---
 
+## 7f. Commercial-Safe Trilingual EN/DE/ES Hybrid Stack & Scientific FPs (PR #114–#117)
+
+Combined bundle (all three languages **under Mobile max `400 MB`**, **100% commercially safe**):
+- **EN**: `scianek/gec-roberta-base` (`-qhead`, **MIT**) — **`129.16 MB` (`123.18 MiB`)**
+- **DE**: `proofbird/gector-bert-de` (**Apache-2.0**) — **`111.67 MB` (`106.50 MiB`)**
+- **ES**: `proofbird/gector-bert-es` (**CC BY 4.0**) — **`110.28 MB` (`105.18 MiB`)**
+- **Total EN+DE+ES**: **`351.11 MB` (`334.85 MiB`)**
+
+### Learner GEC Benchmarks (`--no-confusion --sci-glossary --l4-sequential`)
+
+| Language | Suite | LT 6.8 | RLT `L1+L2` | **RLT Full Hybrid (L4)** | Delta vs LT 6.8 | Latency (mean / p50) |
+|---|---|---:|---:|---:|---:|---:|
+| **EN** | `en-spell-500` | `55.60%` | `61.2%` | **`61.3%`** (`275/161/225`, `rb-qhead`, `0.2/0.66`) | **`+5.7 pp`** | `33.0 / 27.5 ms` |
+| **EN** | `jfleg-test` | `33.02%` | `33.5%` | **`35.2%`** (`427/652/1329`, no `--spell-lm`) | **`+2.2 pp`** | `65.1 / 55.7 ms` |
+| **DE** | `fm-test` (full) | `30.91%` | `32.8%` | **`35.9%`** (`993/1349/3454`, `me=0.45`, P `42.4%`) | **`+5.0 pp`** | `58.2 / 46.3 ms` |
+| **ES** | `cows-es-full` | `22.40%` | `22.4%` | **`24.7%`** (`1081/2652/5839`, `me=0.45`, P `29.0%`) | **`+2.3 pp`** | `46.7 / 37.7 ms` |
+
+*Added L4-only precision on learner corpora: **`65.2%` on DE** (`+146 TP / +78 FP` vs `L1+L2`) and **`70.1%` on ES** (`+136 TP / +58 FP` vs `L1+L2`).*
+
+### Clean Scientific Prose FPs (`--sci-glossary` + PascalCase Guard + L4 Guards)
+
+| Suite | LT 6.8 total | Pre-v107 RLT (L1 / L4) | **Post-v110 RLT (L1 / L4 / total)** | L4 alert rate |
+|---|---:|---:|---:|---:|
+| `arxiv-clean` (EN, 999) | `644` (`463` L1) | `459` / `189` (`829` tot) | **`311` / `142` (`634` tot, `-23.5%`)** | `14.2%` |
+| `de_sci_500` (DE, 352) | `212` (`131` L1) | `153` / — (`240` tot) | **`132` / `6` (`225` tot)** | **`1.7%`** |
+| `es_sci_500` (ES, 500) | `392` (`315` L1) | `308` / — (`386` tot) | **`283` / `5` (`366` tot)** | **`1.0%`** |
+
+---
+
 ## 8. Validation Checklist for Follow-Up Changes
 
 Before claiming an improvement or opening a PR:
