@@ -58,6 +58,9 @@ enum Command {
         /// Ignored for `--matcher nlprule` (which bundles its own analysis).
         #[arg(long, value_enum, default_value_t = AnalysisEngine::Native)]
         engine: AnalysisEngine,
+        /// Enable the opt-in MIT scientific/academic glossary (ignores units & domain terms like `Eq`, `qubit`, `keV`).
+        #[arg(long)]
+        sci_glossary: bool,
     },
     /// Convert a LanguageTool grammar.xml into the runtime rkyv artifact.
     Convert {
@@ -144,7 +147,8 @@ fn main() -> Result<()> {
             lang,
             matcher,
             engine,
-        } => run_check(&file, matcher, engine, resolve_lang(&lang)?),
+            sci_glossary,
+        } => run_check(&file, matcher, engine, resolve_lang(&lang)?, sci_glossary),
         Command::Convert {
             grammar,
             extra,
@@ -347,6 +351,7 @@ fn check_with_layers<B: Engine + GrammarChecker>(
     tagger: Option<Tagger<RtenTagSource>>,
     cfg: &rlt_lang::LangConfig,
     text: &str,
+    sci_glossary: bool,
 ) -> Vec<Diagnostic> {
     let spell_lm = load_spell_lm(cfg);
     let confused = WithConfusion::new(backend, confusion);
@@ -360,12 +365,18 @@ fn check_with_layers<B: Engine + GrammarChecker>(
         if let Some(lm) = spell_lm {
             checker = checker.with_spell_lm(lm, rlt_core::spell_lm::DEFAULT_ALPHA);
         }
+        if sci_glossary {
+            checker = checker.with_ignored_words(rlt_core::scientific_glossary(cfg.code));
+        }
         checker.check(text)
     } else {
         let mut checker = Checker::with_spell(confused, cfg.spell.alphabet, cfg.spell.message)
             .with_spell_priority(cfg.spell_priority());
         if let Some(lm) = spell_lm {
             checker = checker.with_spell_lm(lm, rlt_core::spell_lm::DEFAULT_ALPHA);
+        }
+        if sci_glossary {
+            checker = checker.with_ignored_words(rlt_core::scientific_glossary(cfg.code));
         }
         checker.check(text)
     }
@@ -396,6 +407,7 @@ fn run_check(
     matcher: Matcher,
     engine: AnalysisEngine,
     cfg: &'static rlt_lang::LangConfig,
+    sci_glossary: bool,
 ) -> Result<()> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
@@ -420,7 +432,7 @@ fn run_check(
                     "{rules} not found — spelling only (run `cargo xtask fetch-engine`)"
                 );
             }
-            check_with_layers(nlprule, confusion, tagger, cfg, &text)
+            check_with_layers(nlprule, confusion, tagger, cfg, &text, sci_glossary)
         }
         Matcher::Ir => match engine {
             AnalysisEngine::Native => {
@@ -435,12 +447,26 @@ fn run_check(
                     ir = ir.with_java_rules(rlt_cli::oracle_score::load_java_rules(cfg));
                     Ok((native, ir))
                 })?;
-                check_with_layers(Composite::new(native, ir), confusion, tagger, cfg, &text)
+                check_with_layers(
+                    Composite::new(native, ir),
+                    confusion,
+                    tagger,
+                    cfg,
+                    &text,
+                    sci_glossary,
+                )
             }
             AnalysisEngine::Nlprule => {
                 let nlprule = load_nlprule_engine()?;
                 let ir = load_ir_matcher(cfg, None)?;
-                check_with_layers(Composite::new(nlprule, ir), confusion, tagger, cfg, &text)
+                check_with_layers(
+                    Composite::new(nlprule, ir),
+                    confusion,
+                    tagger,
+                    cfg,
+                    &text,
+                    sci_glossary,
+                )
             }
         },
     };

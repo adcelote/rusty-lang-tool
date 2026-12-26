@@ -29,6 +29,8 @@ mod matcher;
 pub mod overlap;
 mod regex_cache;
 mod rule_filters;
+pub mod sci_glossary;
+pub use sci_glossary::scientific_glossary;
 mod spell;
 pub mod spell_lm;
 mod spelling_filters;

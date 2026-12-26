@@ -142,6 +142,10 @@ pub struct Options {
     /// `max(error_prob)` is strictly below this threshold.
     #[arg(long)]
     pub l4_cascade_tau: Option<f32>,
+    /// Apply the opt-in MIT scientific/academic glossary via `Checker::with_ignored_words`
+    /// (suppresses L1 FPs on units, abbreviations, and domain terms like `Eq`, `qubit`, `keV`).
+    #[arg(long)]
+    pub sci_glossary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,6 +628,9 @@ fn build_checker(
     if let Some((lm, alpha)) = load_spell_lm(opts)? {
         checker = checker.with_spell_lm(lm, alpha);
     }
+    if opts.sci_glossary {
+        checker = checker.with_ignored_words(rlt_core::scientific_glossary(cfg.code));
+    }
     Ok((checker, spell_loaded, confusion_loaded))
 }
 
@@ -641,6 +648,9 @@ fn build_checker_with_l4<S: TagSource>(
     .with_spell_priority(cfg.spell_priority());
     if let Some((lm, alpha)) = load_spell_lm(opts)? {
         checker = checker.with_spell_lm(lm, alpha);
+    }
+    if opts.sci_glossary {
+        checker = checker.with_ignored_words(rlt_core::scientific_glossary(cfg.code));
     }
     Ok((checker, spell_loaded, confusion_loaded))
 }
