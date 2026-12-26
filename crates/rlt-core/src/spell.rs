@@ -1484,30 +1484,25 @@ fn collect_edit2_fallback<E: Engine>(
     // For hop 2, skip inserting letters that inflate a word far beyond its target length,
     // and avoid doubling FST probes with `capitalize_into` unless the input was already capitalized.
     let mut cap_buf = String::with_capacity(lower.len() + 4);
+    let mut edit_bounds: Vec<(usize, usize, char)> = Vec::with_capacity(n + 2);
+    let mut edit_buf = String::with_capacity(lower.len() + 4);
     for mid in &hop1 {
-        let mid_is_short_enough = mid.chars().count() <= word_char_len;
-        for_each_edit1_scored(mid, alphabet, |cand, cost| {
-            if !mid_is_short_enough && cand.len() > mid.len() {
+        let mid_short = mid.chars().count() <= word_char_len;
+        for_each_edit1_scored_with_scratch(mid, alphabet, &mut edit_bounds, &mut edit_buf, |cand, cost| {
+            if !mid_short && cand.len() > mid.len() {
                 return;
             }
-            if word_starts_upper {
+            let probe = if word_starts_upper {
                 capitalize_into(cand, &mut cap_buf);
-                if engine.is_valid_suggestion(&cap_buf) {
-                    record_candidate(
-                        engine,
-                        best,
-                        &cap_buf,
-                        cost.saturating_add(4),
-                        word_starts_upper,
-                        word_char_len,
-                        word,
-                    );
-                }
-            } else if engine.is_valid_suggestion(cand) {
+                cap_buf.as_str()
+            } else {
+                cand
+            };
+            if engine.is_valid_suggestion(probe) {
                 record_candidate(
                     engine,
                     best,
-                    cand,
+                    probe,
                     cost.saturating_add(4),
                     word_starts_upper,
                     word_char_len,
@@ -1521,13 +1516,24 @@ fn collect_edit2_fallback<E: Engine>(
 /// Yield every string one edit (delete / transpose / replace / insert from `alphabet`) away from
 /// `word` along with its weighted edit cost, reusing a single buffer to avoid per-candidate
 /// allocations.
-fn for_each_edit1_scored(word: &str, alphabet: &[char], mut f: impl FnMut(&str, u8)) {
-    let bounds: Vec<(usize, usize, char)> = word
-        .char_indices()
-        .map(|(s, c)| (s, s + c.len_utf8(), c))
-        .collect();
-    let n = bounds.len();
+fn for_each_edit1_scored(word: &str, alphabet: &[char], f: impl FnMut(&str, u8)) {
+    let mut bounds = Vec::new();
     let mut buf = String::with_capacity(word.len() + 4);
+    for_each_edit1_scored_with_scratch(word, alphabet, &mut bounds, &mut buf, f);
+}
+
+fn for_each_edit1_scored_with_scratch(
+    word: &str,
+    alphabet: &[char],
+    bounds: &mut Vec<(usize, usize, char)>,
+    buf: &mut String,
+    mut f: impl FnMut(&str, u8),
+) {
+    bounds.clear();
+    bounds.extend(word.char_indices().map(|(s, c)| (s, s + c.len_utf8(), c)));
+    let n = bounds.len();
+    buf.clear();
+    buf.reserve(word.len() + 4);
 
     // Deletes (double-letter collapse is cheaper than arbitrary deletion)
     for (i, &(s, e, ch)) in bounds.iter().enumerate() {
@@ -1536,7 +1542,7 @@ fn for_each_edit1_scored(word: &str, alphabet: &[char], mut f: impl FnMut(&str, 
         buf.clear();
         buf.push_str(&word[..s]);
         buf.push_str(&word[e..]);
-        f(&buf, cost);
+        f(buf, cost);
     }
     // Transposes
     for i in 0..n.saturating_sub(1) {
@@ -1547,12 +1553,19 @@ fn for_each_edit1_scored(word: &str, alphabet: &[char], mut f: impl FnMut(&str, 
         buf.push(c2);
         buf.push(c1);
         buf.push_str(&word[e2..]);
-        f(&buf, 2);
+        f(buf, 2);
     }
-    // Replaces (diacritic folds cost 1, phonetic/vowel swaps 3, others 4)
-    for &(s, e, orig) in &bounds {
+    // Replaces (diacritic folds cost 1, phonetic/vowel swaps 3, others 4). On very long words
+    // (>= 18 chars) inside hop-2 expansion, full-alphabet replace/insert explodes to tens of
+    // thousands of probes per compound word with near-zero yield; keep deletes/transposes +
+    // diacritic/same-base folds there.
+    let long_word = n >= 18;
+    for &(s, e, orig) in bounds.iter() {
         for &c in alphabet {
             if c == orig {
+                continue;
+            }
+            if long_word && base_latin(orig) != base_latin(c) {
                 continue;
             }
             let cost = replace_cost(orig, c);
@@ -1560,8 +1573,11 @@ fn for_each_edit1_scored(word: &str, alphabet: &[char], mut f: impl FnMut(&str, 
             buf.push_str(&word[..s]);
             buf.push(c);
             buf.push_str(&word[e..]);
-            f(&buf, cost);
+            f(buf, cost);
         }
+    }
+    if long_word {
+        return;
     }
     // Inserts (doubling an adjacent letter costs 2, others 4)
     for (i, &(at, _, ch)) in bounds.iter().enumerate() {
@@ -1572,7 +1588,7 @@ fn for_each_edit1_scored(word: &str, alphabet: &[char], mut f: impl FnMut(&str, 
             buf.push_str(&word[..at]);
             buf.push(c);
             buf.push_str(&word[at..]);
-            f(&buf, cost);
+            f(buf, cost);
         }
     }
     if let Some(&(_, _, last_ch)) = bounds.last() {
@@ -1581,7 +1597,7 @@ fn for_each_edit1_scored(word: &str, alphabet: &[char], mut f: impl FnMut(&str, 
             buf.clear();
             buf.push_str(word);
             buf.push(c);
-            f(&buf, cost);
+            f(buf, cost);
         }
     }
 }
