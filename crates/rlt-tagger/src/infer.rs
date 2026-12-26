@@ -434,6 +434,9 @@ pub struct EnsembleTagSource {
     keep_label_index: usize,
     n_labels: usize,
     log_prob_avg: bool,
+    cascade_tau: Option<f32>,
+    calls: std::sync::atomic::AtomicU64,
+    escalations: std::sync::atomic::AtomicU64,
 }
 
 impl EnsembleTagSource {
@@ -454,6 +457,9 @@ impl EnsembleTagSource {
             keep_label_index,
             n_labels,
             log_prob_avg: false,
+            cascade_tau: None,
+            calls: std::sync::atomic::AtomicU64::new(0),
+            escalations: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -473,6 +479,24 @@ impl EnsembleTagSource {
     pub const fn with_log_prob_avg(mut self, enabled: bool) -> Self {
         self.log_prob_avg = enabled;
         self
+    }
+
+    /// Enable fast→slow cascade routing: run member 0 first and skip the remaining (heavier)
+    /// members whenever `max(error_prob)` is strictly below `tau`.
+    #[must_use]
+    pub const fn with_cascade_tau(mut self, tau: Option<f32>) -> Self {
+        self.cascade_tau = tau;
+        self
+    }
+
+    /// Return `(total_passes, escalated_passes)` observed by this ensemble instance.
+    #[must_use]
+    pub fn cascade_stats(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.calls.load(Ordering::Relaxed),
+            self.escalations.load(Ordering::Relaxed),
+        )
     }
 
     fn reduce_avg(&self, raw: &[f32], inv_w: f32, error_prob: f32) -> WordPred {
@@ -529,6 +553,10 @@ impl TagSource for EnsembleTagSource {
         self.predict_with_start(words, text).1
     }
 
+    fn cascade_stats(&self) -> Option<(u64, u64)> {
+        Some(self.cascade_stats())
+    }
+
     fn predict_with_start(
         &self,
         words: &[WordSpan],
@@ -537,6 +565,7 @@ impl TagSource for EnsembleTagSource {
         if self.members.is_empty() || self.n_labels == 0 {
             return (None, vec![KEEP; words.len()]);
         }
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut w_sum = 0.0f32;
         let mut start_w_sum = 0.0f32;
         let mut start_err_acc = 0.0f32;
@@ -544,9 +573,16 @@ impl TagSource for EnsembleTagSource {
         let mut word_acc = vec![0.0f32; words.len() * self.n_labels];
         let mut word_err_acc = vec![0.0f32; words.len()];
 
-        for (weight, temperature, member, remap) in &self.members {
+        let mut ran_first = false;
+        let mut escalated = false;
+        for (idx, (weight, temperature, member, remap)) in self.members.iter().enumerate() {
             if *weight <= 0.0 {
                 continue;
+            }
+            if idx > 0 && ran_first && !escalated {
+                escalated = true;
+                self.escalations
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if let Ok(se) = member.accumulate_into(
                 words,
@@ -563,6 +599,23 @@ impl TagSource for EnsembleTagSource {
                 if let Some(err) = se {
                     start_w_sum += *weight;
                     start_err_acc += err;
+                }
+                if idx == 0 && !ran_first {
+                    ran_first = true;
+                    if let Some(tau) = self.cascade_tau
+                        && self.members.len() > 1
+                    {
+                        let inv0 = 1.0 / *weight;
+                        let max_word_err = word_err_acc
+                            .iter()
+                            .copied()
+                            .fold(0.0f32, f32::max)
+                            * inv0;
+                        let max_start_err = se.map_or(0.0, |e| e * inv0);
+                        if max_word_err.max(max_start_err) < tau {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -612,6 +665,20 @@ impl Tagger<EnsembleTagSource> {
         temperatures: &[f32],
         log_prob_avg: bool,
     ) -> Result<Self, TaggerError> {
+        Self::from_ensemble_dirs_with_cascade(dirs, weights, temperatures, log_prob_avg, None)
+    }
+
+    /// Load a weighted ensemble with optional fast→slow cascade routing (`cascade_tau`).
+    ///
+    /// # Errors
+    /// Returns [`TaggerError`] if no directories are given or loading any member fails.
+    pub fn from_ensemble_dirs_with_cascade(
+        dirs: &[&Path],
+        weights: &[f32],
+        temperatures: &[f32],
+        log_prob_avg: bool,
+        cascade_tau: Option<f32>,
+    ) -> Result<Self, TaggerError> {
         if dirs.is_empty() {
             return Err(TaggerError::Backend("empty ensemble".to_owned()));
         }
@@ -655,7 +722,8 @@ impl Tagger<EnsembleTagSource> {
         let n_labels = labels.len();
         let src = EnsembleTagSource::new(members, ref_keep, n_labels)
             .with_temperatures(temperatures)
-            .with_log_prob_avg(log_prob_avg);
+            .with_log_prob_avg(log_prob_avg)
+            .with_cascade_tau(cascade_tau);
         Ok(Tagger::new(src, Labels::new(labels), TaggerConfig::default()).with_verb_dict(verb_dict))
     }
 }
