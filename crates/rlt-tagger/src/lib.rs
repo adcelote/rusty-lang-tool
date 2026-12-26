@@ -96,6 +96,11 @@ pub trait TagSource {
     ) -> (Option<WordPred>, Vec<WordPred>) {
         (None, self.predict(words, text))
     }
+
+    /// Optional `(total_passes, escalated_passes)` counter for cascading ensembles.
+    fn cascade_stats(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// The edit-tag vocabulary (index → tag string), e.g. loaded from the artifact's `labels.json`.
@@ -284,6 +289,12 @@ impl<S: TagSource> Tagger<S> {
     #[must_use]
     pub const fn config(&self) -> TaggerConfig {
         self.config
+    }
+
+    /// Borrow the underlying [`TagSource`] (e.g. to read ensemble cascade routing stats).
+    #[must_use]
+    pub const fn source(&self) -> &S {
+        &self.source
     }
 
     /// Override the decoder thresholds/iteration limit.

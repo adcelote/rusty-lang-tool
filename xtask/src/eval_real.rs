@@ -138,6 +138,10 @@ pub struct Options {
     /// Average log-probabilities (product-of-experts) instead of probabilities in L4 ensembles.
     #[arg(long)]
     pub l4_ensemble_log_prob: bool,
+    /// Enable fast→slow cascade routing in L4 ensembles: skip remaining members when member 0's
+    /// `max(error_prob)` is strictly below this threshold.
+    #[arg(long)]
+    pub l4_cascade_tau: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,15 +466,26 @@ fn load_l4(opts: &Options) -> Result<Option<Tagger<RtenTagSource>>> {
 
 fn load_l4_ensemble(opts: &Options) -> Result<Tagger<EnsembleTagSource>> {
     let dirs: Vec<&Path> = opts.l4_ensemble_dir.iter().map(PathBuf::as_path).collect();
-    let tagger = Tagger::from_ensemble_dirs_with_options(
+    let tagger = Tagger::from_ensemble_dirs_with_cascade(
         &dirs,
         &opts.l4_ensemble_weight,
         &opts.l4_ensemble_temp,
         opts.l4_ensemble_log_prob,
+        opts.l4_cascade_tau,
     )
     .map_err(|e| anyhow::anyhow!("loading L4 ensemble: {e}"))?;
     let cfg = apply_l4_config(tagger.config(), opts);
     Ok(tagger.with_config(cfg).with_priority(opts.l4_priority))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn print_cascade_stats(stats: Option<(u64, u64)>) {
+    if let Some((calls, esc)) = stats
+        && calls > 0
+    {
+        let pct = (esc as f64 / calls as f64) * 100.0;
+        println!("L4 cascade: {esc}/{calls} passes escalated ({pct:.1}%)");
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -490,10 +505,16 @@ fn run_with_tagger<S: TagSource>(
 )> {
     if opts.l4_only {
         let (diags, lat) = measure_l4_only(&tagger, items);
+        if opts.l4_cascade_tau.is_some() {
+            print_cascade_stats(tagger.source().cascade_stats());
+        }
         Ok((diags, None, lat, false, false, format!("{prefix}only")))
     } else if opts.l4_sequential {
         let (checker, sl, cl) = build_checker(cfg, opts)?;
         let (diags, hyps, lat) = measure_sequential(&checker, &tagger, items, opts.exclude_picky);
+        if opts.l4_cascade_tau.is_some() {
+            print_cascade_stats(tagger.source().cascade_stats());
+        }
         Ok((
             diags,
             Some(hyps),
