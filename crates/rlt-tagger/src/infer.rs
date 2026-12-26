@@ -155,10 +155,12 @@ impl RtenTagSource {
         let labels: NdTensor<f32, 3> = labels.try_into().map_err(backend)?;
         let dtags: NdTensor<f32, 3> = dtags.try_into().map_err(backend)?;
 
+        let first_pos = first_subword_positions(word_ids, words.len() + extra);
         let start_pred = if self.meta.prepend_start {
-            word_ids
-                .iter()
-                .position(|w| *w == Some(0))
+            first_pos
+                .first()
+                .copied()
+                .flatten()
                 .map(|p| reduce_word(&labels, &dtags, p, &self.meta))
         } else {
             (n > 0).then(|| reduce_word(&labels, &dtags, 0, &self.meta))
@@ -166,8 +168,7 @@ impl RtenTagSource {
         let mut preds = Vec::with_capacity(words.len());
         for i in 0..words.len() {
             // Model word index = i + 1 when $START is prepended as word 0, else i.
-            let model_word = u32::try_from(i + extra).unwrap_or(u32::MAX);
-            match word_ids.iter().position(|w| *w == Some(model_word)) {
+            match first_pos.get(i + extra).copied().flatten() {
                 Some(p) => preds.push(reduce_word(&labels, &dtags, p, &self.meta)),
                 None => preds.push(KEEP),
             }
@@ -246,6 +247,20 @@ fn reduce_word(
         keep_prob,
         error_prob,
     }
+}
+
+/// Map each word index `0..n_words` to the index of its first subword in `O(subwords)`.
+fn first_subword_positions(word_ids: &[Option<u32>], n_words: usize) -> Vec<Option<usize>> {
+    let mut pos = vec![None; n_words];
+    for (p, &wid) in word_ids.iter().enumerate() {
+        if let Some(w) = wid
+            && let Some(slot) = pos.get_mut(w as usize)
+            && slot.is_none()
+        {
+            *slot = Some(p);
+        }
+    }
+    pos
 }
 
 /// Accumulate one row's temperature-scaled softmax (or log-softmax) label distribution directly
@@ -362,8 +377,9 @@ impl RtenTagSource {
         let dtags: NdTensor<f32, 3> = dtags.try_into().map_err(backend)?;
         let n_canon = start_acc.len();
 
+        let first_pos = first_subword_positions(word_ids, words.len() + extra);
         let start_pos = if self.meta.prepend_start {
-            word_ids.iter().position(|w| *w == Some(0))
+            first_pos.first().copied().flatten()
         } else {
             (n > 0).then_some(0)
         };
@@ -384,8 +400,7 @@ impl RtenTagSource {
 
         for i in 0..words.len() {
             let row = &mut word_acc[i * n_canon..(i + 1) * n_canon];
-            let model_word = u32::try_from(i + extra).unwrap_or(u32::MAX);
-            if let Some(p) = word_ids.iter().position(|w| *w == Some(model_word)) {
+            if let Some(p) = first_pos.get(i + extra).copied().flatten() {
                 let ep = accumulate_row(
                     &labels,
                     &dtags,
