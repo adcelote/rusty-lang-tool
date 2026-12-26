@@ -112,6 +112,10 @@ pub struct Options {
     /// Rank-decay weight for `--spell-lm` (default `1.0`).
     #[arg(long, default_value_t = rlt_core::spell_lm::DEFAULT_ALPHA)]
     pub spell_lm_alpha: f32,
+    /// Optional path to write top-1 corrected sentences (one per line) for external scorers such
+    /// as `errant_parallel` + `errant_compare`.
+    #[arg(long)]
+    pub dump_hyps: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,12 +378,47 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
         &rlt_outputs,
         lt_rows.as_deref(),
     )?;
+    if let Some(hyps_path) = &opts.dump_hyps {
+        write_hyps(hyps_path, &items, &rlt_outputs, override_hyps.as_deref())?;
+    }
     print!("{}", format_summary(&report));
     println!(
         "details: {}/report.json, {}/diff.jsonl",
         out_dir.display(),
         out_dir.display()
     );
+    Ok(())
+}
+
+fn write_hyps(
+    hyps_path: &std::path::Path,
+    items: &[CorpusItem],
+    rlt_outputs: &[Vec<Diagnostic>],
+    override_hyps: Option<&[String]>,
+) -> Result<()> {
+    let mut buf = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let hyp = if let Some(ov) = override_hyps {
+            ov[i].clone()
+        } else {
+            let edits: Vec<(usize, usize, String)> = rlt_outputs[i]
+                .iter()
+                .filter_map(|d| {
+                    let repl = d.suggestions.first()?.replacement.clone();
+                    Some((d.span.start, d.span.end, repl))
+                })
+                .collect();
+            apply_top1_edits(&item.text, edits)
+        };
+        buf.push_str(&hyp.replace(['\r', '\n'], " "));
+        buf.push('\n');
+    }
+    if let Some(parent) = hyps_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(hyps_path, buf)?;
     Ok(())
 }
 
