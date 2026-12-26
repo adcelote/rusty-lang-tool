@@ -145,6 +145,10 @@ pub enum Edit {
     Singularize,
     /// `$TRANSFORM_SPLIT_HYPHEN` — replace hyphens with spaces.
     SplitHyphen,
+    /// `$MERGE_SPACE` — concatenate this word with the following word.
+    MergeSpace,
+    /// `$MERGE_HYPHEN` — join this word with the following word using `-`.
+    MergeHyphen,
     /// `$TRANSFORM_VERB_{from}_{to}` — verb-form change resolved via the [`VerbDict`] (the `tags`
     /// suffix, e.g. `"VB_VBZ"`).
     Verb(String),
@@ -158,7 +162,7 @@ pub enum Edit {
     },
     /// `$TRANSFORM_DIA_{n}{letter}...` — restore diacritics (Proofbird DE/ES/etc. models).
     Diacritics(String),
-    /// A recognised-but-not-applied tag (`$MERGE_*`, `<PAD>`, `<OOV>`, …).
+    /// A recognised-but-not-applied tag (`<PAD>`, `<OOV>`, …).
     Unsupported,
 }
 
@@ -187,6 +191,8 @@ fn parse_tag(tag: &str) -> Edit {
         "$TRANSFORM_AGREEMENT_PLURAL" => Edit::Pluralize,
         "$TRANSFORM_AGREEMENT_SINGULAR" => Edit::Singularize,
         "$TRANSFORM_SPLIT_HYPHEN" => Edit::SplitHyphen,
+        "$MERGE_SPACE" => Edit::MergeSpace,
+        "$MERGE_HYPHEN" => Edit::MergeHyphen,
         _ => {
             if let Some(t) = tag.strip_prefix("$APPEND_") {
                 Edit::Append(t.to_owned())
@@ -382,12 +388,16 @@ impl<S: TagSource> Tagger<S> {
                 out.extend(t.split_whitespace().map(str::to_owned));
             }
         }
-        for (i, (tok, pred)) in tokens.iter().zip(preds).enumerate() {
+        let mut i = 0usize;
+        while i < tokens.len().min(preds.len()) {
+            let tok = &tokens[i];
+            let pred = preds[i];
             // Keep unless the edit beats $KEEP by the margin AND clears the token confidence floor.
             let keep = pred.edit_prob <= pred.keep_prob + self.config.keep_confidence
                 || pred.edit_prob < self.config.min_error_probability;
             if keep {
                 out.push(tok.clone());
+                i += 1;
                 continue;
             }
             match self.labels.edit(pred.edit_label) {
@@ -415,6 +425,22 @@ impl<S: TagSource> Tagger<S> {
                     out.push(s);
                 }
                 Edit::SplitHyphen => out.extend(tok.split('-').map(str::to_owned)),
+                Edit::MergeSpace => {
+                    if let Some(next) = tokens.get(i + 1) {
+                        out.push(format!("{tok}{next}"));
+                        i += 2;
+                        continue;
+                    }
+                    out.push(tok.clone());
+                }
+                Edit::MergeHyphen => {
+                    if let Some(next) = tokens.get(i + 1) {
+                        out.push(format!("{tok}-{next}"));
+                        i += 2;
+                        continue;
+                    }
+                    out.push(tok.clone());
+                }
                 Edit::Verb(tags) => {
                     out.push(
                         self.verb_dict
@@ -433,6 +459,7 @@ impl<S: TagSource> Tagger<S> {
                 Edit::Diacritics(body) => out.push(apply_diacritics(tok, &body)),
                 Edit::Keep | Edit::Unsupported => out.push(tok.clone()),
             }
+            i += 1;
         }
         out
     }
@@ -1258,5 +1285,49 @@ mod tests {
         assert!(!should_skip_split_artifact(".She", ". She"));
         assert!(!should_skip_split_artifact("haven't", "has n't"));
         assert!(!should_skip_split_artifact("CO2", "carbon dioxide"));
+    }
+
+    #[test]
+    fn merge_space_and_merge_hyphen_combine_adjacent_tokens() {
+        struct MergeSource;
+        impl TagSource for MergeSource {
+            fn predict(&self, words: &[WordSpan], _text: &str) -> Vec<WordPred> {
+                let mut preds = vec![KEEP; words.len()];
+                preds[0] = WordPred {
+                    edit_label: 1,
+                    edit_prob: 0.95,
+                    keep_prob: 0.05,
+                    error_prob: 0.95,
+                };
+                preds[3] = WordPred {
+                    edit_label: 2,
+                    edit_prob: 0.95,
+                    keep_prob: 0.05,
+                    error_prob: 0.95,
+                };
+                preds
+            }
+        }
+        let labels = Labels::new(vec![
+            "$KEEP".to_owned(),
+            "$MERGE_SPACE".to_owned(),
+            "$MERGE_HYPHEN".to_owned(),
+        ]);
+        let tagger = Tagger::new(
+            MergeSource,
+            labels,
+            TaggerConfig {
+                keep_confidence: 0.0,
+                min_error_probability: 0.5,
+                max_iterations: 1,
+            },
+        );
+        let text = "data set for real time";
+        let diags = tagger.grammar_diagnostics(text, &Analysis::default());
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!(&text[diags[0].span.start..diags[0].span.end], "data set");
+        assert_eq!(diags[0].suggestions[0].replacement, "dataset");
+        assert_eq!(&text[diags[1].span.start..diags[1].span.end], "real time");
+        assert_eq!(diags[1].suggestions[0].replacement, "real-time");
     }
 }
