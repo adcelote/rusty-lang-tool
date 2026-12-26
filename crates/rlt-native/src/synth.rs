@@ -161,9 +161,9 @@ pub fn build_artifact(sources: &SynthSources<'_>) -> Result<Vec<u8>, SynthError>
         added: pairs(sources.added),
         removed: pairs(sources.removed),
     };
-    rkyv::to_bytes::<rkyv::rancor::Error>(&data)
-        .map(|b| b.to_vec())
-        .map_err(|e| SynthError::Rkyv(e.to_string()))
+    let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&data)
+        .map_err(|e| SynthError::Rkyv(e.to_string()))?;
+    rlt_ir::wrap_gzip(&raw).map_err(|e| SynthError::Rkyv(e.to_string()))
 }
 
 /// What the synthesizer needs of the dictionary: the forms stored under a `lemma|tag` key.
@@ -190,12 +190,15 @@ pub struct DictSynthesizer {
 }
 
 impl DictSynthesizer {
-    /// Load from the artifact bytes, with the language's `policy`.
+    /// Load from the artifact bytes (accepting [`rlt_ir::GZIP_MAGIC`] and legacy uncompressed
+    /// `rkyv`), with the language's `policy`.
     ///
     /// # Errors
     /// Returns [`SynthError`] if the artifact or its dictionary is malformed.
     pub fn from_bytes(bytes: &[u8], policy: SynthPolicy) -> Result<Self, SynthError> {
-        let data = rkyv::from_bytes::<SynthData, rkyv::rancor::Error>(&rlt_ir::align_bytes(bytes))
+        let owned = rlt_ir::unwrap_gzip(bytes).map_err(|e| SynthError::Rkyv(e.to_string()))?;
+        let raw = owned.as_deref().unwrap_or(bytes);
+        let data = rkyv::from_bytes::<SynthData, rkyv::rancor::Error>(&rlt_ir::align_bytes(raw))
             .map_err(|e| SynthError::Rkyv(e.to_string()))?;
         let meta = parse_info(&data.info).map_err(|e| SynthError::Dictionary(e.to_string()))?;
         let dict =
