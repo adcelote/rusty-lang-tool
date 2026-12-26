@@ -227,6 +227,14 @@ pub struct TaggerConfig {
     /// Confidence floor used as both the sentence gate (some word's detect error probability must
     /// reach this) and the token gate (an edit's own probability must reach this) — GECToR semantics.
     pub min_error_probability: f32,
+    /// Optional override for the sentence-level detect gate (`error_prob`); falls back to
+    /// [`Self::min_error_probability`].
+    pub min_detect_prob: Option<f32>,
+    /// Optional override for the per-token edit-probability gate (`edit_prob`); falls back to
+    /// [`Self::min_error_probability`].
+    pub min_edit_prob: Option<f32>,
+    /// Optional per-token detect-head floor (`pred.error_prob`); `None` disables per-token gating.
+    pub min_token_detect_prob: Option<f32>,
     /// Max refinement passes (GECToR re-tags its own output to catch cascading errors). 1 = single
     /// pass. Each pass re-runs inference, so this trades latency for recall.
     pub max_iterations: usize,
@@ -239,6 +247,9 @@ impl Default for TaggerConfig {
         Self {
             keep_confidence: 0.2,
             min_error_probability: 0.66,
+            min_detect_prob: None,
+            min_edit_prob: None,
+            min_token_detect_prob: None,
             max_iterations: 5,
         }
     }
@@ -371,19 +382,24 @@ impl<S: TagSource> Tagger<S> {
         preds: &[WordPred],
     ) -> Vec<String> {
         // Sentence-level error gate: unless some token is confidently erroneous, change nothing.
-        let start_triggers =
-            start_pred.is_some_and(|p| p.error_prob >= self.config.min_error_probability);
-        if !start_triggers
-            && !preds
-                .iter()
-                .any(|p| p.error_prob >= self.config.min_error_probability)
-        {
+        let min_detect = self
+            .config
+            .min_detect_prob
+            .unwrap_or(self.config.min_error_probability);
+        let min_edit = self
+            .config
+            .min_edit_prob
+            .unwrap_or(self.config.min_error_probability);
+        let min_tok_detect = self.config.min_token_detect_prob;
+        let start_triggers = start_pred.is_some_and(|p| p.error_prob >= min_detect);
+        if !start_triggers && !preds.iter().any(|p| p.error_prob >= min_detect) {
             return tokens.to_vec();
         }
         let mut out: Vec<String> = Vec::with_capacity(tokens.len());
         if let Some(sp) = start_pred {
             let keep = sp.edit_prob <= sp.keep_prob + self.config.keep_confidence
-                || sp.edit_prob < self.config.min_error_probability;
+                || sp.edit_prob < min_edit
+                || min_tok_detect.is_some_and(|f| sp.error_prob < f);
             if !keep && let Edit::Append(t) = self.labels.edit(sp.edit_label) {
                 out.extend(t.split_whitespace().map(str::to_owned));
             }
@@ -394,7 +410,8 @@ impl<S: TagSource> Tagger<S> {
             let pred = preds[i];
             // Keep unless the edit beats $KEEP by the margin AND clears the token confidence floor.
             let keep = pred.edit_prob <= pred.keep_prob + self.config.keep_confidence
-                || pred.edit_prob < self.config.min_error_probability;
+                || pred.edit_prob < min_edit
+                || min_tok_detect.is_some_and(|f| pred.error_prob < f);
             if keep {
                 out.push(tok.clone());
                 i += 1;
@@ -408,10 +425,14 @@ impl<S: TagSource> Tagger<S> {
                 }
                 Edit::Append(t) => {
                     out.push(tok.clone());
-                    out.extend(t.split_whitespace().map(str::to_owned));
+                    if !should_skip_duplicate_punct_append(tokens, i, &t) {
+                        out.extend(t.split_whitespace().map(str::to_owned));
+                    }
                 }
                 Edit::Replace(t) => {
-                    if should_skip_split_artifact(tok, &t) {
+                    if should_skip_split_artifact(tok, &t)
+                        || should_skip_compound_punct_replace(tok, &t)
+                    {
                         out.push(tok.clone());
                     } else {
                         out.extend(t.split_whitespace().map(str::to_owned));
@@ -810,12 +831,39 @@ pub fn split_words_punct(text: &str) -> Vec<WordSpan> {
     out
 }
 
+/// Suppress replacing a hyphenated or slash-joined compound token with bare punctuation
+/// (`two-loop -> "-"`, `tensor/scalar -> "/"`, `non-Gaussian -> "-"`). On `arxiv-clean` (999
+/// sents), this single guard eliminates 26 of 189 L4 false positives.
+fn should_skip_compound_punct_replace(orig: &str, repl: &str) -> bool {
+    matches!(repl, "-" | "/") && (orig.contains('-') || orig.contains('/'))
+}
+
+/// Suppress duplicate punctuation appends across iterative decoding (`x -> "x - -"`) and
+/// hyphen/punctuation appends directly before a token that already starts with that mark
+/// (`x -formalism -> "x - -formalism"`). On `arxiv-clean` (999 sents), this eliminates 24 of
+/// 189 L4 false positives.
+fn should_skip_duplicate_punct_append(tokens: &[String], idx: usize, appended: &str) -> bool {
+    if !matches!(appended, "-" | "," | ";" | ":" | "." | "?" | "!" | "/") {
+        return false;
+    }
+    if tokens[idx] == appended {
+        return true;
+    }
+    tokens.get(idx + 1).is_some_and(|n| n.starts_with(appended))
+}
+
 /// Guard against spurious `$DELETE` edits on numeric tokens (measurements, years, equation
-/// indices) and non-doubled EN/DE/ES cardinal number words. Mirrors the language-agnostic
-/// `keep_numbers` / `keep_repeated_numbers` guards from Proofbird (Apache-2.0 / CC BY 4.0).
+/// indices), non-doubled EN/DE/ES cardinal number words, hyphenated compounds (e.g.
+/// `self-consistent`, `non-negative`, `few-shot`), and `al.` in `et al.`.
 fn should_protect_from_delete(tokens: &[String], idx: usize) -> bool {
     let tok = tokens[idx].as_str();
     if tok.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if tok.contains('-') && tok.chars().any(char::is_alphabetic) {
+        return true;
+    }
+    if tok.eq_ignore_ascii_case("al.") && idx > 0 && tokens[idx - 1].eq_ignore_ascii_case("et") {
         return true;
     }
     let lower = tok.to_lowercase();
@@ -1189,6 +1237,7 @@ mod tests {
                 keep_confidence: 0.0,
                 min_error_probability: 0.5,
                 max_iterations: 2,
+                ..TaggerConfig::default()
             },
         )
         .with_punctuation_split(true)
@@ -1243,6 +1292,7 @@ mod tests {
                 keep_confidence: 0.0,
                 min_error_probability: 0.5,
                 max_iterations: 2,
+                ..TaggerConfig::default()
             },
         )
         .with_punctuation_split(true);
@@ -1269,6 +1319,56 @@ mod tests {
         assert!(should_protect_from_delete(&mk(&["has", "two", "cats"]), 1));
         assert!(!should_protect_from_delete(&mk(&["has", "two", "two"]), 1));
         assert!(!should_protect_from_delete(&mk(&["is", "very", "good"]), 1));
+        assert!(should_protect_from_delete(
+            &mk(&["the", "self-consistent", "model"]),
+            1
+        ));
+        assert!(should_protect_from_delete(
+            &mk(&["a", "non-negative", "number"]),
+            1
+        ));
+        assert!(should_protect_from_delete(&mk(&["et", "al.", "(2024)"]), 1));
+        assert!(!should_protect_from_delete(&mk(&["see", "al.", "below"]), 1));
+    }
+
+    #[test]
+    fn scientific_punct_and_append_guards_block_artifacts() {
+        let mk = |ss: &[&str]| ss.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+        assert!(should_skip_compound_punct_replace("two-loop", "-"));
+        assert!(should_skip_compound_punct_replace("tensor/scalar", "/"));
+        assert!(!should_skip_compound_punct_replace("two-loop", "two loops"));
+        assert!(!should_skip_compound_punct_replace("word", "-"));
+        assert!(should_skip_duplicate_punct_append(&mk(&["x", "-formalism"]), 0, "-"));
+        assert!(should_skip_duplicate_punct_append(&mk(&["x", "-", "ray"]), 1, "-"));
+        assert!(!should_skip_duplicate_punct_append(&mk(&["well", "known"]), 0, "-"));
+    }
+
+    #[test]
+    fn split_detect_edit_and_token_detect_thresholds_gate_independently() {
+        let high_edit_low_det = WordPred {
+            edit_label: 2,
+            edit_prob: 0.70,
+            keep_prob: 0.20,
+            error_prob: 0.35,
+        };
+        let high_both = WordPred {
+            edit_label: 2,
+            edit_prob: 0.70,
+            keep_prob: 0.20,
+            error_prob: 0.85,
+        };
+        let cfg = TaggerConfig {
+            keep_confidence: 0.1,
+            min_error_probability: 0.9,
+            min_detect_prob: Some(0.8),
+            min_edit_prob: Some(0.6),
+            min_token_detect_prob: Some(0.5),
+            max_iterations: 1,
+        };
+        // Token 0 passes sentence + token detect and edit floor; token 2 fails min_token_detect_prob.
+        let diags = run("beleive and beleive", vec![high_both, keep(), high_edit_low_det], cfg);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].span.start, 0);
     }
 
     #[test]
@@ -1320,6 +1420,7 @@ mod tests {
                 keep_confidence: 0.0,
                 min_error_probability: 0.5,
                 max_iterations: 1,
+                ..TaggerConfig::default()
             },
         );
         let text = "data set for real time";

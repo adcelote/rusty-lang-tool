@@ -93,6 +93,15 @@ pub struct Options {
     /// Override L4 `min_error_probability` (sentence + token gate).
     #[arg(long)]
     pub l4_min_error_prob: Option<f32>,
+    /// Override L4 sentence-level detect gate (`error_prob`).
+    #[arg(long)]
+    pub l4_min_detect_prob: Option<f32>,
+    /// Override L4 per-token edit-probability gate (`edit_prob`).
+    #[arg(long)]
+    pub l4_min_edit_prob: Option<f32>,
+    /// Optional per-token detect-head floor (`pred.error_prob`).
+    #[arg(long)]
+    pub l4_min_token_detect_prob: Option<f32>,
     /// Override L4 `max_iterations`.
     #[arg(long)]
     pub l4_max_iter: Option<usize>,
@@ -123,6 +132,12 @@ pub struct Options {
     /// Optional repeatable ensemble weights corresponding to `--l4-ensemble-dir` (default `1.0`).
     #[arg(long)]
     pub l4_ensemble_weight: Vec<f32>,
+    /// Optional repeatable softmax temperatures corresponding to `--l4-ensemble-dir` (default `1.0`).
+    #[arg(long)]
+    pub l4_ensemble_temp: Vec<f32>,
+    /// Average log-probabilities (product-of-experts) instead of probabilities in L4 ensembles.
+    #[arg(long)]
+    pub l4_ensemble_log_prob: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,22 +426,35 @@ fn write_hyps(
     Ok(())
 }
 
-fn load_l4(opts: &Options) -> Result<Option<Tagger<RtenTagSource>>> {
-    let Some(dir) = &opts.l4_dir else {
-        return Ok(None);
-    };
-    let tagger = Tagger::from_dir(dir)
-        .map_err(|e| anyhow::anyhow!("loading L4 model from {}: {e}", dir.display()))?;
-    let mut cfg = tagger.config();
+fn apply_l4_config(mut cfg: rlt_tagger::TaggerConfig, opts: &Options) -> rlt_tagger::TaggerConfig {
     if let Some(kc) = opts.l4_keep_confidence {
         cfg.keep_confidence = kc;
     }
     if let Some(me) = opts.l4_min_error_prob {
         cfg.min_error_probability = me;
     }
+    if opts.l4_min_detect_prob.is_some() {
+        cfg.min_detect_prob = opts.l4_min_detect_prob;
+    }
+    if opts.l4_min_edit_prob.is_some() {
+        cfg.min_edit_prob = opts.l4_min_edit_prob;
+    }
+    if opts.l4_min_token_detect_prob.is_some() {
+        cfg.min_token_detect_prob = opts.l4_min_token_detect_prob;
+    }
     if let Some(mi) = opts.l4_max_iter {
         cfg.max_iterations = mi;
     }
+    cfg
+}
+
+fn load_l4(opts: &Options) -> Result<Option<Tagger<RtenTagSource>>> {
+    let Some(dir) = &opts.l4_dir else {
+        return Ok(None);
+    };
+    let tagger = Tagger::from_dir(dir)
+        .map_err(|e| anyhow::anyhow!("loading L4 model from {}: {e}", dir.display()))?;
+    let cfg = apply_l4_config(tagger.config(), opts);
     Ok(Some(
         tagger.with_config(cfg).with_priority(opts.l4_priority),
     ))
@@ -434,18 +462,14 @@ fn load_l4(opts: &Options) -> Result<Option<Tagger<RtenTagSource>>> {
 
 fn load_l4_ensemble(opts: &Options) -> Result<Tagger<EnsembleTagSource>> {
     let dirs: Vec<&Path> = opts.l4_ensemble_dir.iter().map(PathBuf::as_path).collect();
-    let tagger = Tagger::from_ensemble_dirs(&dirs, &opts.l4_ensemble_weight)
-        .map_err(|e| anyhow::anyhow!("loading L4 ensemble: {e}"))?;
-    let mut cfg = tagger.config();
-    if let Some(kc) = opts.l4_keep_confidence {
-        cfg.keep_confidence = kc;
-    }
-    if let Some(me) = opts.l4_min_error_prob {
-        cfg.min_error_probability = me;
-    }
-    if let Some(mi) = opts.l4_max_iter {
-        cfg.max_iterations = mi;
-    }
+    let tagger = Tagger::from_ensemble_dirs_with_options(
+        &dirs,
+        &opts.l4_ensemble_weight,
+        &opts.l4_ensemble_temp,
+        opts.l4_ensemble_log_prob,
+    )
+    .map_err(|e| anyhow::anyhow!("loading L4 ensemble: {e}"))?;
+    let cfg = apply_l4_config(tagger.config(), opts);
     Ok(tagger.with_config(cfg).with_priority(opts.l4_priority))
 }
 
