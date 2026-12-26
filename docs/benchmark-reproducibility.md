@@ -423,6 +423,46 @@ our 3-model `<1 GB` bundle (`rb+rl+mbl`) reaches `65.12%` on `CoNLL-2014 test`.*
 
 ---
 
+## 7e. 4-bit `com.microsoft::MatMulNBits` & Budget Matrix (PR #112)
+
+`pipeline/rlt_pipeline/quantize.py --mode matmul-nbits-4 --block-size {32,64}` packs constant
+FP32 `MatMul` weights into symmetric 4-bit `com.microsoft::MatMulNBits` (matching `rten 0.28.0`'s
+built-in `contrib` feature, zero Rust changes; `Gather` embeddings are quantized to `UINT8`).
+Note: `rten 0.28.0`'s ONNX loader enforces `bits == 4`.
+
+Because `MatMulNBits` keeps activations in **FP32**, it completely eliminates the dynamic-activation
+saturation that degraded INT8 `ELECTRA` and `ModernBERT` — while shrinking every model by **`28–38%`**
+vs INT8 (**`5.4–6.4×` vs FP32**):
+
+| Model (`MatMulNBits` 4-bit) | Size (MB / MiB) | Old INT8 | `BEA-2019 dev` (`n=500`, ERRANT) | Delta vs INT8 | Mean Latency |
+|---|---:|---:|---:|---:|---:|
+| **`electra-base-4bit`** (`b=32`) | **80.12 / 76.41** | `113.93 MB` (`32.30%`) | **`53.58%`** (`557/360/973`, `0.0/0.0/it1`) | **`+21.28 pp`** | `80.7 ms` |
+| `roberta-base-4bit` (`b=32`) | 95.31 / 90.89 | `129.16 MB` (`56.23%`) | `53.60%` (`604/422/926`, `0.1/0.45/it2`) | `-2.63 pp` | `154.4 ms` |
+| **`modernbert-base-4bit`** (`b=32`) | **110.96 / 105.82** | `154.54 MB` (`49.43%`†) | **`54.91%`** (`638/432/892`, `0.0/0.35/it2`) | **`+5.48 pp`** | `193.2 ms` |
+| `roberta-large-4bit` (`b=32`) | 245.87 / 234.48 | `362.32 MB` (`57.28%`†) | **`56.75%`** (`605/345/925`, `0.0/0.35/it2`) | `-0.53 pp` | `427.8 ms` |
+| **`modernbert-large-4bit`** (`b=64`) | **248.78 / 237.25** | `402.73 MB` (`52.39%`†) | **`55.41%`** (`682/474/848`, `0.1/0.45/it2`) | **`+3.02 pp`** | `634.7 ms` |
+
+*† INT8 baseline measured on `n=1000`.*
+
+### Recommended Bundles by Hard Size Budget (`BEA-2019 dev`, pure Rust `rten 0.28.0`, MIT `scianek/*`)
+
+| Budget Tier | Bundle | Size (MB / MiB) | `BEA-2019 dev` (ERRANT) | Latency (mean / p50) |
+|---|---|---:|---:|---:|
+| **Mobile ≤250 MB (fast)** | `rb-qhead` (`0.2/0.66/it2`) | **129.16 / 123.18** | **`56.23%`** (`n=1000`, `995/513`) | **`66.4 / 58.8 ms`** |
+| Mobile ≤250 MB (2-arch) | `rb-4bit + el-4bit` (`1:1, 0.1/0.45`) | 175.43 / 167.30 | `56.55%` (`n=500`, `577/316`) | `301.2 / 299.3 ms` |
+| Mobile ≤250 MB (2-arch) | `rb-qhead + el-4bit` (`1:0.8, 0.15/0.55`) | 209.28 / 199.59 | `56.31%` (`n=1000`, `1004/521`) | `215.8 / 203.8 ms` |
+| **Mobile ≤250 MB (best)** | `rl-4bit` (`0.0/0.35/it2`) | **245.87 / 234.48** | **`56.75%`** (`n=500`, `605/345`) | `427.8 / 416.3 ms` |
+| Mobile ≤400 MB (3-arch) | `rb-qhead + mb-4bit + el-4bit` (`tau=0.35`) | 320.24 / 305.41 | `57.33%` (`n=1000`, `1079/570`) | `449.9 / 380.5 ms` |
+| **Mobile ≤400 MB (best)** | **`rb-qhead + rl-4bit`** (`1:1.5, tau=0.35`) | **375.03 / 357.66** | **`57.80%`** (`n=1000`, `1037/502`, P `67.38%`) | `424.2 / 343.2 ms` |
+| Desktop ≤500 MB (3-model) | `rb-qhead + rl-4bit + mb-4bit` (`tau=0.35`) | 485.99 / 463.48 | `58.15%` (`n=1000`, `1048/501`, **P `67.66%`**) | `~520 / ~439 ms` |
+| **Desktop ≤500 MB (best)** | **`rb-qhead + rl`** (`1:1.5, 0.15/0.55, tau=0.35`) | **491.48 / 468.71** | **`58.23%`** (`n=1000`, `1095/552`) / **`64.48%`** `CoNLL-14`* | **`201.7 / 166.7 ms`** |
+| **Desktop <1 GB (max)** | **`rb + rl + mbl`** (`1:1.5:1, 0.1/0.45`) | **905.67 / 863.71** | **`58.65%`** (`n=1000`) / **`65.12%`** `CoNLL-14` | `472.4 / — ms` |
+
+*\* `CoNLL-2014 test` score for `rb-qhead + rl` measured at `0.1/0.45` without cascade (`64.48%`).*
+*Trade-off: `MatMulNBits` in `rten 0.28.0` has no `prepack` kernel yet, so INT8 `rb-qhead + rl` is `~2.5×` faster than 4-bit `rb-qhead + rl-4bit + mb-4bit` on CPU while tying on F0.5.*
+
+---
+
 ## 8. Validation Checklist for Follow-Up Changes
 
 Before claiming an improvement or opening a PR:

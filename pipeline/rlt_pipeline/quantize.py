@@ -97,10 +97,141 @@ def quantize_model(
     return 0
 
 
+def _pack_matmul_nbits_4bit(
+    weight_kn: np.ndarray, block_size: int = 32
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pack FP32 `[K, N]` weights into symmetric 4-bit `MatMulNBits` `(B_packed, scales)`.
+
+    Matches `rten 0.28.0`'s `com.microsoft::MatMulNBits` contract exactly:
+    - `B_packed`: `uint8` shape `[N, K // block_size, block_size // 2]` with even element in low
+      nibble and odd element in high nibble, shifted by `zero_point = 8`.
+    - `scales`: `float32` shape `[N, K // block_size]`.
+    """
+    k, n = weight_kn.shape
+    assert k % block_size == 0, f"K={k} not divisible by block_size={block_size}"
+    k_blocks = k // block_size
+    # Transpose to [N, K_blocks, block_size]
+    w = np.ascontiguousarray(weight_kn.T, dtype=np.float32).reshape(n, k_blocks, block_size)
+    max_abs = np.max(np.abs(w), axis=-1, keepdims=True)
+    # Symmetric 4-bit range [-7, +7] mapped to [1, 15] via zero_point=8 (never clips to -8).
+    scales = np.where(max_abs > 0.0, max_abs / 7.0, 1.0).astype(np.float32)
+    q = np.clip(np.rint(w / scales), -8, 7).astype(np.int16) + 8  # uint4 in [0, 15]
+    q_u8 = q.astype(np.uint8)
+    packed = (q_u8[..., 0::2] & 0x0F) | (q_u8[..., 1::2] << 4)
+    return np.ascontiguousarray(packed), np.ascontiguousarray(scales.squeeze(-1))
+
+
+def quantize_matmul_nbits_4bit(
+    src: str,
+    dst: str,
+    *,
+    block_size: int = 32,
+    min_elements: int = 16_384,
+    quantize_gather: bool = True,
+    exclude_nodes: tuple[str, ...] = (),
+) -> int:
+    """Quantize constant-weight `MatMul` layers to 4-bit `com.microsoft::MatMulNBits` (FP32 acts).
+
+    Optionally quantizes `Gather` embeddings to `UINT8` first (shrinking `roberta-large` word
+    embeddings from `206 MB` FP32 to `51.5 MB` UINT8).
+    """
+    from onnx import helper
+
+    assert block_size >= 16 and (block_size & (block_size - 1)) == 0, (
+        f"block_size must be a power of two >= 16, got {block_size}"
+    )
+    if quantize_gather:
+        quantize_dynamic(
+            model_input=src,
+            model_output=dst,
+            weight_type=QuantType.QUInt8,
+            op_types_to_quantize=["Gather"],
+        )
+        model = onnx.load(dst)
+    else:
+        model = onnx.load(src)
+
+    inits = {init.name: init for init in model.graph.initializer}
+    used_inits: set[str] = set()
+    replaced = 0
+    new_nodes = []
+    exclude_set = set(exclude_nodes)
+
+    for node in model.graph.node:
+        if (
+            node.op_type == "MatMul"
+            and node.name not in exclude_set
+            and len(node.input) == 2
+            and node.input[1] in inits
+        ):
+            w_init = inits[node.input[1]]
+            if (
+                w_init.data_type == TensorProto.FLOAT
+                and len(w_init.dims) == 2
+                and w_init.dims[0] % block_size == 0
+                and w_init.dims[0] * w_init.dims[1] >= min_elements
+            ):
+                k, n = int(w_init.dims[0]), int(w_init.dims[1])
+                w_arr = numpy_helper.to_array(w_init)
+                b_packed, scales = _pack_matmul_nbits_4bit(w_arr, block_size=block_size)
+                b_name = f"{w_init.name}_nbits_b"
+                s_name = f"{w_init.name}_nbits_s"
+                model.graph.initializer.append(numpy_helper.from_array(b_packed, name=b_name))
+                model.graph.initializer.append(numpy_helper.from_array(scales, name=s_name))
+                nbits_node = helper.make_node(
+                    "MatMulNBits",
+                    inputs=[node.input[0], b_name, s_name],
+                    outputs=list(node.output),
+                    name=f"{node.name}_nbits",
+                    domain="com.microsoft",
+                    K=k,
+                    N=n,
+                    bits=4,
+                    block_size=block_size,
+                    accuracy_level=0,
+                )
+                new_nodes.append(nbits_node)
+                replaced += 1
+                continue
+        new_nodes.append(node)
+        for inp in node.input:
+            used_inits.add(inp)
+
+    del model.graph.node[:]
+    model.graph.node.extend(new_nodes)
+    # Remove replaced FP32 weight initializers that are no longer referenced.
+    kept_inits = [
+        init
+        for init in model.graph.initializer
+        if init.name in used_inits or init.name.endswith(("_nbits_b", "_nbits_s"))
+    ]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept_inits)
+
+    # Ensure com.microsoft opset import is present.
+    if not any(opset.domain == "com.microsoft" for opset in model.opset_import):
+        model.opset_import.append(helper.make_opsetid("com.microsoft", 1))
+
+    onnx.save(model, dst)
+    return replaced
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Quantize exported GECToR ONNX graph for rten.")
     parser.add_argument("--input", default=str(ONNX_FP32), help="FP32 ONNX input path")
-    parser.add_argument("--output", default=str(ONNX_INT8), help="INT8 ONNX output path")
+    parser.add_argument("--output", default=str(ONNX_INT8), help="INT8/4-bit ONNX output path")
+    parser.add_argument(
+        "--mode",
+        choices=("int8", "matmul-nbits-4"),
+        default="int8",
+        help="Quantization mode (`int8` MatMulInteger or `matmul-nbits-4` weight-only 4-bit).",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=32,
+        help="Power-of-two K block size >= 16 for `matmul-nbits-4` (default 32).",
+    )
     parser.add_argument(
         "--weight-type",
         choices=("quint8", "qint8"),
@@ -120,7 +251,7 @@ def main() -> None:
     parser.add_argument(
         "--keep-fp32-heads",
         action="store_true",
-        help="Skip the second pass that quantizes any leftover large FP32 MatMul head.",
+        help="Skip quantizing large FP32 MatMul head(s) like `/label_proj_layer/MatMul`.",
     )
     args = parser.parse_args()
 
@@ -129,6 +260,23 @@ def main() -> None:
     src = Path(args.input)
     dst = Path(args.output)
     assert src.exists(), f"run export first; missing {src}"
+    fp32 = src.stat().st_size / 1e6
+    if args.mode == "matmul-nbits-4":
+        exclude = ("/label_proj_layer/MatMul",) if args.keep_fp32_heads else ()
+        replaced = quantize_matmul_nbits_4bit(
+            str(src),
+            str(dst),
+            block_size=args.block_size,
+            exclude_nodes=exclude,
+        )
+        out_mb = dst.stat().st_size / 1e6
+        out_mib = dst.stat().st_size / (1024 * 1024)
+        print(
+            f"wrote {dst} ({out_mb:.2f} MB / {out_mib:.2f} MiB, from {fp32:.1f} MB fp32; "
+            f"mode=matmul-nbits-4, block_size={args.block_size}, replaced={replaced})"
+        )
+        return
+
     per_channel = not args.no_per_channel
     shifted = quantize_model(
         str(src),
@@ -138,7 +286,6 @@ def main() -> None:
         reduce_range=args.reduce_range,
         quantize_remaining_heads=not args.keep_fp32_heads,
     )
-    fp32 = src.stat().st_size / 1e6
     int8 = dst.stat().st_size / 1e6
     print(
         f"wrote {dst} ({int8:.1f} MB, from {fp32:.1f} MB fp32; "
