@@ -21,7 +21,7 @@ use rlt_core::{
     Source, WithGrammar,
 };
 use rlt_lang::LangConfig;
-use rlt_tagger::{RtenTagSource, Tagger};
+use rlt_tagger::{EnsembleTagSource, RtenTagSource, TagSource, Tagger};
 use serde::{Deserialize, Serialize};
 
 use crate::coverage;
@@ -116,6 +116,13 @@ pub struct Options {
     /// as `errant_parallel` + `errant_compare`.
     #[arg(long)]
     pub dump_hyps: Option<PathBuf>,
+    /// Repeatable L4 model directories for a weighted probability-averaging ensemble (must share
+    /// the exact same `labels.json` and `keep_label_index`).
+    #[arg(long)]
+    pub l4_ensemble_dir: Vec<PathBuf>,
+    /// Optional repeatable ensemble weights corresponding to `--l4-ensemble-dir` (default `1.0`).
+    #[arg(long)]
+    pub l4_ensemble_weight: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,39 +326,21 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
         Some(run_or_load_lt(&runtime, cfg.code, &version, &items)?)
     };
 
-    let tagger = load_l4(opts)?;
-    let l4_loaded = tagger.is_some();
-    let l4_mode = tagger.as_ref().map(|_| {
-        if opts.l4_only {
-            "only".to_owned()
-        } else if opts.l4_sequential {
-            "sequential".to_owned()
+    let (rlt_outputs, override_hyps, latency, spell_loaded, confusion_loaded, l4_loaded, l4_mode) =
+        if opts.l4_ensemble_dir.is_empty() {
+            if let Some(t) = load_l4(opts)? {
+                let (d, ov, lat, sl, cl, mode) = run_with_tagger(cfg, opts, &items, t, "")?;
+                (d, ov, lat, sl, cl, true, Some(mode))
+            } else {
+                let (checker, sl, cl) = build_checker(cfg, opts)?;
+                let (diags, lat) = measure_generic(&checker, &items, opts.exclude_picky);
+                (diags, None, lat, sl, cl, false, None)
+            }
         } else {
-            "stacked".to_owned()
-        }
-    });
-
-    let (rlt_outputs, override_hyps, latency, spell_loaded, confusion_loaded) = match tagger {
-        Some(t) if opts.l4_only => {
-            let (diags, lat) = measure_l4_only(&t, &items);
-            (diags, None, lat, false, false)
-        }
-        Some(t) if opts.l4_sequential => {
-            let (checker, sl, cl) = build_checker(cfg, opts)?;
-            let (diags, hyps, lat) = measure_sequential(&checker, &t, &items, opts.exclude_picky);
-            (diags, Some(hyps), lat, sl, cl)
-        }
-        Some(t) => {
-            let (checker, sl, cl) = build_checker_with_l4(cfg, opts, t)?;
-            let (diags, lat) = measure_generic(&checker, &items, opts.exclude_picky);
-            (diags, None, lat, sl, cl)
-        }
-        None => {
-            let (checker, sl, cl) = build_checker(cfg, opts)?;
-            let (diags, lat) = measure_generic(&checker, &items, opts.exclude_picky);
-            (diags, None, lat, sl, cl)
-        }
-    };
+            let ens = load_l4_ensemble(opts)?;
+            let (d, ov, lat, sl, cl, mode) = run_with_tagger(cfg, opts, &items, ens, "ensemble-")?;
+            (d, ov, lat, sl, cl, true, Some(mode))
+        };
 
     let report = compute_report(
         cfg,
@@ -441,6 +430,59 @@ fn load_l4(opts: &Options) -> Result<Option<Tagger<RtenTagSource>>> {
     Ok(Some(
         tagger.with_config(cfg).with_priority(opts.l4_priority),
     ))
+}
+
+fn load_l4_ensemble(opts: &Options) -> Result<Tagger<EnsembleTagSource>> {
+    let dirs: Vec<&Path> = opts.l4_ensemble_dir.iter().map(PathBuf::as_path).collect();
+    let tagger = Tagger::from_ensemble_dirs(&dirs, &opts.l4_ensemble_weight)
+        .map_err(|e| anyhow::anyhow!("loading L4 ensemble: {e}"))?;
+    let mut cfg = tagger.config();
+    if let Some(kc) = opts.l4_keep_confidence {
+        cfg.keep_confidence = kc;
+    }
+    if let Some(me) = opts.l4_min_error_prob {
+        cfg.min_error_probability = me;
+    }
+    if let Some(mi) = opts.l4_max_iter {
+        cfg.max_iterations = mi;
+    }
+    Ok(tagger.with_config(cfg).with_priority(opts.l4_priority))
+}
+
+#[allow(clippy::type_complexity)]
+fn run_with_tagger<S: TagSource>(
+    cfg: &'static LangConfig,
+    opts: &Options,
+    items: &[CorpusItem],
+    tagger: Tagger<S>,
+    prefix: &str,
+) -> Result<(
+    Vec<Vec<Diagnostic>>,
+    Option<Vec<String>>,
+    LatencyStats,
+    bool,
+    bool,
+    String,
+)> {
+    if opts.l4_only {
+        let (diags, lat) = measure_l4_only(&tagger, items);
+        Ok((diags, None, lat, false, false, format!("{prefix}only")))
+    } else if opts.l4_sequential {
+        let (checker, sl, cl) = build_checker(cfg, opts)?;
+        let (diags, hyps, lat) = measure_sequential(&checker, &tagger, items, opts.exclude_picky);
+        Ok((
+            diags,
+            Some(hyps),
+            lat,
+            sl,
+            cl,
+            format!("{prefix}sequential"),
+        ))
+    } else {
+        let (checker, sl, cl) = build_checker_with_l4(cfg, opts, tagger)?;
+        let (diags, lat) = measure_generic(&checker, items, opts.exclude_picky);
+        Ok((diags, None, lat, sl, cl, format!("{prefix}stacked")))
+    }
 }
 
 fn build_composite(
@@ -540,11 +582,11 @@ fn build_checker(
     Ok((checker, spell_loaded, confusion_loaded))
 }
 
-fn build_checker_with_l4(
+fn build_checker_with_l4<S: TagSource>(
     cfg: &'static LangConfig,
     opts: &Options,
-    tagger: Tagger<RtenTagSource>,
-) -> Result<(Checker<L4Composite>, bool, bool)> {
+    tagger: Tagger<S>,
+) -> Result<(Checker<L4Composite<S>>, bool, bool)> {
     let (comp, spell_loaded, confusion_loaded) = build_composite(cfg, opts)?;
     let mut checker = Checker::with_spell(
         WithGrammar::new(comp, tagger),
@@ -559,7 +601,7 @@ fn build_checker_with_l4(
 }
 
 type ConfusionComposite = rlt_core::WithConfusion<Composite<rlt_native::NativeEngine, IrMatcher>>;
-type L4Composite = WithGrammar<ConfusionComposite, Tagger<RtenTagSource>>;
+type L4Composite<S> = WithGrammar<ConfusionComposite, Tagger<S>>;
 
 fn run_or_load_lt(
     runtime: &Path,
@@ -637,8 +679,8 @@ fn measure_generic<C: rlt_core::Engine + GrammarChecker>(
     (outputs, stats)
 }
 
-fn measure_l4_only(
-    tagger: &Tagger<RtenTagSource>,
+fn measure_l4_only<S: TagSource>(
+    tagger: &Tagger<S>,
     items: &[CorpusItem],
 ) -> (Vec<Vec<Diagnostic>>, LatencyStats) {
     let mut outputs = Vec::with_capacity(items.len());
@@ -657,9 +699,9 @@ fn measure_l4_only(
     (outputs, stats)
 }
 
-fn measure_sequential(
+fn measure_sequential<S: TagSource>(
     checker: &Checker<ConfusionComposite>,
-    tagger: &Tagger<RtenTagSource>,
+    tagger: &Tagger<S>,
     items: &[CorpusItem],
     exclude_picky: bool,
 ) -> (Vec<Vec<Diagnostic>>, Vec<String>, LatencyStats) {
