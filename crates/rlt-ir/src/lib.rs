@@ -288,14 +288,84 @@ fn restore_chunks<R: PatternTokens>(
     Ok(())
 }
 
-/// Serialize rules as the grammar artifact [`deserialize_rules`] reads.
+/// Magic header prefixing gzip-compressed RLT artifacts (`RLGZ\x01`).
+/// Readers fall back to legacy uncompressed `rkyv` bytes when this prefix is absent.
+pub const GZIP_MAGIC: &[u8; 5] = b"RLGZ\x01";
+
+/// Maximum allowed decompressed payload size for [`unwrap_gzip`] (guards fuzz/untrusted inputs
+/// against zip bombs).
+const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug)]
+struct GzipArtifactError(String);
+
+impl core::fmt::Display for GzipArtifactError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "gzip artifact error: {}", self.0)
+    }
+}
+
+impl core::error::Error for GzipArtifactError {}
+
+/// Compress `payload` with gzip (level 6) and prefix [`GZIP_MAGIC`].
 ///
 /// # Errors
-/// Returns an error if rkyv fails, or there are more than `u32::MAX` rules or tokens in a rule.
+/// Returns an I/O error if gzip encoding fails.
+pub fn wrap_gzip(payload: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(payload)?;
+    let gz = enc.finish()?;
+    let mut out = Vec::with_capacity(GZIP_MAGIC.len() + gz.len());
+    out.extend_from_slice(GZIP_MAGIC);
+    out.extend_from_slice(&gz);
+    Ok(out)
+}
+
+/// If `bytes` begins with [`GZIP_MAGIC`], decompress and return `Ok(Some(raw))` (capped at
+/// 256 MiB). Otherwise return `Ok(None)` so callers can fall back to legacy uncompressed bytes.
+///
+/// # Errors
+/// Returns an I/O error if the gzip stream is malformed, truncated, or exceeds the size cap.
+pub fn unwrap_gzip(bytes: &[u8]) -> Result<Option<Vec<u8>>, std::io::Error> {
+    use std::io::Read;
+    let Some(rest) = bytes.strip_prefix(GZIP_MAGIC) else {
+        return Ok(None);
+    };
+    let dec = flate2::read::GzDecoder::new(rest);
+    let mut out = Vec::new();
+    let read = dec.take(MAX_DECOMPRESSED_BYTES + 1).read_to_end(&mut out)?;
+    if read as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "compressed artifact exceeds 256 MiB cap",
+        ));
+    }
+    Ok(Some(out))
+}
+
+fn wrap_gzip_aligned(bytes: &[u8]) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error> {
+    let packed = wrap_gzip(bytes)
+        .map_err(|e| <rkyv::rancor::Error as rkyv::rancor::Source>::new(GzipArtifactError(e.to_string())))?;
+    let mut aligned = rkyv::util::AlignedVec::with_capacity(packed.len());
+    aligned.extend_from_slice(&packed);
+    Ok(aligned)
+}
+
+fn unwrap_gzip_rkyv(bytes: &[u8]) -> Result<Option<Vec<u8>>, rkyv::rancor::Error> {
+    unwrap_gzip(bytes)
+        .map_err(|e| <rkyv::rancor::Error as rkyv::rancor::Source>::new(GzipArtifactError(e.to_string())))
+}
+
+/// Serialize rules as the gzip-wrapped grammar artifact ([`GZIP_MAGIC`]) [`deserialize_rules`] reads.
+///
+/// # Errors
+/// Returns an error if rkyv fails, compression fails, or there are more than `u32::MAX` rules or tokens in a rule.
 pub fn serialize_rules(rules: &[Rule]) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error> {
     let mut rules = rules.to_vec();
     let chunks = take_chunks(&mut rules)?;
-    rkyv::to_bytes::<rkyv::rancor::Error>(&GrammarArtifact { rules, chunks })
+    let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&GrammarArtifact { rules, chunks })?;
+    wrap_gzip_aligned(&raw)
 }
 
 /// More rules or tokens than the artifact's `u32` indexes hold.
@@ -303,14 +373,17 @@ pub fn serialize_rules(rules: &[Rule]) -> Result<rkyv::util::AlignedVec, rkyv::r
 #[error("more than u32::MAX rules or tokens in a rule")]
 struct TooMany;
 
-/// Deserialize the rules of a grammar artifact [`serialize_rules`] wrote.
+/// Deserialize the rules of a grammar artifact [`serialize_rules`] wrote (accepting both
+/// [`GZIP_MAGIC`] and legacy uncompressed `rkyv`).
 ///
 /// # Errors
 /// Returns an error if `bytes` is not a valid grammar artifact, or a chunk constraint names a rule or
 /// token that does not exist.
 pub fn deserialize_rules(bytes: &[u8]) -> Result<Vec<Rule>, rkyv::rancor::Error> {
+    let owned = unwrap_gzip_rkyv(bytes)?;
+    let raw = owned.as_deref().unwrap_or(bytes);
     let GrammarArtifact { mut rules, chunks } =
-        rkyv::from_bytes::<GrammarArtifact, rkyv::rancor::Error>(&align_bytes(bytes))?;
+        rkyv::from_bytes::<GrammarArtifact, rkyv::rancor::Error>(&align_bytes(raw))?;
     restore_chunks(&mut rules, chunks)?;
     Ok(rules)
 }
@@ -1168,24 +1241,28 @@ pub fn serialize_disambig_bundle(
 ) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error> {
     let mut rules = rules.to_vec();
     let chunks = take_chunks(&mut rules)?;
-    rkyv::to_bytes::<rkyv::rancor::Error>(&DisambigArtifact {
+    let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&DisambigArtifact {
         multiwords: multiwords.to_vec(),
         rules,
         chunks,
-    })
+    })?;
+    wrap_gzip_aligned(&raw)
 }
 
-/// Deserialize [`DisambigBundle`] from an artifact [`serialize_disambig_bundle`] wrote.
+/// Deserialize [`DisambigBundle`] from an artifact [`serialize_disambig_bundle`] wrote (accepting
+/// both [`GZIP_MAGIC`] and legacy uncompressed `rkyv`).
 ///
 /// # Errors
 /// Returns an error if `bytes` is not a valid disambiguation artifact, or a chunk constraint names a
 /// rule or token that does not exist.
 pub fn deserialize_disambig_bundle(bytes: &[u8]) -> Result<DisambigBundle, rkyv::rancor::Error> {
+    let owned = unwrap_gzip_rkyv(bytes)?;
+    let raw = owned.as_deref().unwrap_or(bytes);
     let DisambigArtifact {
         multiwords,
         mut rules,
         chunks,
-    } = rkyv::from_bytes::<DisambigArtifact, rkyv::rancor::Error>(&align_bytes(bytes))?;
+    } = rkyv::from_bytes::<DisambigArtifact, rkyv::rancor::Error>(&align_bytes(raw))?;
     restore_chunks(&mut rules, chunks)?;
     Ok(DisambigBundle { multiwords, rules })
 }
