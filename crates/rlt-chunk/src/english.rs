@@ -50,9 +50,7 @@ impl EnglishChunker {
     /// # Errors
     /// When the bytes are not a valid artifact of this format version.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ChunkError> {
-        let data =
-            rkyv::from_bytes::<ChunkerData, rkyv::rancor::Error>(&rlt_ir::align_bytes(bytes))
-                .map_err(|e| ChunkError::Artifact(e.to_string()))?;
+        let data = crate::artifact::deserialize_chunker(bytes).map_err(ChunkError::Artifact)?;
         Self::from_data(data)
     }
 
