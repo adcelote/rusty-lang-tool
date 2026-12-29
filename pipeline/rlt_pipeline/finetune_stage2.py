@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import random
+import time
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ from .kd_utils import (
     kl_loss_from_probs,
     reconstruct_sparse_probs,
 )
+from .paths import BEA_URL
 from .quantize import quantize_matmul_nbits_4bit, quantize_model
 
 
@@ -612,6 +614,51 @@ def teacher_soft_probs(
     return acc / denom, d_acc / denom, (w_acc > 0).float()
 
 
+def _fmt_eta(seconds: float) -> str:
+    """Format duration in seconds as `MM:SS` or `H:MM:SS`."""
+    secs = max(0, int(round(seconds)))
+    hours, rem = divmod(secs, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _vram_suffix(device: torch.device) -> str:
+    """Return a compact allocated/peak CUDA memory string in GiB (empty on CPU)."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return ""
+    alloc = torch.cuda.memory_allocated(device) / (1024 ** 3)
+    peak = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+    return f" | vram {alloc:.2f}/{peak:.2f} GiB"
+
+
+def validate_input_paths(args: argparse.Namespace) -> None:
+    """Fail fast before downloading Hugging Face checkpoints if required input files are missing."""
+    missing: list[tuple[str, Path]] = []
+    for m2 in args.train_m2:
+        p = Path(m2)
+        if not p.is_file():
+            missing.append(("--train-m2", p))
+    if args.dev_m2 is not None and not args.dev_m2.is_file():
+        missing.append(("--dev-m2", args.dev_m2))
+    if args.clean_jsonl is not None and args.clean_ratio > 0.0 and not args.clean_jsonl.is_file():
+        missing.append(("--clean-jsonl", args.clean_jsonl))
+    if args.verb_dict is not None and not args.verb_dict.is_file():
+        missing.append(("--verb-dict", args.verb_dict))
+    if not missing:
+        return
+    lines = [
+        f"ERROR: missing input file(s) (cwd={Path.cwd()}):",
+        *[f"  {flag}: {p} (resolved: {p.resolve()})" for flag, p in missing],
+        "",
+        "Note: WI+LOCNESS (`ABC.train.gold.bea19.m2`) is not included in this repository.",
+        f"Download BEA-2019 / WI+LOCNESS v2.1 (non-commercial research license) from:\n  {BEA_URL}",
+        "and extract `wi+locness/m2/*.m2` into `pipeline/data/` (or pass explicit paths).",
+    ]
+    raise SystemExit("\n".join(lines))
+
+
 @torch.no_grad()
 def build_offline_kd_cache(
     teachers: list[tuple[int, GecTagger, torch.Tensor, float, bool]],
@@ -626,6 +673,7 @@ def build_offline_kd_cache(
     topk: int,
     amp_dtype: torch.dtype | None,
     cache_path: Path,
+    log_every: int = 50,
 ) -> list[dict[str, torch.Tensor]]:
     """Run teacher ensemble once over `ds`, save compact top-K int16/fp16 cache to `cache_path`."""
     k = min(topk, n_labels)
@@ -635,8 +683,10 @@ def build_offline_kd_cache(
         shuffle=False,
         collate_fn=collate_fn(pad_id, teacher_pad_ids=cross_pads),
     )
+    total_batches = len(loader)
+    t0 = time.perf_counter()
     cached: list[dict[str, torch.Tensor]] = []
-    for batch in loader:
+    for step, batch in enumerate(loader, start=1):
         probs, d_probs, valid = teacher_soft_probs(teachers, batch, device, n_labels, temp, amp_dtype)
         tk_vals, tk_idx = torch.topk(probs, k=k, dim=-1)
         b = probs.shape[0]
@@ -651,6 +701,17 @@ def build_offline_kd_cache(
                     "valid": valid[i, :ln, 0].to(dtype=torch.uint8).cpu(),
                 }
             )
+        if log_every > 0 and (step % log_every == 0 or step == total_batches):
+            elapsed = time.perf_counter() - t0
+            rate = step / max(1e-6, elapsed)
+            eta = (total_batches - step) / max(1e-6, rate)
+            pct = 100.0 * step / max(1, total_batches)
+            print(
+                f"  [cache] {step}/{total_batches} ({pct:.1f}%) | "
+                f"{rate:.2f} it/s | elapsed {_fmt_eta(elapsed)} | "
+                f"eta {_fmt_eta(eta)}{_vram_suffix(device)}",
+                flush=True,
+            )
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
@@ -662,7 +723,7 @@ def build_offline_kd_cache(
         },
         cache_path,
     )
-    print(f"saved offline top-{k} KD cache ({len(cached)} examples) -> {cache_path}")
+    print(f"saved offline top-{k} KD cache ({len(cached)} examples) -> {cache_path}", flush=True)
     return cached
 
 
@@ -707,7 +768,10 @@ def main() -> None:
     parser.add_argument("--weight-type", choices=("quint8", "qint8"), help="Override auto backbone quant type")
     parser.add_argument("--no-per-channel", action="store_true")
     parser.add_argument("--reduce-range", action="store_true")
+    parser.add_argument("--log-every", type=int, default=50, help="Print live progress/ETA every N batches (0 disables)")
     args = parser.parse_args()
+
+    validate_input_paths(args)
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -730,7 +794,7 @@ def main() -> None:
         if clean_pool:
             target_n = int(len(examples) * args.clean_ratio / max(1e-6, 1.0 - args.clean_ratio))
             mixed = [random.choice(clean_pool) for _ in range(target_n)]
-            print(f"mixing {len(mixed)} clean sentences (ratio={args.clean_ratio:.2f}) from {args.clean_jsonl}")
+            print(f"mixing {len(mixed)} clean sentences (ratio={args.clean_ratio:.2f}) from {args.clean_jsonl}", flush=True)
             examples.extend(mixed)
     # Keep deterministic order before attaching/building offline KD cache; DataLoader shuffles.
     use_cached_kd = False
@@ -746,7 +810,7 @@ def main() -> None:
             raise ValueError(f"KD cache vocab mismatch in {cache_path}")
         cached_items = blob["items"]
         use_cached_kd = True
-        print(f"loaded offline top-{blob['topk']} KD cache ({len(cached_items)} examples) from {cache_path}")
+        print(f"loaded offline top-{blob['topk']} KD cache ({len(cached_items)} examples) from {cache_path}", flush=True)
     elif args.teacher_model and args.distill_alpha > 0.0:
         for i, t_repo in enumerate(args.teacher_model):
             t_model, t_tok, t_cfg = load_scianek(t_repo)
@@ -761,7 +825,7 @@ def main() -> None:
                 cross_toks.append((i, t_tok))
                 cross_pads.append((i, get_pad_id(t_tok)))
             mode_str = "same-tokenizer fast path" if same_tok else "cross-tokenizer word-aligned"
-            print(f"loaded teacher {t_repo} (weight={w}, {mode_str})")
+            print(f"loaded teacher {t_repo} (weight={w}, {mode_str})", flush=True)
 
     ds = M2TagDataset(
         examples,
@@ -790,6 +854,7 @@ def main() -> None:
             args.teacher_topk,
             amp_dtype,
             cache_path,
+            log_every=args.log_every,
         )
         ds.attach_kd_cache(cached_items)
         ds.strip_teacher_inputs()
@@ -799,7 +864,7 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
         use_cached_kd = True
-        print("unloaded online teachers after building offline KD cache")
+        print("unloaded online teachers after building offline KD cache", flush=True)
 
     loader = DataLoader(
         ds,
@@ -836,20 +901,27 @@ def main() -> None:
         f"Stage-2 training {args.base_model} on {len(ds)} examples "
         f"({device}, epochs={args.epochs}, kd={args.kd_mode if kd_active else 'off'}, "
         f"cached_kd={use_cached_kd}, online_teachers={len(teachers)}, "
-        f"ema={args.ema_decay}, qat_epochs={args.qat_epochs}@{qat_bits}b, verb_pairs={len(verb_rev)})"
+        f"ema={args.ema_decay}, qat_epochs={args.qat_epochs}@{qat_bits}b, "
+        f"verb_pairs={len(verb_rev)}, log_every={args.log_every})",
+        flush=True,
     )
     best_f05 = -1.0
     best_state: dict[str, torch.Tensor] | None = None
     stale_epochs = 0
+    total_batches = len(loader)
+    global_step = 0
+    train_elapsed_acc = 0.0
 
     model.train()
     for epoch in range(1, args.epochs + 1):
         if not qat_active and epoch >= qat_start_epoch:
             n_q = enable_qat(model, bits=qat_bits, block_size=args.block_size)
             qat_active = True
-            print(f"  enabled STE QAT ({qat_bits}-bit, block={args.block_size}) on {n_q} linear layers")
+            print(f"  enabled STE QAT ({qat_bits}-bit, block={args.block_size}) on {n_q} linear layers", flush=True)
         running = 0.0
-        for batch in loader:
+        ep_t0 = time.perf_counter()
+        for step, batch in enumerate(loader, start=1):
+            global_step += 1
             ids = batch["input_ids"].to(device)
             mask = batch["attention_mask"].to(device)
             labels = batch["labels"].to(device)
@@ -902,7 +974,22 @@ def main() -> None:
             if ema is not None:
                 ema.update(model)
             running += float(loss.detach())
-        msg = f"  epoch {epoch}/{args.epochs}: mean_loss={running / max(1, len(loader)):.4f}"
+            if args.log_every > 0 and (step % args.log_every == 0 or step == total_batches):
+                ep_elapsed = time.perf_counter() - ep_t0
+                ep_rate = step / max(1e-6, ep_elapsed)
+                ep_eta = (total_batches - step) / max(1e-6, ep_rate)
+                global_rate = global_step / max(1e-6, train_elapsed_acc + ep_elapsed)
+                total_eta = (total_steps - global_step) / max(1e-6, global_rate)
+                pct = 100.0 * step / max(1, total_batches)
+                eta_str = _fmt_eta(ep_eta) if args.epochs == 1 else f"{_fmt_eta(ep_eta)} (total {_fmt_eta(total_eta)})"
+                print(
+                    f"  [ep {epoch}/{args.epochs}] {step}/{total_batches} ({pct:.1f}%) | "
+                    f"loss {running / step:.4f} | {ep_rate:.2f} it/s | "
+                    f"elapsed {_fmt_eta(ep_elapsed)} | eta {eta_str}{_vram_suffix(device)}",
+                    flush=True,
+                )
+        train_elapsed_acc += time.perf_counter() - ep_t0
+        msg = f"  epoch {epoch}/{args.epochs}: mean_loss={running / max(1, total_batches):.4f}"
         if dev_loader is not None:
             p, r, f05 = evaluate_token_f05(model, dev_loader, keep_id, device, amp_dtype)
             msg += f" | dev token P={p:.4f} R={r:.4f} F0.5={f05:.4f}"
@@ -913,9 +1000,9 @@ def main() -> None:
                 msg += " *"
             else:
                 stale_epochs += 1
-        print(msg)
+        print(msg, flush=True)
         if dev_loader is not None and stale_epochs >= args.patience:
-            print(f"early stopping at epoch {epoch} (best dev token F0.5={best_f05:.4f})")
+            print(f"early stopping at epoch {epoch} (best dev token F0.5={best_f05:.4f})", flush=True)
             break
 
     if qat_active:
@@ -928,7 +1015,7 @@ def main() -> None:
             ema_path = args.out_dir / "model_ema.safetensors"
             args.out_dir.mkdir(parents=True, exist_ok=True)
             save_file({k: v.cpu() for k, v in ema.state_dict().items()}, str(ema_path))
-            print(f"saved EMA shadow weights -> {ema_path}")
+            print(f"saved EMA shadow weights -> {ema_path}", flush=True)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     save_file({k: v.cpu() for k, v in model.state_dict().items()}, str(args.out_dir / "model.safetensors"))
@@ -952,7 +1039,8 @@ def main() -> None:
         )
         print(
             f"exported ONNX bundle to {args.out_dir / 'onnx'} "
-            f"(mode={args.export_mode}, weight_type={wt}, per_channel={pc}, reduce_range={rr})"
+            f"(mode={args.export_mode}, weight_type={wt}, per_channel={pc}, reduce_range={rr})",
+            flush=True,
         )
 
 
