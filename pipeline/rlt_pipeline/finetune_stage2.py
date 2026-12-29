@@ -35,6 +35,17 @@ from tokenizers import Tokenizer
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoConfig, AutoModel
 
+from .kd_utils import (
+    ModelEma,
+    copy_clean_state,
+    d_head_kd_loss,
+    dense_kd_weights,
+    disable_qat,
+    dkd_loss_from_probs,
+    enable_qat,
+    kl_loss_from_probs,
+    reconstruct_sparse_probs,
+)
 from .quantize import quantize_matmul_nbits_4bit, quantize_model
 
 
@@ -238,7 +249,7 @@ def first_subword_word_indices(word_ids: list[int | None], n_words: int) -> list
     return out
 
 
-class M2TagDataset(Dataset[dict[str, list[int]]]):
+class M2TagDataset(Dataset[dict[str, Any]]):
     def __init__(
         self,
         examples: list[tuple[list[str], list[tuple[int, int, str]]]],
@@ -249,11 +260,11 @@ class M2TagDataset(Dataset[dict[str, list[int]]]):
         teacher_tokenizers: list[tuple[int, Tokenizer]] | None = None,
         teacher_max_len: int | None = None,
     ) -> None:
-        self.items: list[dict[str, list[int]]] = []
+        self.items: list[dict[str, Any]] = []
         keep_id = label2id["$KEEP"]
         t_max_len = teacher_max_len if teacher_max_len is not None else max_len
         t_toks = teacher_tokenizers or []
-        for src_tokens, edits in examples:
+        for ex_idx, (src_tokens, edits) in enumerate(examples):
             words = ["$START", *src_tokens]
             tags, d_tags = edits_to_word_tags(src_tokens, edits, label2id, verb_rev)
             enc = tokenizer.encode(words, is_pretokenized=True)
@@ -269,7 +280,8 @@ class M2TagDataset(Dataset[dict[str, list[int]]]):
                 else:
                     lab_ids.append(label2id.get(tags[wi], keep_id))
                     det_ids.append(d_tags[wi])
-            item: dict[str, list[int]] = {
+            item: dict[str, Any] = {
+                "ex_idx": ex_idx,
                 "ids": ids,
                 "mask": mask,
                 "labels": lab_ids,
@@ -286,35 +298,71 @@ class M2TagDataset(Dataset[dict[str, list[int]]]):
                 item[f"t{t_idx}_word_idx"] = t_widx
             self.items.append(item)
 
+    def strip_teacher_inputs(self) -> None:
+        """Drop teacher token arrays once an offline KD cache has been built."""
+        for item in self.items:
+            for k in [k for k in item if k.startswith("t") and ("_ids" in k or "_mask" in k or "_word_idx" in k)]:
+                del item[k]
+
+    def attach_kd_cache(self, cached_items: list[dict[str, torch.Tensor]]) -> None:
+        if len(cached_items) != len(self.items):
+            raise ValueError(f"KD cache length {len(cached_items)} != dataset length {len(self.items)}")
+        for item, c in zip(self.items, cached_items, strict=True):
+            item["kd_topk_idx"] = c["topk_idx"]
+            item["kd_topk_probs"] = c["topk_probs"]
+            item["kd_d_probs"] = c["d_probs"]
+            item["kd_valid"] = c["valid"]
+
     def __len__(self) -> int:
         return len(self.items)
 
-    def __getitem__(self, idx: int) -> dict[str, list[int]]:
+    def __getitem__(self, idx: int) -> dict[str, Any]:
         return self.items[idx]
 
 
 def collate_fn(pad_id: int, teacher_pad_ids: list[tuple[int, int]] | None = None) -> Any:
     t_pads = teacher_pad_ids or []
 
-    def _collate(batch: list[dict[str, list[int]]]) -> dict[str, torch.Tensor]:
+    def _collate(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         max_l = max(len(x["ids"]) for x in batch)
-        ids, mask, labels, d_labels, word_idx = [], [], [], [], []
+        ids, mask, labels, d_labels, word_idx, ex_idx = [], [], [], [], [], []
         for x in batch:
             pad = max_l - len(x["ids"])
+            ex_idx.append(x["ex_idx"])
             ids.append(x["ids"] + [pad_id] * pad)
             mask.append(x["mask"] + [0] * pad)
             labels.append(x["labels"] + [-100] * pad)
             d_labels.append(x["d_labels"] + [-100] * pad)
             word_idx.append(x["word_idx"] + [-1] * pad)
         out: dict[str, torch.Tensor] = {
+            "ex_idx": torch.tensor(ex_idx, dtype=torch.long),
             "input_ids": torch.tensor(ids, dtype=torch.long),
             "attention_mask": torch.tensor(mask, dtype=torch.long),
             "labels": torch.tensor(labels, dtype=torch.long),
             "d_labels": torch.tensor(d_labels, dtype=torch.long),
             "word_idx": torch.tensor(word_idx, dtype=torch.long),
         }
+        if "kd_topk_idx" in batch[0]:
+            k = batch[0]["kd_topk_idx"].shape[1]
+            b = len(batch)
+            topk_idx = torch.zeros((b, max_l, k), dtype=torch.int16)
+            topk_probs = torch.zeros((b, max_l, k), dtype=torch.float16)
+            d_probs = torch.zeros((b, max_l, 2), dtype=torch.float16)
+            valid = torch.zeros((b, max_l, 1), dtype=torch.float32)
+            for i, x in enumerate(batch):
+                ln = x["kd_topk_idx"].shape[0]
+                topk_idx[i, :ln] = x["kd_topk_idx"]
+                topk_probs[i, :ln] = x["kd_topk_probs"]
+                d_probs[i, :ln] = x["kd_d_probs"]
+                valid[i, :ln, 0] = x["kd_valid"].float()
+            out["kd_topk_idx"] = topk_idx
+            out["kd_topk_probs"] = topk_probs
+            out["kd_d_probs"] = d_probs
+            out["kd_valid"] = valid
         for t_idx, t_pad in t_pads:
             k_ids, k_mask, k_widx = f"t{t_idx}_ids", f"t{t_idx}_mask", f"t{t_idx}_word_idx"
+            if k_ids not in batch[0]:
+                continue
             t_max_l = max(len(x[k_ids]) for x in batch)
             t_ids, t_mask, t_widx = [], [], []
             for x in batch:
@@ -511,25 +559,28 @@ def teacher_soft_probs(
     n_labels: int,
     temp: float,
     amp_dtype: torch.dtype | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute weighted, label-remapped teacher softmax probabilities `[B, T_s, n_labels]`.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute weighted, label-remapped teacher label + detect probabilities.
 
     Supports mixed same-tokenizer (fast shared-`input_ids` path) and cross-tokenizer (word-aligned)
-    ensembles. Returns `(probs, weight_sum_mask)` where `weight_sum_mask` is `[B, T_s, 1]`.
+    ensembles. Returns `(label_probs [B,T,C], d_probs [B,T,2], valid_mask [B,T,1])`.
     """
     ids = batch["input_ids"].to(device)
     mask = batch["attention_mask"].to(device)
     s_word_idx = batch["word_idx"].to(device)
     b, t_s = ids.shape
     acc = torch.zeros((b, t_s, n_labels), device=device, dtype=torch.float32)
+    d_acc = torch.zeros((b, t_s, 2), device=device, dtype=torch.float32)
     w_acc = torch.zeros((b, t_s, 1), device=device, dtype=torch.float32)
     s_word_valid = (s_word_idx >= 0).unsqueeze(-1).float()
+    d_remap = torch.tensor([0, 1], dtype=torch.long, device=device)
 
     for t_idx, t_model, remap_idx, weight, same_tok in teachers:
         if same_tok:
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                t_logits, _ = t_model(ids, mask)
+                t_logits, t_d_logits = t_model(ids, mask)
             t_probs = F.softmax(t_logits.float() / temp, dim=-1)
+            t_d_probs = F.softmax(t_d_logits.float() / temp, dim=-1)
             valid_mask = remap_idx >= 0
             if bool(valid_mask.all()):
                 acc.index_add_(2, remap_idx, t_probs * weight)
@@ -537,22 +588,82 @@ def teacher_soft_probs(
                 src_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
                 dst_idx = remap_idx[src_idx]
                 acc.index_add_(2, dst_idx, t_probs.index_select(2, src_idx) * weight)
+            d_acc.add_(t_d_probs * weight)
             w_acc.add_(s_word_valid * weight)
         else:
             t_ids = batch[f"t{t_idx}_ids"].to(device)
             t_mask = batch[f"t{t_idx}_mask"].to(device)
             t_word_idx = batch[f"t{t_idx}_word_idx"].to(device)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                t_logits, _ = t_model(t_ids, t_mask)
+                t_logits, t_d_logits = t_model(t_ids, t_mask)
             t_probs = F.softmax(t_logits.float() / temp, dim=-1)
+            t_d_probs = F.softmax(t_d_logits.float() / temp, dim=-1)
             aligned, covered = align_teacher_probs_by_word(
                 t_probs, t_word_idx, s_word_idx, remap_idx, n_labels
             )
+            d_aligned, _ = align_teacher_probs_by_word(
+                t_d_probs, t_word_idx, s_word_idx, d_remap, 2
+            )
             acc.add_(aligned * weight)
+            d_acc.add_(d_aligned * weight)
             w_acc.add_(covered * weight)
 
-    probs = acc / w_acc.clamp_min(1e-6)
-    return probs, (w_acc > 0).float()
+    denom = w_acc.clamp_min(1e-6)
+    return acc / denom, d_acc / denom, (w_acc > 0).float()
+
+
+@torch.no_grad()
+def build_offline_kd_cache(
+    teachers: list[tuple[int, GecTagger, torch.Tensor, float, bool]],
+    ds: M2TagDataset,
+    pad_id: int,
+    cross_pads: list[tuple[int, int]],
+    batch_size: int,
+    device: torch.device,
+    n_labels: int,
+    keep_id: int,
+    temp: float,
+    topk: int,
+    amp_dtype: torch.dtype | None,
+    cache_path: Path,
+) -> list[dict[str, torch.Tensor]]:
+    """Run teacher ensemble once over `ds`, save compact top-K int16/fp16 cache to `cache_path`."""
+    k = min(topk, n_labels)
+    loader = DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=collate_fn(pad_id, teacher_pad_ids=cross_pads),
+    )
+    cached: list[dict[str, torch.Tensor]] = []
+    for batch in loader:
+        probs, d_probs, valid = teacher_soft_probs(teachers, batch, device, n_labels, temp, amp_dtype)
+        tk_vals, tk_idx = torch.topk(probs, k=k, dim=-1)
+        b = probs.shape[0]
+        for i in range(b):
+            ex_i = int(batch["ex_idx"][i].item())
+            ln = len(ds.items[ex_i]["ids"])
+            cached.append(
+                {
+                    "topk_idx": tk_idx[i, :ln].to(dtype=torch.int16).cpu(),
+                    "topk_probs": tk_vals[i, :ln].to(dtype=torch.float16).cpu(),
+                    "d_probs": d_probs[i, :ln].to(dtype=torch.float16).cpu(),
+                    "valid": valid[i, :ln, 0].to(dtype=torch.uint8).cpu(),
+                }
+            )
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "n_labels": n_labels,
+            "keep_id": keep_id,
+            "temp": temp,
+            "topk": k,
+            "items": cached,
+        },
+        cache_path,
+    )
+    print(f"saved offline top-{k} KD cache ({len(cached)} examples) -> {cache_path}")
+    return cached
 
 
 def main() -> None:
@@ -563,11 +674,22 @@ def main() -> None:
     parser.add_argument("--clean-jsonl", type=Path, help="Optional clean prose JSONL (e.g. arxiv_clean.jsonl)")
     parser.add_argument("--clean-ratio", type=float, default=0.0, help="Fraction of clean prose mixed into train")
     parser.add_argument("--verb-dict", type=Path, help="Optional verb-form-vocab.txt for $TRANSFORM_VERB_* tags")
-    parser.add_argument("--teacher-model", action="append", default=[], help="Repeatable teacher HF repo/dir for KL distillation")
+    parser.add_argument("--teacher-model", action="append", default=[], help="Repeatable teacher HF repo/dir for KD")
     parser.add_argument("--teacher-weight", action="append", type=float, default=[], help="Weights matching --teacher-model")
     parser.add_argument("--teacher-max-len", type=int, help="Max subword length for cross-tokenizer teachers (defaults to --max-len)")
-    parser.add_argument("--distill-alpha", type=float, default=0.5, help="KL distillation weight when teachers are provided")
-    parser.add_argument("--distill-temp", type=float, default=2.0, help="Softmax temperature for KL distillation")
+    parser.add_argument("--teacher-logits-cache", type=Path, help="Offline top-K sparse KD cache path (loads if present, builds+frees VRAM if absent)")
+    parser.add_argument("--teacher-topk", type=int, default=32, help="Top-K labels kept in offline KD cache")
+    parser.add_argument("--kd-mode", choices=("kl", "dkd"), default="kl", help="Distillation objective (DKD decouples target vs non-target)")
+    parser.add_argument("--dkd-alpha", type=float, default=1.0, help="TCKD weight for --kd-mode dkd")
+    parser.add_argument("--dkd-beta", type=float, default=8.0, help="NCKD weight for --kd-mode dkd")
+    parser.add_argument("--edit-kd-weight", type=float, default=2.0, help="Multiplier on KD loss where p_teacher($KEEP) < threshold")
+    parser.add_argument("--edit-kd-keep-thresh", type=float, default=0.95, help="Teacher $KEEP probability threshold for edit-weighted KD")
+    parser.add_argument("--d-kd-weight", type=float, default=0.5, help="Weight on binary detection-head (`logits_d`) KD loss")
+    parser.add_argument("--distill-alpha", type=float, default=0.5, help="KD loss blend weight when teachers/cache are provided")
+    parser.add_argument("--distill-temp", type=float, default=2.0, help="Softmax temperature for KD")
+    parser.add_argument("--ema-decay", type=float, default=0.0, help="Optional EMA shadow decay (e.g. 0.999; 0 disables)")
+    parser.add_argument("--qat-epochs", type=int, default=0, help="Enable rten-matched STE QAT for the final N epochs")
+    parser.add_argument("--qat-bits", type=int, choices=(4, 8), help="QAT bit width (defaults to 4 for matmul-nbits-4, else 8)")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -590,6 +712,7 @@ def main() -> None:
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp_dtype = torch.bfloat16 if args.bf16 and device.type == "cuda" else None
 
     model, tok, cfg = load_scianek(args.base_model)
     model.to(device)
@@ -598,24 +721,6 @@ def main() -> None:
     label2id = {id2l[str(i)]: i for i in range(n_labels)}
     keep_id = label2id["$KEEP"]
     verb_rev = parse_verb_reverse_dict(args.verb_dict)
-
-    teachers: list[tuple[int, GecTagger, torch.Tensor, float, bool]] = []
-    cross_toks: list[tuple[int, Tokenizer]] = []
-    cross_pads: list[tuple[int, int]] = []
-    for i, t_repo in enumerate(args.teacher_model):
-        t_model, t_tok, t_cfg = load_scianek(t_repo)
-        t_model.eval().to(device)
-        for p in t_model.parameters():
-            p.requires_grad_(False)
-        remap = torch.tensor(build_label_remap(t_cfg, label2id), dtype=torch.long, device=device)
-        w = args.teacher_weight[i] if i < len(args.teacher_weight) else 1.0
-        same_tok = tokenizers_match(tok, t_tok)
-        teachers.append((i, t_model, remap, w, same_tok))
-        if not same_tok:
-            cross_toks.append((i, t_tok))
-            cross_pads.append((i, get_pad_id(t_tok)))
-        mode_str = "same-tokenizer fast path" if same_tok else "cross-tokenizer word-aligned"
-        print(f"loaded teacher {t_repo} (weight={w}, {mode_str})")
 
     examples = []
     for m2 in args.train_m2:
@@ -627,7 +732,36 @@ def main() -> None:
             mixed = [random.choice(clean_pool) for _ in range(target_n)]
             print(f"mixing {len(mixed)} clean sentences (ratio={args.clean_ratio:.2f}) from {args.clean_jsonl}")
             examples.extend(mixed)
-    random.shuffle(examples)
+    # Keep deterministic order before attaching/building offline KD cache; DataLoader shuffles.
+    use_cached_kd = False
+    cache_path = args.teacher_logits_cache
+    cached_items: list[dict[str, torch.Tensor]] | None = None
+    teachers: list[tuple[int, GecTagger, torch.Tensor, float, bool]] = []
+    cross_toks: list[tuple[int, Tokenizer]] = []
+    cross_pads: list[tuple[int, int]] = []
+
+    if cache_path is not None and cache_path.exists() and args.distill_alpha > 0.0:
+        blob = torch.load(cache_path, map_location="cpu", weights_only=True)
+        if int(blob["n_labels"]) != n_labels or int(blob["keep_id"]) != keep_id:
+            raise ValueError(f"KD cache vocab mismatch in {cache_path}")
+        cached_items = blob["items"]
+        use_cached_kd = True
+        print(f"loaded offline top-{blob['topk']} KD cache ({len(cached_items)} examples) from {cache_path}")
+    elif args.teacher_model and args.distill_alpha > 0.0:
+        for i, t_repo in enumerate(args.teacher_model):
+            t_model, t_tok, t_cfg = load_scianek(t_repo)
+            t_model.eval().to(device)
+            for p in t_model.parameters():
+                p.requires_grad_(False)
+            remap = torch.tensor(build_label_remap(t_cfg, label2id), dtype=torch.long, device=device)
+            w = args.teacher_weight[i] if i < len(args.teacher_weight) else 1.0
+            same_tok = tokenizers_match(tok, t_tok)
+            teachers.append((i, t_model, remap, w, same_tok))
+            if not same_tok:
+                cross_toks.append((i, t_tok))
+                cross_pads.append((i, get_pad_id(t_tok)))
+            mode_str = "same-tokenizer fast path" if same_tok else "cross-tokenizer word-aligned"
+            print(f"loaded teacher {t_repo} (weight={w}, {mode_str})")
 
     ds = M2TagDataset(
         examples,
@@ -639,13 +773,41 @@ def main() -> None:
         teacher_max_len=args.teacher_max_len,
     )
     pad_id = get_pad_id(tok)
+
+    if cached_items is not None:
+        ds.attach_kd_cache(cached_items)
+    elif cache_path is not None and teachers:
+        cached_items = build_offline_kd_cache(
+            teachers,
+            ds,
+            pad_id,
+            cross_pads,
+            args.batch_size,
+            device,
+            n_labels,
+            keep_id,
+            args.distill_temp,
+            args.teacher_topk,
+            amp_dtype,
+            cache_path,
+        )
+        ds.attach_kd_cache(cached_items)
+        ds.strip_teacher_inputs()
+        cross_pads = []
+        del teachers
+        teachers = []
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        use_cached_kd = True
+        print("unloaded online teachers after building offline KD cache")
+
     loader = DataLoader(
         ds,
         batch_size=args.batch_size,
         shuffle=True,
         collate_fn=collate_fn(pad_id, teacher_pad_ids=cross_pads),
     )
-    dev_loader: DataLoader[dict[str, torch.Tensor]] | None = None
+    dev_loader: DataLoader[dict[str, Any]] | None = None
     if args.dev_m2 and args.dev_m2.exists():
         dev_ex = parse_m2_examples(args.dev_m2)
         dev_ds = M2TagDataset(dev_ex, tok, label2id, max_len=args.max_len, verb_rev=verb_rev)
@@ -664,12 +826,17 @@ def main() -> None:
         return max(0.05, 0.5 * (1.0 + math.cos(math.pi * prog)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-    amp_dtype = torch.bfloat16 if args.bf16 and device.type == "cuda" else None
+    ema = ModelEma(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
+    qat_bits = args.qat_bits if args.qat_bits is not None else (4 if args.export_mode == "matmul-nbits-4" else 8)
+    qat_start_epoch = args.epochs - args.qat_epochs + 1 if args.qat_epochs > 0 else args.epochs + 1
+    qat_active = False
 
+    kd_active = (use_cached_kd or bool(teachers)) and args.distill_alpha > 0.0
     print(
         f"Stage-2 training {args.base_model} on {len(ds)} examples "
-        f"({device}, epochs={args.epochs}, teachers={len(teachers)}, "
-        f"cross_tok_teachers={len(cross_toks)}, verb_pairs={len(verb_rev)})"
+        f"({device}, epochs={args.epochs}, kd={args.kd_mode if kd_active else 'off'}, "
+        f"cached_kd={use_cached_kd}, online_teachers={len(teachers)}, "
+        f"ema={args.ema_decay}, qat_epochs={args.qat_epochs}@{qat_bits}b, verb_pairs={len(verb_rev)})"
     )
     best_f05 = -1.0
     best_state: dict[str, torch.Tensor] | None = None
@@ -677,6 +844,10 @@ def main() -> None:
 
     model.train()
     for epoch in range(1, args.epochs + 1):
+        if not qat_active and epoch >= qat_start_epoch:
+            n_q = enable_qat(model, bits=qat_bits, block_size=args.block_size)
+            qat_active = True
+            print(f"  enabled STE QAT ({qat_bits}-bit, block={args.block_size}) on {n_q} linear layers")
         running = 0.0
         for batch in loader:
             ids = batch["input_ids"].to(device)
@@ -684,11 +855,16 @@ def main() -> None:
             labels = batch["labels"].to(device)
             d_labels = batch["d_labels"].to(device)
             optimizer.zero_grad(set_to_none=True)
-            t_out = (
-                teacher_soft_probs(teachers, batch, device, n_labels, args.distill_temp, amp_dtype)
-                if teachers and args.distill_alpha > 0.0
-                else None
-            )
+            t_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            if use_cached_kd and args.distill_alpha > 0.0:
+                t_probs = reconstruct_sparse_probs(
+                    batch["kd_topk_idx"], batch["kd_topk_probs"], n_labels, keep_id, device
+                )
+                t_d_probs = batch["kd_d_probs"].to(device=device, dtype=torch.float32)
+                t_valid = batch["kd_valid"].to(device=device, dtype=torch.float32)
+                t_out = (t_probs, t_d_probs, t_valid)
+            elif teachers and args.distill_alpha > 0.0:
+                t_out = teacher_soft_probs(teachers, batch, device, n_labels, args.distill_temp, amp_dtype)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 ll, ld = model(ids, mask)
                 loss_l = F.cross_entropy(
@@ -701,11 +877,21 @@ def main() -> None:
                 loss_d = F.cross_entropy(ld.view(-1, 2), d_labels.view(-1), ignore_index=-100)
                 loss = loss_l + args.d_loss_weight * loss_d
                 if t_out is not None:
-                    t_probs, t_valid = t_out
+                    t_probs, t_d_probs, t_valid = t_out
                     valid = (labels != -100).unsqueeze(-1).float() * t_valid
-                    s_logp = F.log_softmax(ll.float() / args.distill_temp, dim=-1)
-                    kl = F.kl_div(s_logp, t_probs, reduction="none").sum(dim=-1, keepdim=True)
-                    loss_kd = (kl * valid).sum() / valid.sum().clamp_min(1.0)
+                    tok_w = dense_kd_weights(t_probs, keep_id, args.edit_kd_weight, args.edit_kd_keep_thresh)
+                    w_valid = valid * tok_w
+                    denom = w_valid.sum().clamp_min(1.0)
+                    if args.kd_mode == "dkd":
+                        per_tok_kd = dkd_loss_from_probs(
+                            ll, t_probs, labels, args.distill_temp, args.dkd_alpha, args.dkd_beta
+                        )
+                    else:
+                        per_tok_kd = kl_loss_from_probs(ll, t_probs, args.distill_temp)
+                    loss_kd = (per_tok_kd * w_valid).sum() / denom
+                    if args.d_kd_weight > 0.0:
+                        d_kd = d_head_kd_loss(ld, t_d_probs, args.distill_temp)
+                        loss_kd = loss_kd + args.d_kd_weight * ((d_kd * w_valid).sum() / denom)
                     loss = (1.0 - args.distill_alpha) * loss + (
                         args.distill_alpha * (args.distill_temp ** 2) * loss_kd
                     )
@@ -713,6 +899,8 @@ def main() -> None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             scheduler.step()
+            if ema is not None:
+                ema.update(model)
             running += float(loss.detach())
         msg = f"  epoch {epoch}/{args.epochs}: mean_loss={running / max(1, len(loader)):.4f}"
         if dev_loader is not None:
@@ -720,7 +908,7 @@ def main() -> None:
             msg += f" | dev token P={p:.4f} R={r:.4f} F0.5={f05:.4f}"
             if f05 > best_f05:
                 best_f05 = f05
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                best_state = copy_clean_state(model)
                 stale_epochs = 0
                 msg += " *"
             else:
@@ -730,8 +918,17 @@ def main() -> None:
             print(f"early stopping at epoch {epoch} (best dev token F0.5={best_f05:.4f})")
             break
 
-    if best_state is not None:
+    if qat_active:
+        disable_qat(model, leave_parametrized=False)
+    if ema is not None and best_state is None:
+        ema.copy_to(model)
+    elif best_state is not None:
         model.load_state_dict(best_state)
+        if ema is not None:
+            ema_path = args.out_dir / "model_ema.safetensors"
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+            save_file({k: v.cpu() for k, v in ema.state_dict().items()}, str(ema_path))
+            print(f"saved EMA shadow weights -> {ema_path}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     save_file({k: v.cpu() for k, v in model.state_dict().items()}, str(args.out_dir / "model.safetensors"))
