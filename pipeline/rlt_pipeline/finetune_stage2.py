@@ -211,6 +211,33 @@ def edits_to_word_tags(
     return tags, d_tags
 
 
+def get_pad_id(tokenizer: Tokenizer) -> int:
+    """Return tokenizer pad token ID without conflating valid ID `0` with missing."""
+    for tok in ("<pad>", "[PAD]"):
+        tid = tokenizer.token_to_id(tok)
+        if tid is not None:
+            return int(tid)
+    return 0
+
+
+def tokenizers_match(tok_a: Tokenizer, tok_b: Tokenizer) -> bool:
+    """Check whether two `tokenizers.Tokenizer` instances share the exact same serialized spec."""
+    return tok_a.to_str() == tok_b.to_str()
+
+
+def first_subword_word_indices(word_ids: list[int | None], n_words: int) -> list[int]:
+    """Return `word_id` at the first subword of each word in `[0, n_words)`, else `-1`."""
+    out: list[int] = []
+    prev: int | None = None
+    for wi in word_ids:
+        if wi is None or wi == prev or wi >= n_words:
+            out.append(-1)
+        else:
+            out.append(wi)
+        prev = wi
+    return out
+
+
 class M2TagDataset(Dataset[dict[str, list[int]]]):
     def __init__(
         self,
@@ -219,27 +246,45 @@ class M2TagDataset(Dataset[dict[str, list[int]]]):
         label2id: dict[str, int],
         max_len: int = 80,
         verb_rev: dict[tuple[str, str], str] | None = None,
+        teacher_tokenizers: list[tuple[int, Tokenizer]] | None = None,
+        teacher_max_len: int | None = None,
     ) -> None:
         self.items: list[dict[str, list[int]]] = []
         keep_id = label2id["$KEEP"]
+        t_max_len = teacher_max_len if teacher_max_len is not None else max_len
+        t_toks = teacher_tokenizers or []
         for src_tokens, edits in examples:
+            words = ["$START", *src_tokens]
             tags, d_tags = edits_to_word_tags(src_tokens, edits, label2id, verb_rev)
-            enc = tokenizer.encode(["$START", *src_tokens], is_pretokenized=True)
+            enc = tokenizer.encode(words, is_pretokenized=True)
             ids = enc.ids[:max_len]
             mask = enc.attention_mask[:max_len]
-            wids = enc.word_ids[:max_len]
+            wids = first_subword_word_indices(enc.word_ids[:max_len], len(tags))
             lab_ids: list[int] = []
             det_ids: list[int] = []
-            prev: int | None = None
             for wi in wids:
-                if wi is None or wi == prev or wi >= len(tags):
+                if wi < 0:
                     lab_ids.append(-100)
                     det_ids.append(-100)
                 else:
                     lab_ids.append(label2id.get(tags[wi], keep_id))
                     det_ids.append(d_tags[wi])
-                prev = wi
-            self.items.append({"ids": ids, "mask": mask, "labels": lab_ids, "d_labels": det_ids})
+            item: dict[str, list[int]] = {
+                "ids": ids,
+                "mask": mask,
+                "labels": lab_ids,
+                "d_labels": det_ids,
+                "word_idx": wids,
+            }
+            for t_idx, t_tok in t_toks:
+                t_enc = t_tok.encode(words, is_pretokenized=True)
+                t_ids = t_enc.ids[:t_max_len]
+                t_mask = t_enc.attention_mask[:t_max_len]
+                t_widx = first_subword_word_indices(t_enc.word_ids[:t_max_len], len(words))
+                item[f"t{t_idx}_ids"] = t_ids
+                item[f"t{t_idx}_mask"] = t_mask
+                item[f"t{t_idx}_word_idx"] = t_widx
+            self.items.append(item)
 
     def __len__(self) -> int:
         return len(self.items)
@@ -248,22 +293,39 @@ class M2TagDataset(Dataset[dict[str, list[int]]]):
         return self.items[idx]
 
 
-def collate_fn(pad_id: int) -> Any:
+def collate_fn(pad_id: int, teacher_pad_ids: list[tuple[int, int]] | None = None) -> Any:
+    t_pads = teacher_pad_ids or []
+
     def _collate(batch: list[dict[str, list[int]]]) -> dict[str, torch.Tensor]:
         max_l = max(len(x["ids"]) for x in batch)
-        ids, mask, labels, d_labels = [], [], [], []
+        ids, mask, labels, d_labels, word_idx = [], [], [], [], []
         for x in batch:
             pad = max_l - len(x["ids"])
             ids.append(x["ids"] + [pad_id] * pad)
             mask.append(x["mask"] + [0] * pad)
             labels.append(x["labels"] + [-100] * pad)
             d_labels.append(x["d_labels"] + [-100] * pad)
-        return {
+            word_idx.append(x["word_idx"] + [-1] * pad)
+        out: dict[str, torch.Tensor] = {
             "input_ids": torch.tensor(ids, dtype=torch.long),
             "attention_mask": torch.tensor(mask, dtype=torch.long),
             "labels": torch.tensor(labels, dtype=torch.long),
             "d_labels": torch.tensor(d_labels, dtype=torch.long),
+            "word_idx": torch.tensor(word_idx, dtype=torch.long),
         }
+        for t_idx, t_pad in t_pads:
+            k_ids, k_mask, k_widx = f"t{t_idx}_ids", f"t{t_idx}_mask", f"t{t_idx}_word_idx"
+            t_max_l = max(len(x[k_ids]) for x in batch)
+            t_ids, t_mask, t_widx = [], [], []
+            for x in batch:
+                pad = t_max_l - len(x[k_ids])
+                t_ids.append(x[k_ids] + [t_pad] * pad)
+                t_mask.append(x[k_mask] + [0] * pad)
+                t_widx.append(x[k_widx] + [-1] * pad)
+            out[k_ids] = torch.tensor(t_ids, dtype=torch.long)
+            out[k_mask] = torch.tensor(t_mask, dtype=torch.long)
+            out[k_widx] = torch.tensor(t_widx, dtype=torch.long)
+        return out
 
     return _collate
 
@@ -387,32 +449,110 @@ def evaluate_token_f05(
     return prec, rec, f05
 
 
+def align_teacher_probs_by_word(
+    t_probs: torch.Tensor,
+    t_word_idx: torch.Tensor,
+    s_word_idx: torch.Tensor,
+    remap_idx: torch.Tensor,
+    n_labels: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Align teacher `[B, T_t, n_t]` probabilities onto student `[B, T_s, n_labels]` word starts.
+
+    Returns `(aligned_probs, covered_mask)` where `covered_mask` is `[B, T_s, 1]` (`1.0` when the
+    teacher saw that word, `0.0` if truncated or non-word-start).
+    """
+    b, t_s = s_word_idx.shape
+    device = t_probs.device
+    aligned = torch.zeros((b, t_s, n_labels), device=device, dtype=torch.float32)
+    covered = torch.zeros((b, t_s, 1), device=device, dtype=torch.float32)
+
+    s_max = int(s_word_idx.max().item()) if s_word_idx.numel() > 0 else -1
+    t_max = int(t_word_idx.max().item()) if t_word_idx.numel() > 0 else -1
+    max_w = max(s_max, t_max) + 1
+    if max_w <= 0:
+        return aligned, covered
+
+    word_to_tpos = torch.full((b, max_w), -1, dtype=torch.long, device=device)
+    tb, tt = torch.nonzero(t_word_idx >= 0, as_tuple=True)
+    if tb.numel() == 0:
+        return aligned, covered
+    word_to_tpos[tb, t_word_idx[tb, tt]] = tt
+
+    sb, st = torch.nonzero(s_word_idx >= 0, as_tuple=True)
+    if sb.numel() == 0:
+        return aligned, covered
+    tp = word_to_tpos[sb, s_word_idx[sb, st]]
+    keep = tp >= 0
+    if not bool(keep.any()):
+        return aligned, covered
+    sb, st, tp = sb[keep], st[keep], tp[keep]
+
+    gathered = t_probs[sb, tp]  # [N, n_t]
+    valid_lbl = remap_idx >= 0
+    if bool(valid_lbl.all()):
+        remapped = torch.zeros((gathered.shape[0], n_labels), device=device, dtype=torch.float32)
+        remapped.index_add_(1, remap_idx, gathered)
+    else:
+        src_idx = torch.nonzero(valid_lbl, as_tuple=False).squeeze(-1)
+        dst_idx = remap_idx[src_idx]
+        remapped = torch.zeros((gathered.shape[0], n_labels), device=device, dtype=torch.float32)
+        remapped.index_add_(1, dst_idx, gathered.index_select(1, src_idx))
+
+    aligned[sb, st] = remapped
+    covered[sb, st, 0] = 1.0
+    return aligned, covered
+
+
 @torch.no_grad()
 def teacher_soft_probs(
-    teachers: list[tuple[GecTagger, torch.Tensor, float]],
-    ids: torch.Tensor,
-    mask: torch.Tensor,
+    teachers: list[tuple[int, GecTagger, torch.Tensor, float, bool]],
+    batch: dict[str, torch.Tensor],
+    device: torch.device,
     n_labels: int,
     temp: float,
     amp_dtype: torch.dtype | None,
-) -> torch.Tensor:
-    """Compute weighted, label-remapped teacher softmax probabilities `[B, T, n_labels]`."""
-    b, t = ids.shape
-    acc = torch.zeros((b, t, n_labels), device=ids.device, dtype=torch.float32)
-    w_sum = 0.0
-    for t_model, remap_idx, weight in teachers:
-        with torch.autocast(device_type=ids.device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-            t_logits, _ = t_model(ids, mask)
-        t_probs = F.softmax(t_logits.float() / temp, dim=-1)
-        valid_mask = remap_idx >= 0
-        if valid_mask.all():
-            acc.index_add_(2, remap_idx, t_probs * weight)
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute weighted, label-remapped teacher softmax probabilities `[B, T_s, n_labels]`.
+
+    Supports mixed same-tokenizer (fast shared-`input_ids` path) and cross-tokenizer (word-aligned)
+    ensembles. Returns `(probs, weight_sum_mask)` where `weight_sum_mask` is `[B, T_s, 1]`.
+    """
+    ids = batch["input_ids"].to(device)
+    mask = batch["attention_mask"].to(device)
+    s_word_idx = batch["word_idx"].to(device)
+    b, t_s = ids.shape
+    acc = torch.zeros((b, t_s, n_labels), device=device, dtype=torch.float32)
+    w_acc = torch.zeros((b, t_s, 1), device=device, dtype=torch.float32)
+    s_word_valid = (s_word_idx >= 0).unsqueeze(-1).float()
+
+    for t_idx, t_model, remap_idx, weight, same_tok in teachers:
+        if same_tok:
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                t_logits, _ = t_model(ids, mask)
+            t_probs = F.softmax(t_logits.float() / temp, dim=-1)
+            valid_mask = remap_idx >= 0
+            if bool(valid_mask.all()):
+                acc.index_add_(2, remap_idx, t_probs * weight)
+            else:
+                src_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+                dst_idx = remap_idx[src_idx]
+                acc.index_add_(2, dst_idx, t_probs.index_select(2, src_idx) * weight)
+            w_acc.add_(s_word_valid * weight)
         else:
-            src_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
-            dst_idx = remap_idx[src_idx]
-            acc.index_add_(2, dst_idx, t_probs.index_select(2, src_idx) * weight)
-        w_sum += weight
-    return acc / max(w_sum, 1e-6)
+            t_ids = batch[f"t{t_idx}_ids"].to(device)
+            t_mask = batch[f"t{t_idx}_mask"].to(device)
+            t_word_idx = batch[f"t{t_idx}_word_idx"].to(device)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                t_logits, _ = t_model(t_ids, t_mask)
+            t_probs = F.softmax(t_logits.float() / temp, dim=-1)
+            aligned, covered = align_teacher_probs_by_word(
+                t_probs, t_word_idx, s_word_idx, remap_idx, n_labels
+            )
+            acc.add_(aligned * weight)
+            w_acc.add_(covered * weight)
+
+    probs = acc / w_acc.clamp_min(1e-6)
+    return probs, (w_acc > 0).float()
 
 
 def main() -> None:
@@ -425,6 +565,7 @@ def main() -> None:
     parser.add_argument("--verb-dict", type=Path, help="Optional verb-form-vocab.txt for $TRANSFORM_VERB_* tags")
     parser.add_argument("--teacher-model", action="append", default=[], help="Repeatable teacher HF repo/dir for KL distillation")
     parser.add_argument("--teacher-weight", action="append", type=float, default=[], help="Weights matching --teacher-model")
+    parser.add_argument("--teacher-max-len", type=int, help="Max subword length for cross-tokenizer teachers (defaults to --max-len)")
     parser.add_argument("--distill-alpha", type=float, default=0.5, help="KL distillation weight when teachers are provided")
     parser.add_argument("--distill-temp", type=float, default=2.0, help="Softmax temperature for KL distillation")
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -458,6 +599,24 @@ def main() -> None:
     keep_id = label2id["$KEEP"]
     verb_rev = parse_verb_reverse_dict(args.verb_dict)
 
+    teachers: list[tuple[int, GecTagger, torch.Tensor, float, bool]] = []
+    cross_toks: list[tuple[int, Tokenizer]] = []
+    cross_pads: list[tuple[int, int]] = []
+    for i, t_repo in enumerate(args.teacher_model):
+        t_model, t_tok, t_cfg = load_scianek(t_repo)
+        t_model.eval().to(device)
+        for p in t_model.parameters():
+            p.requires_grad_(False)
+        remap = torch.tensor(build_label_remap(t_cfg, label2id), dtype=torch.long, device=device)
+        w = args.teacher_weight[i] if i < len(args.teacher_weight) else 1.0
+        same_tok = tokenizers_match(tok, t_tok)
+        teachers.append((i, t_model, remap, w, same_tok))
+        if not same_tok:
+            cross_toks.append((i, t_tok))
+            cross_pads.append((i, get_pad_id(t_tok)))
+        mode_str = "same-tokenizer fast path" if same_tok else "cross-tokenizer word-aligned"
+        print(f"loaded teacher {t_repo} (weight={w}, {mode_str})")
+
     examples = []
     for m2 in args.train_m2:
         examples.extend(parse_m2_examples(Path(m2)))
@@ -470,25 +629,27 @@ def main() -> None:
             examples.extend(mixed)
     random.shuffle(examples)
 
-    ds = M2TagDataset(examples, tok, label2id, max_len=args.max_len, verb_rev=verb_rev)
-    pad_id = tok.token_to_id("<pad>") or tok.token_to_id("[PAD]") or 0
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate_fn(pad_id))
+    ds = M2TagDataset(
+        examples,
+        tok,
+        label2id,
+        max_len=args.max_len,
+        verb_rev=verb_rev,
+        teacher_tokenizers=cross_toks,
+        teacher_max_len=args.teacher_max_len,
+    )
+    pad_id = get_pad_id(tok)
+    loader = DataLoader(
+        ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        collate_fn=collate_fn(pad_id, teacher_pad_ids=cross_pads),
+    )
     dev_loader: DataLoader[dict[str, torch.Tensor]] | None = None
     if args.dev_m2 and args.dev_m2.exists():
         dev_ex = parse_m2_examples(args.dev_m2)
         dev_ds = M2TagDataset(dev_ex, tok, label2id, max_len=args.max_len, verb_rev=verb_rev)
         dev_loader = DataLoader(dev_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn(pad_id))
-
-    teachers: list[tuple[GecTagger, torch.Tensor, float]] = []
-    for i, t_repo in enumerate(args.teacher_model):
-        t_model, _, t_cfg = load_scianek(t_repo)
-        t_model.eval().to(device)
-        for p in t_model.parameters():
-            p.requires_grad_(False)
-        remap = torch.tensor(build_label_remap(t_cfg, label2id), dtype=torch.long, device=device)
-        w = args.teacher_weight[i] if i < len(args.teacher_weight) else 1.0
-        teachers.append((t_model, remap, w))
-        print(f"loaded teacher {t_repo} (weight={w})")
 
     class_weights = torch.ones(n_labels, device=device)
     class_weights[keep_id] = args.keep_weight
@@ -507,7 +668,8 @@ def main() -> None:
 
     print(
         f"Stage-2 training {args.base_model} on {len(ds)} examples "
-        f"({device}, epochs={args.epochs}, teachers={len(teachers)}, verb_pairs={len(verb_rev)})"
+        f"({device}, epochs={args.epochs}, teachers={len(teachers)}, "
+        f"cross_tok_teachers={len(cross_toks)}, verb_pairs={len(verb_rev)})"
     )
     best_f05 = -1.0
     best_state: dict[str, torch.Tensor] | None = None
@@ -522,8 +684,8 @@ def main() -> None:
             labels = batch["labels"].to(device)
             d_labels = batch["d_labels"].to(device)
             optimizer.zero_grad(set_to_none=True)
-            t_probs = (
-                teacher_soft_probs(teachers, ids, mask, n_labels, args.distill_temp, amp_dtype)
+            t_out = (
+                teacher_soft_probs(teachers, batch, device, n_labels, args.distill_temp, amp_dtype)
                 if teachers and args.distill_alpha > 0.0
                 else None
             )
@@ -538,8 +700,9 @@ def main() -> None:
                 )
                 loss_d = F.cross_entropy(ld.view(-1, 2), d_labels.view(-1), ignore_index=-100)
                 loss = loss_l + args.d_loss_weight * loss_d
-                if t_probs is not None:
-                    valid = (labels != -100).unsqueeze(-1).float()
+                if t_out is not None:
+                    t_probs, t_valid = t_out
+                    valid = (labels != -100).unsqueeze(-1).float() * t_valid
                     s_logp = F.log_softmax(ll.float() / args.distill_temp, dim=-1)
                     kl = F.kl_div(s_logp, t_probs, reduction="none").sum(dim=-1, keepdim=True)
                     loss_kd = (kl * valid).sum() / valid.sum().clamp_min(1.0)
