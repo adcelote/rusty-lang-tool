@@ -98,14 +98,17 @@ Pure Rust `rten 0.28.0`, MIT `scianek/gec-*` checkpoints (Sections 7d–7e of
 | **Mobile ≤ 400 MB (best)** | `rb-qhead + rl-4bit` (`tau=0.35`) | **`375.03 / 357.66`** | **`57.80%`** (`n=1000`) | — | `424.2 ms` |
 | **Desktop ≤ 500 MB (best)** | `rb-qhead + rl` (`tau=0.35`) | **`491.48 / 468.71`** | **`58.23%`** (`n=1000`) | **`64.48%`**\* | **`201.7 ms`** |
 | **Desktop < 1 GB (max)** | `rb + rl + mbl` | **`905.67 / 863.71`** | **`58.65%`** (`n=1000`) | **`65.12%`** | `472.4 ms` |
-| **Custom GPU Stage-2 / KD** | `scianek/gec-roberta-base` fine-tuned *(WIP)* | `~129 / ~123` | `[TBD]` | `[TBD]` | `[TBD]` |
+| **Custom GPU Stage-2 / KD** | `rb-wifce-kd3m` *(non-commercial, `WI+LOCNESS+FCE`, `0.2/0.66/it2`)* | `~129 / ~123` | **`54.17%`** (`n=4,384`, vs. `53.45%` 0-ep base) | `[TBD]` | **`38.0 ms`** |
 
 *\* `CoNLL-2014 test` measured at `0.1/0.45` without cascade (`64.48%`).*
 
-> **Custom GPU Training Status (in progress):**
-> - Non-KD Stage-2 baseline (`scianek/gec-roberta-base` on `WI+LOCNESS` train, 4 epochs, `--bf16`, no `--verb-dict`): `loss 1.6672 → 1.4620`, `dev token F0.5 0.5335 → 0.5479`.
-> - Offline KD sparse `(K + 1)`-bucket KL fix (PR #130) resolved `$KEEP` tail-mass poisoning (`mean_topk_mass=0.800` at `T=2.0`), running cleanly at `loss 1.506 → 1.277`, peak VRAM `2.86 GiB`, `dev token F0.5 0.4527 → 0.4733` (with `--verb-dict`).
-> - Final ERRANT `BEA-2019 dev`, `CoNLL-2014 test`, and hybrid `jfleg-test` rows will replace `[TBD]` once training and export complete.
+> **Custom GPU Training Results (`scianek/gec-roberta-base`, full `4,384`-sentence `BEA-2019 dev` ERRANT, `L4-only`):**
+> - **0-epoch INT8 roundtrip baseline** (`0.2/0.66/it2`): `TP 2509 / FP 1493 / FN 4952`, `P 62.69%`, `R 33.63%`, **`F0.5 53.45%`** *(documented: `53.52%`)*.
+> - **`rb-s2-verb-s42`** (pre-PR #132, `WI+LOCNESS`, no KD): best **`48.62%`** (`0.0/0.30`).
+> - **`rb-s2-fixed`** (PR #132 M2 `-100` masking + `scianek` calibration, `WI+LOCNESS`, no KD): **`50.62%`** (`0.1/0.45`).
+> - **`rb-wifce-a`** (PR #133 `WI+LOCNESS+FCE`, `--max-error-free-frac 0.25`, `lr=1e-6`, no KD): **`48.47%`** (`0.0/0.30`, `P 54.09%`, `R 34.24%`).
+> - **`rb-wifce-kd3m`** (PR #133 **3-model ensemble KD** `rb+rl+mbl`, `T=1.5`, `top-64`, `mean_topk_mass=0.965`, `alpha=0.7`, `--max-error-free-frac 0.25`, `lr=5e-6`, `157,855` non-finite cache tokens masked safely): **`54.17%`** (`0.2/0.66/it2`, `TP 2416 / FP 1294 / FN 5045`, **`P 65.12%`**, `R 32.38%`, `38.0 ms/sent`) — **`+0.72 pp` F0.5** and **`+2.43 pp` Precision (`-199` FPs)** over the 0-epoch baseline at identical INT8 size.
+> - *Next:* threshold sweep (`kc=0.20–0.35`, `me=0.66–0.85`), `fp32` cache rebuild (`nonfinite_tokens=0`), `CoNLL-2014 test`, and hybrid `L1+L2+L4` evaluation (`jfleg-test`, `en-spell-500`, `arxiv-clean`).
 
 ---
 
