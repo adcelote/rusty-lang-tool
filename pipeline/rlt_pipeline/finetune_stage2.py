@@ -200,30 +200,95 @@ def edits_to_word_tags(
     edits: list[tuple[int, int, str]],
     label2id: dict[str, int],
     verb_rev: dict[tuple[str, str], str] | None = None,
-) -> tuple[list[str], list[int]]:
-    """Convert M2 edits to word-level edit tags (plus `$START` at index 0) and binary d-tags."""
+) -> tuple[list[str | None], list[int]]:
+    """Convert M2 edits to word-level tags (`None` = ignore/`-100`) and binary d-tags (`-1` = ignore).
+
+    Decomposes single-pass-representable multi-token edits (multi-delete, 1-to-2 prefix/suffix
+    insertions, equal-length multi-span replacements, merges) and masks any remaining unmappable
+    edit tokens with `None` / `-1` so the model is never trained to output `$KEEP` on real errors.
+    """
     words = ["$START", *src_tokens]
-    tags = ["$KEEP"] * len(words)
-    d_tags = [0] * len(words)
+    tags: list[str | None] = ["$KEEP"] * len(words)
+    d_tags: list[int] = [0] * len(words)
+
+    def _mask_if_keep(pos: int) -> None:
+        if 0 <= pos < len(words) and tags[pos] == "$KEEP":
+            tags[pos] = None
+            d_tags[pos] = -1
+
     for start, end, repl in edits:
         if start == end:
-            # Insertion after `start` (word index `start` in `$START`-prepended sequence).
+            if not repl:
+                continue
             app_tag = f"$APPEND_{repl}"
             if app_tag in label2id and start < len(words):
                 tags[start] = app_tag
                 d_tags[start] = 1
+            else:
+                _mask_if_keep(start)
         elif end - start == 1 and start + 1 < len(words):
-            tag = infer_tag(src_tokens[start], repl, label2id, verb_rev)
+            src_tok = src_tokens[start]
+            if repl == src_tok:
+                continue
+            if " " in repl:
+                r_toks = repl.split()
+                if (
+                    len(r_toks) == 2
+                    and r_toks[0] == src_tok
+                    and f"$APPEND_{r_toks[1]}" in label2id
+                ):
+                    tags[start + 1] = f"$APPEND_{r_toks[1]}"
+                    d_tags[start + 1] = 1
+                elif (
+                    len(r_toks) == 2
+                    and r_toks[1] == src_tok
+                    and f"$APPEND_{r_toks[0]}" in label2id
+                    and tags[start] == "$KEEP"
+                ):
+                    tags[start] = f"$APPEND_{r_toks[0]}"
+                    d_tags[start] = 1
+                else:
+                    _mask_if_keep(start + 1)
+                continue
+            tag = infer_tag(src_tok, repl, label2id, verb_rev)
             if tag is not None:
                 tags[start + 1] = tag
                 d_tags[start + 1] = 1
-        elif end - start == 2 and start + 2 < len(words):
-            if repl == src_tokens[start] + src_tokens[start + 1] and "$MERGE_SPACE" in label2id:
-                tags[start + 1] = "$MERGE_SPACE"
-                d_tags[start + 1] = 1
-            elif repl == f"{src_tokens[start]}-{src_tokens[start + 1]}" and "$MERGE_HYPHEN" in label2id:
-                tags[start + 1] = "$MERGE_HYPHEN"
-                d_tags[start + 1] = 1
+            else:
+                _mask_if_keep(start + 1)
+        elif end - start >= 2 and start + 1 < len(words):
+            hi = min(end, len(src_tokens))
+            if not repl:
+                for k in range(start, hi):
+                    if "$DELETE" in label2id:
+                        tags[k + 1] = "$DELETE"
+                        d_tags[k + 1] = 1
+                    else:
+                        _mask_if_keep(k + 1)
+                continue
+            if end - start == 2 and start + 2 < len(words):
+                if repl == src_tokens[start] + src_tokens[start + 1] and "$MERGE_SPACE" in label2id:
+                    tags[start + 1] = "$MERGE_SPACE"
+                    d_tags[start + 1] = 1
+                    continue
+                if repl == f"{src_tokens[start]}-{src_tokens[start + 1]}" and "$MERGE_HYPHEN" in label2id:
+                    tags[start + 1] = "$MERGE_HYPHEN"
+                    d_tags[start + 1] = 1
+                    continue
+            r_toks = repl.split()
+            if len(r_toks) == hi - start:
+                for i in range(hi - start):
+                    if r_toks[i] == src_tokens[start + i]:
+                        continue
+                    tag = infer_tag(src_tokens[start + i], r_toks[i], label2id, verb_rev)
+                    if tag is not None:
+                        tags[start + i + 1] = tag
+                        d_tags[start + i + 1] = 1
+                    else:
+                        _mask_if_keep(start + i + 1)
+            else:
+                for k in range(start, hi):
+                    _mask_if_keep(k + 1)
     return tags, d_tags
 
 
@@ -266,6 +331,9 @@ class M2TagDataset(Dataset[dict[str, Any]]):
         teacher_max_len: int | None = None,
     ) -> None:
         self.items: list[dict[str, Any]] = []
+        self.mapped_edits = 0
+        self.masked_tokens = 0
+        self.keep_tokens = 0
         keep_id = label2id["$KEEP"]
         t_max_len = teacher_max_len if teacher_max_len is not None else max_len
         t_toks = teacher_tokenizers or []
@@ -279,11 +347,19 @@ class M2TagDataset(Dataset[dict[str, Any]]):
             lab_ids: list[int] = []
             det_ids: list[int] = []
             for wi in wids:
-                if wi < 0:
+                if wi < 0 or tags[wi] is None or d_tags[wi] < 0:
+                    if wi >= 0 and tags[wi] is None:
+                        self.masked_tokens += 1
                     lab_ids.append(-100)
                     det_ids.append(-100)
                 else:
-                    lab_ids.append(label2id.get(tags[wi], keep_id))
+                    tag_str = tags[wi]
+                    assert tag_str is not None
+                    if tag_str == "$KEEP":
+                        self.keep_tokens += 1
+                    else:
+                        self.mapped_edits += 1
+                    lab_ids.append(label2id.get(tag_str, keep_id))
                     det_ids.append(d_tags[wi])
             item: dict[str, Any] = {
                 "ex_idx": ex_idx,
@@ -759,10 +835,10 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--lr", type=float, default=5e-6)
+    parser.add_argument("--lr", type=float, default=2e-6)
     parser.add_argument("--max-len", type=int, default=80)
-    parser.add_argument("--keep-weight", type=float, default=0.5, help="Loss weight on $KEEP class")
-    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--keep-weight", type=float, default=1.0, help="Loss weight on $KEEP class (1.0 preserves scianek calibration)")
+    parser.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing (0.0 matches scianek/gec-* calibration)")
     parser.add_argument("--d-loss-weight", type=float, default=0.5)
     parser.add_argument("--patience", type=int, default=2, help="Early-stopping epochs without dev F0.5 gain")
     parser.add_argument("--seed", type=int, default=42)
@@ -862,6 +938,11 @@ def main() -> None:
         teacher_tokenizers=cross_toks,
         teacher_max_len=args.teacher_max_len,
     )
+    print(
+        f"train M2 tags: mapped_edits={ds.mapped_edits} masked_unmappable={ds.masked_tokens} "
+        f"keep={ds.keep_tokens}",
+        flush=True,
+    )
     pad_id = get_pad_id(tok)
 
     if cached_items is not None:
@@ -902,6 +983,11 @@ def main() -> None:
     if args.dev_m2 and args.dev_m2.exists():
         dev_ex = parse_m2_examples(args.dev_m2)
         dev_ds = M2TagDataset(dev_ex, tok, label2id, max_len=args.max_len, verb_rev=verb_rev)
+        print(
+            f"dev   M2 tags: mapped_edits={dev_ds.mapped_edits} masked_unmappable={dev_ds.masked_tokens} "
+            f"keep={dev_ds.keep_tokens}",
+            flush=True,
+        )
         dev_loader = DataLoader(dev_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn(pad_id))
 
     class_weights = torch.ones(n_labels, device=device)
@@ -1086,6 +1172,8 @@ def main() -> None:
             per_channel=pc,
             reduce_range=rr,
         )
+        if args.verb_dict is not None and args.verb_dict.is_file():
+            shutil.copy2(args.verb_dict, args.out_dir / "onnx" / "verb-form-vocab.txt")
         print(
             f"exported ONNX bundle to {args.out_dir / 'onnx'} "
             f"(mode={args.export_mode}, weight_type={wt}, per_channel={pc}, reduce_range={rr})",
