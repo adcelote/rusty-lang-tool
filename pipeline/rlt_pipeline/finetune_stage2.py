@@ -941,6 +941,7 @@ def main() -> None:
     parser.add_argument("--teacher-logits-cache", type=Path, help="Offline top-K sparse KD cache path (loads if present, builds+frees VRAM if absent)")
     parser.add_argument("--teacher-topk", type=int, default=32, help="Top-K labels kept in offline KD cache")
     parser.add_argument("--cache-fp32", action="store_true", help="Run offline KD cache teacher forwards in exact float32 (avoids bf16 NaN overflows)")
+    parser.add_argument("--cache-batch-size", type=int, default=0, help="Optional batch size for offline KD cache build (0 uses --batch-size)")
     parser.add_argument("--kd-mode", choices=("kl", "dkd"), default="kl", help="Distillation objective (DKD decouples target vs non-target)")
     parser.add_argument("--kd-tail-mode", choices=("uniform", "renorm"), default="uniform", help="Tail handling when densifying sparse top-K KD cache for DKD")
     parser.add_argument("--dkd-alpha", type=float, default=1.0, help="TCKD weight for --kd-mode dkd")
@@ -951,6 +952,7 @@ def main() -> None:
     parser.add_argument("--distill-alpha", type=float, default=0.5, help="KD loss blend weight when teachers/cache are provided")
     parser.add_argument("--distill-temp", type=float, default=2.0, help="Softmax temperature for KD")
     parser.add_argument("--ema-decay", type=float, default=0.0, help="Optional EMA shadow decay (e.g. 0.999; 0 disables)")
+    parser.add_argument("--select-by", choices=("dev", "ema", "last"), default="dev", help="Checkpoint selection: 'dev' (best raw M2 dev F0.5), 'ema' (final EMA shadow), or 'last'")
     parser.add_argument("--save-ema", action="store_true", help="Also write model_ema.safetensors (~500 MB) alongside best model.safetensors")
     parser.add_argument("--qat-epochs", type=int, default=0, help="Enable rten-matched STE QAT for the final N epochs")
     parser.add_argument("--qat-bits", type=int, choices=(4, 8), help="QAT bit width (defaults to 4 for matmul-nbits-4, else 8)")
@@ -975,6 +977,8 @@ def main() -> None:
     args = parser.parse_args()
 
     validate_input_paths(args)
+    if args.select_by == "ema" and args.ema_decay <= 0.0:
+        raise SystemExit("ERROR: --select-by ema requires --ema-decay > 0.")
     if args.unlabeled_jsonl and args.kd_mode == "dkd":
         raise SystemExit("ERROR: --unlabeled-jsonl requires --kd-mode kl (DKD needs gold target labels).")
     if args.unlabeled_jsonl and args.distill_alpha <= 0.0:
@@ -1001,7 +1005,6 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if args.bf16 and device.type == "cuda" else None
 
     model, tok, cfg = load_scianek(args.base_model)
-    model.to(device)
     n_labels = model.label_proj_layer.out_features
     id2l = cfg["id2label"]
     label2id = {id2l[str(i)]: i for i in range(n_labels)}
@@ -1099,14 +1102,15 @@ def main() -> None:
         ds.attach_kd_cache(cached_items)
     elif cache_path is not None and teachers:
         cache_amp = None if args.cache_fp32 else amp_dtype
+        cache_bs = args.cache_batch_size if args.cache_batch_size > 0 else args.batch_size
         if args.cache_fp32:
-            print("building offline KD cache in exact float32 (--cache-fp32)", flush=True)
+            print(f"building offline KD cache in exact float32 (--cache-fp32, batch_size={cache_bs})", flush=True)
         cached_items = build_offline_kd_cache(
             teachers,
             ds,
             pad_id,
             cross_pads,
-            args.batch_size,
+            cache_bs,
             device,
             n_labels,
             keep_id,
@@ -1125,6 +1129,8 @@ def main() -> None:
             torch.cuda.empty_cache()
         use_cached_kd = True
         print("unloaded online teachers after building offline KD cache", flush=True)
+
+    model.to(device)
 
     loader = DataLoader(
         ds,
@@ -1219,7 +1225,8 @@ def main() -> None:
             ll = ll.float()
             ld = ld.float()
             loss_hard: torch.Tensor | None = None
-            if bool((labels != -100).any()):
+            need_hard = t_out is None or args.distill_alpha < 1.0
+            if need_hard and bool((labels != -100).any()):
                 loss_l = F.cross_entropy(
                     ll.view(-1, n_labels),
                     labels.view(-1),
@@ -1324,24 +1331,31 @@ def main() -> None:
         if dev_loader is not None:
             p, r, f05 = evaluate_token_f05(model, dev_loader, keep_id, device, amp_dtype)
             msg += f" | dev token P={p:.4f} R={r:.4f} F0.5={f05:.4f}"
-            if math.isfinite(f05) and f05 > best_f05:
-                best_f05 = f05
-                best_state = copy_clean_state(model)
-                stale_epochs = 0
-                msg += " *"
-            else:
-                stale_epochs += 1
+            if args.select_by == "dev":
+                if math.isfinite(f05) and f05 > best_f05:
+                    best_f05 = f05
+                    best_state = copy_clean_state(model)
+                    stale_epochs = 0
+                    msg += " *"
+                else:
+                    stale_epochs += 1
         print(msg, flush=True)
-        if dev_loader is not None and stale_epochs >= args.patience:
+        if args.select_by == "dev" and dev_loader is not None and stale_epochs >= args.patience:
             print(f"early stopping at epoch {epoch} (best dev token F0.5={best_f05:.4f})", flush=True)
             break
 
     if qat_active:
         disable_qat(model, leave_parametrized=False)
-    if ema is not None and best_state is None:
+    if args.select_by == "ema":
+        assert ema is not None
         ema.copy_to(model)
+        print("selected final EMA shadow weights (--select-by ema)", flush=True)
+    elif args.select_by == "last":
+        print("selected final epoch weights (--select-by last)", flush=True)
     elif best_state is not None:
         model.load_state_dict(best_state)
+    elif ema is not None:
+        ema.copy_to(model)
 
     bad_params = [k for k, v in model.state_dict().items() if v.is_floating_point() and not bool(torch.isfinite(v).all())]
     if bad_params:
