@@ -20,6 +20,7 @@ on them inherits those restrictions; use commercially safe datasets for commerci
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import random
@@ -55,12 +56,12 @@ from .quantize import quantize_matmul_nbits_4bit, quantize_model
 
 
 class GecTagger(nn.Module):
-    """Exact wrapper matching `scianek/gec-*` safetensors checkpoints."""
+    """Exact wrapper matching `scianek/gec-*` and `gotutiyan/gector-*-5k` safetensors checkpoints."""
 
     def __init__(self, encoder: nn.Module, n_labels: int, n_d: int = 2) -> None:
         super().__init__()
         self.bert = encoder
-        hidden = encoder.config.hidden_size
+        hidden = getattr(encoder.config, "hidden_size", None) or encoder.config.d_model
         self.label_proj_layer = nn.Linear(hidden, n_labels)
         self.d_proj_layer = nn.Linear(hidden, n_d)
 
@@ -169,19 +170,23 @@ def parse_verb_reverse_dict(path: Path | None) -> dict[tuple[str, str], str]:
 def recommended_quant_kwargs(cfg: dict[str, Any]) -> dict[str, Any]:
     """Pick verified rten-friendly dynamic quantization flags from backbone metadata."""
     enc = cfg.get("encoder_config", {})
-    mtype = str(enc.get("model_type", "")).lower()
-    hidden = int(enc.get("hidden_size", 0) or 0)
+    mtype = str(enc.get("model_type", "") or cfg.get("model_id", "")).lower()
+    hidden = int(enc.get("hidden_size", 0) or enc.get("d_model", 0) or 0)
     if "distilbert" in mtype:
         return {"weight_type": "qint8", "per_channel": False, "reduce_range": True}
-    if "modernbert" in mtype or "electra" in mtype or hidden >= 1024:
+    if "modernbert" in mtype or "electra" in mtype or "large" in mtype or hidden >= 1024:
         return {"weight_type": "qint8", "per_channel": True, "reduce_range": True}
     return {"weight_type": "quint8", "per_channel": True, "reduce_range": False}
 
 
-def build_label_remap(teacher_cfg: dict[str, Any], student_label2id: dict[str, int]) -> list[int]:
+def build_label_remap(
+    teacher_cfg: dict[str, Any],
+    student_label2id: dict[str, int],
+    n_out: int | None = None,
+) -> list[int]:
     """Map teacher label indices onto student's canonical tag order (`-1` if absent)."""
     t_id2l = teacher_cfg["id2label"]
-    n_t = len(t_id2l)
+    n_t = min(len(t_id2l), n_out) if n_out is not None else len(t_id2l)
     return [student_label2id.get(t_id2l[str(i)], -1) for i in range(n_t)]
 
 
@@ -513,13 +518,29 @@ def collate_fn(pad_id: int, teacher_pad_ids: list[tuple[int, int]] | None = None
 
 
 def load_scianek(repo_or_dir: str) -> tuple[GecTagger, Tokenizer, dict[str, Any]]:
+    """Load a `scianek/gec-*` or `gotutiyan/gector-*-5k` checkpoint (local dir or HF repo)."""
     path = Path(repo_or_dir)
-    snap = path if path.is_dir() else Path(snapshot_download(repo_or_dir))
+    snap = (
+        path
+        if path.is_dir()
+        else Path(snapshot_download(repo_or_dir, ignore_patterns=["pytorch_model.bin"]))
+    )
     cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
-    ec_d = cfg["encoder_config"]
-    enc_cfg = AutoConfig.for_model(ec_d["model_type"], **{k: v for k, v in ec_d.items() if k != "model_type"})
+    if "encoder_config" in cfg:
+        ec_d = cfg["encoder_config"]
+        enc_cfg = AutoConfig.for_model(
+            ec_d["model_type"], **{k: v for k, v in ec_d.items() if k != "model_type"}
+        )
+    elif "model_id" in cfg:
+        enc_cfg = AutoConfig.from_pretrained(cfg["model_id"])
+    else:
+        raise ValueError(f"Unsupported GEC tagger config in {repo_or_dir}: expected 'encoder_config' or 'model_id'")
     sd = load_file(str(snap / "model.safetensors"))
-    for emb_key in ("bert.embeddings.word_embeddings.weight", "bert.embeddings.tok_embeddings.weight"):
+    for emb_key in (
+        "bert.embeddings.word_embeddings.weight",
+        "bert.embeddings.tok_embeddings.weight",
+        "bert.word_embedding.weight",
+    ):
         if emb_key in sd:
             enc_cfg.vocab_size = sd[emb_key].shape[0]
             break
@@ -531,6 +552,7 @@ def load_scianek(repo_or_dir: str) -> tuple[GecTagger, Tokenizer, dict[str, Any]
     model.load_state_dict(sd, strict=False)
     tok = Tokenizer.from_file(str(snap / "tokenizer.json"))
     tok.no_padding()
+    tok.no_truncation()
     return model, tok, cfg
 
 
@@ -686,6 +708,89 @@ def align_teacher_probs_by_word(
 
 
 @torch.no_grad()
+def _single_teacher_aligned_probs(
+    t_model: GecTagger,
+    remap_idx: torch.Tensor,
+    same_tok: bool,
+    ids: torch.Tensor,
+    mask: torch.Tensor,
+    s_word_idx: torch.Tensor,
+    t_ids: torch.Tensor | None,
+    t_mask: torch.Tensor | None,
+    t_word_idx: torch.Tensor | None,
+    device: torch.device,
+    n_labels: int,
+    temp: float,
+    amp_dtype: torch.dtype | None,
+    *,
+    min_mapped_mass: float = 0.5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Run one teacher on a batch, align to student word starts, and filter non-finite / OOV tokens.
+
+    Returns `(probs [B,T_s,C], d_probs [B,T_s,2], valid [B,T_s,1], nonfinite_n, oov_abstain_n)`.
+    When a teacher uses a partially overlapping vocabulary (e.g. `gotutiyan` 3,802/5,001 -> `scianek`),
+    tokens with `< min_mapped_mass` inside the student vocabulary abstain cleanly instead of inflating
+    `$KEEP` or residual tail mass; covered tokens are renormalized to sum to 1.0.
+    """
+    b, t_s = ids.shape
+    s_word_valid = (s_word_idx >= 0).unsqueeze(-1).float()
+    d_remap = torch.tensor([0, 1], dtype=torch.long, device=device)
+
+    if same_tok:
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            t_logits, t_d_logits = t_model(ids, mask)
+        t_probs = F.softmax(t_logits.float() / temp, dim=-1)
+        t_d_probs = F.softmax(t_d_logits.float() / temp, dim=-1)
+        fin = torch.isfinite(t_probs).all(dim=-1, keepdim=True) & torch.isfinite(t_d_probs).all(
+            dim=-1, keepdim=True
+        )
+        nonfin_n = int(((~fin) & (s_word_valid > 0.5)).sum().item())
+        t_probs = torch.nan_to_num(t_probs, nan=0.0, posinf=0.0, neginf=0.0)
+        t_d_probs = torch.nan_to_num(t_d_probs, nan=0.0, posinf=0.0, neginf=0.0)
+        base_cov = s_word_valid * fin.float()
+        t_probs = t_probs * base_cov
+        t_d_probs = t_d_probs * base_cov
+        aligned = torch.zeros((b, t_s, n_labels), device=device, dtype=torch.float32)
+        valid_lbl = remap_idx >= 0
+        if bool(valid_lbl.all()):
+            aligned.index_add_(2, remap_idx, t_probs)
+        else:
+            src_idx = torch.nonzero(valid_lbl, as_tuple=False).squeeze(-1)
+            dst_idx = remap_idx[src_idx]
+            aligned.index_add_(2, dst_idx, t_probs.index_select(2, src_idx))
+        d_aligned = t_d_probs
+    else:
+        assert t_ids is not None and t_mask is not None and t_word_idx is not None
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            t_logits, t_d_logits = t_model(t_ids, t_mask)
+        t_probs = F.softmax(t_logits.float() / temp, dim=-1)
+        t_d_probs = F.softmax(t_d_logits.float() / temp, dim=-1)
+        fin = torch.isfinite(t_probs).all(dim=-1, keepdim=True) & torch.isfinite(t_d_probs).all(
+            dim=-1, keepdim=True
+        )
+        t_wvalid = (t_word_idx >= 0).unsqueeze(-1)
+        nonfin_n = int(((~fin) & t_wvalid).sum().item())
+        t_probs = torch.nan_to_num(t_probs, nan=0.0, posinf=0.0, neginf=0.0) * fin.float()
+        t_d_probs = torch.nan_to_num(t_d_probs, nan=0.0, posinf=0.0, neginf=0.0) * fin.float()
+        aligned, covered = align_teacher_probs_by_word(
+            t_probs, t_word_idx, s_word_idx, remap_idx, n_labels
+        )
+        d_aligned, _ = align_teacher_probs_by_word(t_d_probs, t_word_idx, s_word_idx, d_remap, 2)
+        fin_s, _ = align_teacher_probs_by_word(
+            fin.float(), t_word_idx, s_word_idx, torch.tensor([0], dtype=torch.long, device=device), 1
+        )
+        base_cov = covered * (fin_s > 0.5).float()
+
+    mapped_mass = aligned.sum(dim=-1, keepdim=True)
+    ok_mass = mapped_mass >= min_mapped_mass
+    oov_n = int(((base_cov > 0.5) & (~ok_mass)).sum().item())
+    tok_cov = base_cov * ok_mass.float()
+    aligned = (aligned / mapped_mass.clamp_min(1e-6)) * tok_cov
+    d_aligned = d_aligned * tok_cov
+    return aligned, d_aligned, tok_cov, nonfin_n, oov_n
+
+
+@torch.no_grad()
 def teacher_soft_probs(
     teachers: list[tuple[int, GecTagger, torch.Tensor, float, bool]],
     batch: dict[str, torch.Tensor],
@@ -707,65 +812,31 @@ def teacher_soft_probs(
     acc = torch.zeros((b, t_s, n_labels), device=device, dtype=torch.float32)
     d_acc = torch.zeros((b, t_s, 2), device=device, dtype=torch.float32)
     w_acc = torch.zeros((b, t_s, 1), device=device, dtype=torch.float32)
-    s_word_valid = (s_word_idx >= 0).unsqueeze(-1).float()
-    d_remap = torch.tensor([0, 1], dtype=torch.long, device=device)
 
     for t_idx, t_model, remap_idx, weight, same_tok in teachers:
-        if same_tok:
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                t_logits, t_d_logits = t_model(ids, mask)
-            t_probs = F.softmax(t_logits.float() / temp, dim=-1)
-            t_d_probs = F.softmax(t_d_logits.float() / temp, dim=-1)
-            fin = torch.isfinite(t_probs).all(dim=-1, keepdim=True) & torch.isfinite(t_d_probs).all(
-                dim=-1, keepdim=True
-            )
-            if nonfinite_counts is not None:
-                bad_n = int(((~fin) & (s_word_valid > 0.5)).sum().item())
-                nonfinite_counts[t_idx] = nonfinite_counts.get(t_idx, 0) + bad_n
-            t_probs = torch.nan_to_num(t_probs, nan=0.0, posinf=0.0, neginf=0.0)
-            t_d_probs = torch.nan_to_num(t_d_probs, nan=0.0, posinf=0.0, neginf=0.0)
-            tok_w = s_word_valid * fin.float()
-            t_probs = t_probs * tok_w
-            t_d_probs = t_d_probs * tok_w
-            valid_mask = remap_idx >= 0
-            if bool(valid_mask.all()):
-                acc.index_add_(2, remap_idx, t_probs * weight)
-            else:
-                src_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
-                dst_idx = remap_idx[src_idx]
-                acc.index_add_(2, dst_idx, t_probs.index_select(2, src_idx) * weight)
-            d_acc.add_(t_d_probs * weight)
-            w_acc.add_(tok_w * weight)
-        else:
-            t_ids = batch[f"t{t_idx}_ids"].to(device)
-            t_mask = batch[f"t{t_idx}_mask"].to(device)
-            t_word_idx = batch[f"t{t_idx}_word_idx"].to(device)
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                t_logits, t_d_logits = t_model(t_ids, t_mask)
-            t_probs = F.softmax(t_logits.float() / temp, dim=-1)
-            t_d_probs = F.softmax(t_d_logits.float() / temp, dim=-1)
-            fin = torch.isfinite(t_probs).all(dim=-1, keepdim=True) & torch.isfinite(t_d_probs).all(
-                dim=-1, keepdim=True
-            )
-            if nonfinite_counts is not None:
-                t_wvalid = (t_word_idx >= 0).unsqueeze(-1)
-                bad_n = int(((~fin) & t_wvalid).sum().item())
-                nonfinite_counts[t_idx] = nonfinite_counts.get(t_idx, 0) + bad_n
-            t_probs = torch.nan_to_num(t_probs, nan=0.0, posinf=0.0, neginf=0.0) * fin.float()
-            t_d_probs = torch.nan_to_num(t_d_probs, nan=0.0, posinf=0.0, neginf=0.0) * fin.float()
-            aligned, covered = align_teacher_probs_by_word(
-                t_probs, t_word_idx, s_word_idx, remap_idx, n_labels
-            )
-            d_aligned, _ = align_teacher_probs_by_word(
-                t_d_probs, t_word_idx, s_word_idx, d_remap, 2
-            )
-            fin_s, _ = align_teacher_probs_by_word(
-                fin.float(), t_word_idx, s_word_idx, torch.tensor([0], dtype=torch.long, device=device), 1
-            )
-            tok_cov = covered * (fin_s > 0.5).float()
-            acc.add_(aligned * tok_cov * weight)
-            d_acc.add_(d_aligned * tok_cov * weight)
-            w_acc.add_(tok_cov * weight)
+        t_ids = None if same_tok else batch[f"t{t_idx}_ids"].to(device)
+        t_mask = None if same_tok else batch[f"t{t_idx}_mask"].to(device)
+        t_word_idx = None if same_tok else batch[f"t{t_idx}_word_idx"].to(device)
+        aligned, d_aligned, tok_cov, nonfin_n, _ = _single_teacher_aligned_probs(
+            t_model,
+            remap_idx,
+            same_tok,
+            ids,
+            mask,
+            s_word_idx,
+            t_ids,
+            t_mask,
+            t_word_idx,
+            device,
+            n_labels,
+            temp,
+            amp_dtype,
+        )
+        if nonfinite_counts is not None:
+            nonfinite_counts[t_idx] = nonfinite_counts.get(t_idx, 0) + nonfin_n
+        acc.add_(aligned * weight)
+        d_acc.add_(d_aligned * weight)
+        w_acc.add_(tok_cov * weight)
 
     denom = w_acc.clamp_min(1e-6)
     return acc / denom, d_acc / denom, (w_acc > 0).float()
@@ -924,6 +995,235 @@ def build_offline_kd_cache(
     return cached
 
 
+@torch.no_grad()
+def build_offline_kd_cache_sequential(
+    teacher_specs: list[tuple[str, float]],
+    examples: list[tuple[list[str], list[tuple[int, int, str]]]],
+    ds: M2TagDataset,
+    student_tok: Tokenizer,
+    label2id: dict[str, int],
+    pad_id: int,
+    batch_size: int,
+    device: torch.device,
+    n_labels: int,
+    keep_id: int,
+    temp: float,
+    topk: int,
+    amp_dtype: torch.dtype | None,
+    cache_path: Path,
+    *,
+    teacher_max_len: int | None = None,
+    log_every: int = 50,
+) -> list[dict[str, torch.Tensor]]:
+    """Build an offline ensemble KD cache one teacher at a time (peak VRAM = 1 teacher).
+
+    Each teacher runs once in order and merges its top-`M` (`M = max(2*k, 128)`) weighted,
+    OOV-safe remapped probabilities into a compact CPU sparse accumulator before being unloaded.
+    Supports arbitrarily large ensembles (e.g. 5–7 Large FP32 teachers) in ~2.5 GiB VRAM.
+    """
+    k = min(topk, n_labels)
+    m = min(n_labels, max(2 * k, 128))
+    n_ex = len(ds)
+    max_s_len = max((len(it["ids"]) for it in ds.items), default=1)
+    t_max_len = teacher_max_len if teacher_max_len is not None else max_s_len
+
+    acc_idx: list[torch.Tensor | None] = [None] * n_ex
+    acc_val: list[torch.Tensor | None] = [None] * n_ex
+    d_acc: list[torch.Tensor] = [torch.zeros((len(it["ids"]), 2), dtype=torch.float32) for it in ds.items]
+    w_acc: list[torch.Tensor] = [torch.zeros((len(it["ids"]),), dtype=torch.float32) for it in ds.items]
+    merge_buf = torch.zeros((max_s_len, n_labels), dtype=torch.float32)
+
+    nonfinite_counts: dict[int, int] = {}
+    oov_counts: dict[int, int] = {}
+
+    for t_i, (t_repo, weight) in enumerate(teacher_specs):
+        t_model, t_tok, t_cfg = load_scianek(t_repo)
+        t_model.eval().to(device)
+        for p in t_model.parameters():
+            p.requires_grad_(False)
+        n_t_out = t_model.label_proj_layer.out_features
+        remap_list = build_label_remap(t_cfg, label2id, n_out=n_t_out)
+        overlap = sum(1 for x in remap_list if x >= 0)
+        remap = torch.tensor(remap_list, dtype=torch.long, device=device)
+        same_tok = tokenizers_match(student_tok, t_tok)
+        t_pad_id = get_pad_id(t_tok)
+        mode_str = "same-tokenizer fast path" if same_tok else "cross-tokenizer word-aligned"
+        print(
+            f"[cache teacher {t_i + 1}/{len(teacher_specs)}] {t_repo} "
+            f"(weight={weight}, overlap={overlap}/{n_t_out}, {mode_str}, "
+            f"fp32={amp_dtype is None}, bs={batch_size})",
+            flush=True,
+        )
+
+        def _make_collate(
+            cur_tok: Tokenizer, cur_pad: int, is_same: bool
+        ) -> Any:
+            def _col(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+                max_l = max(len(x["ids"]) for x in batch)
+                ex_idx, ids, mask, widx = [], [], [], []
+                for x in batch:
+                    pad = max_l - len(x["ids"])
+                    ex_idx.append(x["ex_idx"])
+                    ids.append(x["ids"] + [pad_id] * pad)
+                    mask.append(x["mask"] + [0] * pad)
+                    widx.append(x["word_idx"] + [-1] * pad)
+                out: dict[str, torch.Tensor] = {
+                    "ex_idx": torch.tensor(ex_idx, dtype=torch.long),
+                    "input_ids": torch.tensor(ids, dtype=torch.long),
+                    "attention_mask": torch.tensor(mask, dtype=torch.long),
+                    "word_idx": torch.tensor(widx, dtype=torch.long),
+                }
+                if not is_same:
+                    t_ids_l, t_mask_l, t_widx_l = [], [], []
+                    for x in batch:
+                        words = ["$START", *examples[x["ex_idx"]][0]]
+                        t_enc = cur_tok.encode(words, is_pretokenized=True)
+                        t_ids_l.append(t_enc.ids[:t_max_len])
+                        t_mask_l.append(t_enc.attention_mask[:t_max_len])
+                        t_widx_l.append(first_subword_word_indices(t_enc.word_ids[:t_max_len], len(words)))
+                    t_max_b = max(len(v) for v in t_ids_l)
+                    for i_b in range(len(t_ids_l)):
+                        p_b = t_max_b - len(t_ids_l[i_b])
+                        t_ids_l[i_b] = t_ids_l[i_b] + [cur_pad] * p_b
+                        t_mask_l[i_b] = t_mask_l[i_b] + [0] * p_b
+                        t_widx_l[i_b] = t_widx_l[i_b] + [-1] * p_b
+                    out["t_ids"] = torch.tensor(t_ids_l, dtype=torch.long)
+                    out["t_mask"] = torch.tensor(t_mask_l, dtype=torch.long)
+                    out["t_word_idx"] = torch.tensor(t_widx_l, dtype=torch.long)
+                return out
+
+            return _col
+
+        loader = DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=False,
+            collate_fn=_make_collate(t_tok, t_pad_id, same_tok),
+        )
+        total_batches = len(loader)
+        t0 = time.perf_counter()
+        t_nonfin = 0
+        t_oov = 0
+        for step, batch in enumerate(loader, start=1):
+            ids = batch["input_ids"].to(device)
+            mask = batch["attention_mask"].to(device)
+            s_widx = batch["word_idx"].to(device)
+            t_ids = None if same_tok else batch["t_ids"].to(device)
+            t_mask = None if same_tok else batch["t_mask"].to(device)
+            t_widx = None if same_tok else batch["t_word_idx"].to(device)
+
+            aligned, d_aligned, tok_cov, nf_n, oov_n = _single_teacher_aligned_probs(
+                t_model,
+                remap,
+                same_tok,
+                ids,
+                mask,
+                s_widx,
+                t_ids,
+                t_mask,
+                t_widx,
+                device,
+                n_labels,
+                temp,
+                amp_dtype,
+            )
+            t_nonfin += nf_n
+            t_oov += oov_n
+            tk_vals, tk_idx = torch.topk(aligned, k=m, dim=-1)
+            tk_vals_cpu = (tk_vals * weight).cpu()
+            tk_idx_cpu = tk_idx.to(dtype=torch.int16).cpu()
+            d_cpu = (d_aligned * weight).cpu()
+            w_cpu = (tok_cov[..., 0] * weight).cpu()
+
+            b = ids.shape[0]
+            for i in range(b):
+                ex_i = int(batch["ex_idx"][i].item())
+                ln = len(ds.items[ex_i]["ids"])
+                d_acc[ex_i].add_(d_cpu[i, :ln])
+                w_acc[ex_i].add_(w_cpu[i, :ln])
+                cur_i = tk_idx_cpu[i, :ln]
+                cur_v = tk_vals_cpu[i, :ln]
+                prev_i = acc_idx[ex_i]
+                prev_v = acc_val[ex_i]
+                if prev_i is None or prev_v is None:
+                    acc_idx[ex_i] = cur_i.clone()
+                    acc_val[ex_i] = cur_v.to(dtype=torch.float16).clone()
+                else:
+                    buf = merge_buf[:ln]
+                    buf.zero_()
+                    buf.scatter_add_(1, prev_i.long(), prev_v.float())
+                    buf.scatter_add_(1, cur_i.long(), cur_v)
+                    mv, mi = torch.topk(buf, k=m, dim=-1)
+                    acc_idx[ex_i] = mi.to(dtype=torch.int16)
+                    acc_val[ex_i] = mv.to(dtype=torch.float16)
+
+            if log_every > 0 and (step % log_every == 0 or step == total_batches):
+                elapsed = time.perf_counter() - t0
+                rate = step / max(1e-6, elapsed)
+                eta = (total_batches - step) / max(1e-6, rate)
+                pct = 100.0 * step / max(1, total_batches)
+                print(
+                    f"  [cache t{t_i + 1}/{len(teacher_specs)}] {step}/{total_batches} ({pct:.1f}%) | "
+                    f"{rate:.2f} it/s | elapsed {_fmt_eta(elapsed)} | "
+                    f"eta {_fmt_eta(eta)}{_vram_suffix(device)}",
+                    flush=True,
+                )
+
+        nonfinite_counts[t_i] = t_nonfin
+        oov_counts[t_i] = t_oov
+        print(
+            f"  finished teacher {t_i + 1}/{len(teacher_specs)} ({t_repo}): "
+            f"nonfinite={t_nonfin}, oov_abstained={t_oov}",
+            flush=True,
+        )
+        del t_model, remap
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    cached: list[dict[str, torch.Tensor]] = []
+    for ex_i in range(n_ex):
+        w = w_acc[ex_i]
+        valid = (w > 0).to(dtype=torch.uint8)
+        denom = w.clamp_min(1e-6).unsqueeze(-1)
+        ai = acc_idx[ex_i]
+        av = acc_val[ex_i]
+        assert ai is not None and av is not None
+        tk_i = ai[:, :k].contiguous()
+        tk_v = (av[:, :k].float() / denom).to(dtype=torch.float16).contiguous()
+        dp = (d_acc[ex_i] / denom).to(dtype=torch.float16).contiguous()
+        cached.append(
+            {
+                "topk_idx": tk_i,
+                "topk_probs": tk_v,
+                "d_probs": dp,
+                "valid": valid,
+            }
+        )
+
+    bad_tokens, mean_mass = sanitize_kd_cache_items(cached)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "n_labels": n_labels,
+            "keep_id": keep_id,
+            "temp": temp,
+            "topk": k,
+            "items": cached,
+        },
+        cache_path,
+    )
+    per_nf = ", ".join(f"t{k_t}={v_t}" for k_t, v_t in sorted(nonfinite_counts.items()))
+    per_oov = ", ".join(f"t{k_t}={v_t}" for k_t, v_t in sorted(oov_counts.items()))
+    print(
+        f"saved sequential offline top-{k} KD cache ({len(cached)} examples, "
+        f"mean_topk_mass={mean_mass:.3f}, nonfinite_tokens={bad_tokens}, "
+        f"per_teacher_nonfinite=[{per_nf}], per_teacher_oov=[{per_oov}]) -> {cache_path}",
+        flush=True,
+    )
+    return cached
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage-2 GPU fine-tuning for scianek/gec-* taggers.")
     parser.add_argument("--base-model", default="scianek/gec-roberta-base")
@@ -1051,6 +1351,13 @@ def main() -> None:
     cross_toks: list[tuple[int, Tokenizer]] = []
     cross_pads: list[tuple[int, int]] = []
 
+    build_seq_cache = (
+        cache_path is not None
+        and not cache_path.exists()
+        and bool(args.teacher_model)
+        and args.distill_alpha > 0.0
+    )
+
     if cache_path is not None and cache_path.exists() and args.distill_alpha > 0.0:
         blob = torch.load(cache_path, map_location="cpu", weights_only=True)
         if int(blob["n_labels"]) != n_labels or int(blob["keep_id"]) != keep_id:
@@ -1065,13 +1372,17 @@ def main() -> None:
             f"from {cache_path}",
             flush=True,
         )
-    elif args.teacher_model and args.distill_alpha > 0.0:
+    elif args.teacher_model and args.distill_alpha > 0.0 and not build_seq_cache:
         for i, t_repo in enumerate(args.teacher_model):
             t_model, t_tok, t_cfg = load_scianek(t_repo)
             t_model.eval().to(device)
             for p in t_model.parameters():
                 p.requires_grad_(False)
-            remap = torch.tensor(build_label_remap(t_cfg, label2id), dtype=torch.long, device=device)
+            remap = torch.tensor(
+                build_label_remap(t_cfg, label2id, n_out=t_model.label_proj_layer.out_features),
+                dtype=torch.long,
+                device=device,
+            )
             w = args.teacher_weight[i] if i < len(args.teacher_weight) else 1.0
             same_tok = tokenizers_match(tok, t_tok)
             teachers.append((i, t_model, remap, w, same_tok))
@@ -1100,16 +1411,21 @@ def main() -> None:
 
     if cached_items is not None:
         ds.attach_kd_cache(cached_items)
-    elif cache_path is not None and teachers:
+    elif build_seq_cache:
+        assert cache_path is not None
         cache_amp = None if args.cache_fp32 else amp_dtype
         cache_bs = args.cache_batch_size if args.cache_batch_size > 0 else args.batch_size
-        if args.cache_fp32:
-            print(f"building offline KD cache in exact float32 (--cache-fp32, batch_size={cache_bs})", flush=True)
-        cached_items = build_offline_kd_cache(
-            teachers,
+        teacher_specs = [
+            (t_repo, args.teacher_weight[i] if i < len(args.teacher_weight) else 1.0)
+            for i, t_repo in enumerate(args.teacher_model)
+        ]
+        cached_items = build_offline_kd_cache_sequential(
+            teacher_specs,
+            examples,
             ds,
+            tok,
+            label2id,
             pad_id,
-            cross_pads,
             cache_bs,
             device,
             n_labels,
@@ -1118,17 +1434,11 @@ def main() -> None:
             args.teacher_topk,
             cache_amp,
             cache_path,
+            teacher_max_len=args.teacher_max_len,
             log_every=args.log_every,
         )
         ds.attach_kd_cache(cached_items)
-        ds.strip_teacher_inputs()
-        cross_pads = []
-        del teachers
-        teachers = []
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
         use_cached_kd = True
-        print("unloaded online teachers after building offline KD cache", flush=True)
 
     model.to(device)
 
