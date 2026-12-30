@@ -693,6 +693,7 @@ def teacher_soft_probs(
     n_labels: int,
     temp: float,
     amp_dtype: torch.dtype | None,
+    nonfinite_counts: dict[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute weighted, label-remapped teacher label + detect probabilities.
 
@@ -718,6 +719,9 @@ def teacher_soft_probs(
             fin = torch.isfinite(t_probs).all(dim=-1, keepdim=True) & torch.isfinite(t_d_probs).all(
                 dim=-1, keepdim=True
             )
+            if nonfinite_counts is not None:
+                bad_n = int(((~fin) & (s_word_valid > 0.5)).sum().item())
+                nonfinite_counts[t_idx] = nonfinite_counts.get(t_idx, 0) + bad_n
             t_probs = torch.nan_to_num(t_probs, nan=0.0, posinf=0.0, neginf=0.0)
             t_d_probs = torch.nan_to_num(t_d_probs, nan=0.0, posinf=0.0, neginf=0.0)
             tok_w = s_word_valid * fin.float()
@@ -743,6 +747,10 @@ def teacher_soft_probs(
             fin = torch.isfinite(t_probs).all(dim=-1, keepdim=True) & torch.isfinite(t_d_probs).all(
                 dim=-1, keepdim=True
             )
+            if nonfinite_counts is not None:
+                t_wvalid = (t_word_idx >= 0).unsqueeze(-1)
+                bad_n = int(((~fin) & t_wvalid).sum().item())
+                nonfinite_counts[t_idx] = nonfinite_counts.get(t_idx, 0) + bad_n
             t_probs = torch.nan_to_num(t_probs, nan=0.0, posinf=0.0, neginf=0.0) * fin.float()
             t_d_probs = torch.nan_to_num(t_d_probs, nan=0.0, posinf=0.0, neginf=0.0) * fin.float()
             aligned, covered = align_teacher_probs_by_word(
@@ -865,8 +873,11 @@ def build_offline_kd_cache(
     total_batches = len(loader)
     t0 = time.perf_counter()
     cached: list[dict[str, torch.Tensor]] = []
+    nonfinite_counts: dict[int, int] = {t[0]: 0 for t in teachers}
     for step, batch in enumerate(loader, start=1):
-        probs, d_probs, valid = teacher_soft_probs(teachers, batch, device, n_labels, temp, amp_dtype)
+        probs, d_probs, valid = teacher_soft_probs(
+            teachers, batch, device, n_labels, temp, amp_dtype, nonfinite_counts=nonfinite_counts
+        )
         tk_vals, tk_idx = torch.topk(probs, k=k, dim=-1)
         b = probs.shape[0]
         for i in range(b):
@@ -903,9 +914,11 @@ def build_offline_kd_cache(
         },
         cache_path,
     )
+    per_t = ", ".join(f"t{k_t}={v_t}" for k_t, v_t in sorted(nonfinite_counts.items()))
     print(
         f"saved offline top-{k} KD cache ({len(cached)} examples, "
-        f"mean_topk_mass={mean_mass:.3f}, nonfinite_tokens={bad_tokens}) -> {cache_path}",
+        f"mean_topk_mass={mean_mass:.3f}, nonfinite_tokens={bad_tokens}, "
+        f"per_teacher_nonfinite=[{per_t}]) -> {cache_path}",
         flush=True,
     )
     return cached
@@ -927,6 +940,7 @@ def main() -> None:
     parser.add_argument("--teacher-max-len", type=int, help="Max subword length for cross-tokenizer teachers (defaults to --max-len)")
     parser.add_argument("--teacher-logits-cache", type=Path, help="Offline top-K sparse KD cache path (loads if present, builds+frees VRAM if absent)")
     parser.add_argument("--teacher-topk", type=int, default=32, help="Top-K labels kept in offline KD cache")
+    parser.add_argument("--cache-fp32", action="store_true", help="Run offline KD cache teacher forwards in exact float32 (avoids bf16 NaN overflows)")
     parser.add_argument("--kd-mode", choices=("kl", "dkd"), default="kl", help="Distillation objective (DKD decouples target vs non-target)")
     parser.add_argument("--kd-tail-mode", choices=("uniform", "renorm"), default="uniform", help="Tail handling when densifying sparse top-K KD cache for DKD")
     parser.add_argument("--dkd-alpha", type=float, default=1.0, help="TCKD weight for --kd-mode dkd")
@@ -1084,6 +1098,9 @@ def main() -> None:
     if cached_items is not None:
         ds.attach_kd_cache(cached_items)
     elif cache_path is not None and teachers:
+        cache_amp = None if args.cache_fp32 else amp_dtype
+        if args.cache_fp32:
+            print("building offline KD cache in exact float32 (--cache-fp32)", flush=True)
         cached_items = build_offline_kd_cache(
             teachers,
             ds,
@@ -1095,7 +1112,7 @@ def main() -> None:
             keep_id,
             args.distill_temp,
             args.teacher_topk,
-            amp_dtype,
+            cache_amp,
             cache_path,
             log_every=args.log_every,
         )
