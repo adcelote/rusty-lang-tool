@@ -116,6 +116,40 @@ def load_clean_examples(jsonl_path: Path) -> list[tuple[list[str], list[tuple[in
     return out
 
 
+def subsample_error_free(
+    examples: list[tuple[list[str], list[tuple[int, int, str]]]],
+    max_error_free_frac: float,
+    seed: int = 42,
+) -> tuple[list[tuple[list[str], list[tuple[int, int, str]]]], int, int]:
+    """Subsample error-free sentences so they represent at most `max_error_free_frac` of examples.
+
+    Matches `scianek`'s training balance (e.g. `0.1`–`0.25`) instead of letting clean sentences
+    dominate gradient updates. Preserves deterministic ordering for offline KD caches.
+    """
+    errorful = [ex for ex in examples if ex[1]]
+    clean = [ex for ex in examples if not ex[1]]
+    if max_error_free_frac >= 1.0 or not clean or not errorful:
+        return examples, len(errorful), len(clean)
+    if max_error_free_frac <= 0.0:
+        return errorful, len(errorful), 0
+    max_clean = int(len(errorful) * max_error_free_frac / (1.0 - max_error_free_frac))
+    if len(clean) <= max_clean:
+        return examples, len(errorful), len(clean)
+    rng = random.Random(seed)
+    kept_idx = set(rng.sample(range(len(clean)), max_clean))
+    out: list[tuple[list[str], list[tuple[int, int, str]]]] = []
+    clean_ptr = 0
+    for ex in examples:
+        if ex[1]:
+            out.append(ex)
+        elif clean_ptr in kept_idx:
+            out.append(ex)
+            clean_ptr += 1
+        else:
+            clean_ptr += 1
+    return out, len(errorful), len(kept_idx)
+
+
 def parse_verb_reverse_dict(path: Path | None) -> dict[tuple[str, str], str]:
     """Build `(from_word, to_word) -> "$TRANSFORM_VERB_{tags}"` from `verb-form-vocab.txt`."""
     rev: dict[tuple[str, str], str] = {}
@@ -329,44 +363,58 @@ class M2TagDataset(Dataset[dict[str, Any]]):
         verb_rev: dict[tuple[str, str], str] | None = None,
         teacher_tokenizers: list[tuple[int, Tokenizer]] | None = None,
         teacher_max_len: int | None = None,
+        kd_only_flags: list[bool] | None = None,
     ) -> None:
         self.items: list[dict[str, Any]] = []
         self.mapped_edits = 0
         self.masked_tokens = 0
         self.keep_tokens = 0
+        self.kd_only_examples = 0
         keep_id = label2id["$KEEP"]
         t_max_len = teacher_max_len if teacher_max_len is not None else max_len
         t_toks = teacher_tokenizers or []
         for ex_idx, (src_tokens, edits) in enumerate(examples):
+            is_kd_only = bool(kd_only_flags[ex_idx]) if kd_only_flags is not None else False
             words = ["$START", *src_tokens]
-            tags, d_tags = edits_to_word_tags(src_tokens, edits, label2id, verb_rev)
             enc = tokenizer.encode(words, is_pretokenized=True)
             ids = enc.ids[:max_len]
             mask = enc.attention_mask[:max_len]
-            wids = first_subword_word_indices(enc.word_ids[:max_len], len(tags))
+            wids = first_subword_word_indices(enc.word_ids[:max_len], len(words))
             lab_ids: list[int] = []
             det_ids: list[int] = []
-            for wi in wids:
-                if wi < 0 or tags[wi] is None or d_tags[wi] < 0:
-                    if wi >= 0 and tags[wi] is None:
-                        self.masked_tokens += 1
+            kd_mask: list[int] = []
+            if is_kd_only:
+                self.kd_only_examples += 1
+                for wi in wids:
                     lab_ids.append(-100)
                     det_ids.append(-100)
-                else:
-                    tag_str = tags[wi]
-                    assert tag_str is not None
-                    if tag_str == "$KEEP":
-                        self.keep_tokens += 1
+                    kd_mask.append(1 if wi >= 0 else 0)
+            else:
+                tags, d_tags = edits_to_word_tags(src_tokens, edits, label2id, verb_rev)
+                for wi in wids:
+                    if wi < 0 or tags[wi] is None or d_tags[wi] < 0:
+                        if wi >= 0 and tags[wi] is None:
+                            self.masked_tokens += 1
+                        lab_ids.append(-100)
+                        det_ids.append(-100)
+                        kd_mask.append(0)
                     else:
-                        self.mapped_edits += 1
-                    lab_ids.append(label2id.get(tag_str, keep_id))
-                    det_ids.append(d_tags[wi])
+                        tag_str = tags[wi]
+                        assert tag_str is not None
+                        if tag_str == "$KEEP":
+                            self.keep_tokens += 1
+                        else:
+                            self.mapped_edits += 1
+                        lab_ids.append(label2id.get(tag_str, keep_id))
+                        det_ids.append(d_tags[wi])
+                        kd_mask.append(1)
             item: dict[str, Any] = {
                 "ex_idx": ex_idx,
                 "ids": ids,
                 "mask": mask,
                 "labels": lab_ids,
                 "d_labels": det_ids,
+                "kd_mask": kd_mask,
                 "word_idx": wids,
             }
             for t_idx, t_tok in t_toks:
@@ -406,7 +454,7 @@ def collate_fn(pad_id: int, teacher_pad_ids: list[tuple[int, int]] | None = None
 
     def _collate(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         max_l = max(len(x["ids"]) for x in batch)
-        ids, mask, labels, d_labels, word_idx, ex_idx = [], [], [], [], [], []
+        ids, mask, labels, d_labels, kd_mask, word_idx, ex_idx = [], [], [], [], [], [], []
         for x in batch:
             pad = max_l - len(x["ids"])
             ex_idx.append(x["ex_idx"])
@@ -414,6 +462,10 @@ def collate_fn(pad_id: int, teacher_pad_ids: list[tuple[int, int]] | None = None
             mask.append(x["mask"] + [0] * pad)
             labels.append(x["labels"] + [-100] * pad)
             d_labels.append(x["d_labels"] + [-100] * pad)
+            if "kd_mask" in x:
+                kd_mask.append(x["kd_mask"] + [0] * pad)
+            else:
+                kd_mask.append([1 if lbl != -100 else 0 for lbl in x["labels"]] + [0] * pad)
             word_idx.append(x["word_idx"] + [-1] * pad)
         out: dict[str, torch.Tensor] = {
             "ex_idx": torch.tensor(ex_idx, dtype=torch.long),
@@ -421,6 +473,7 @@ def collate_fn(pad_id: int, teacher_pad_ids: list[tuple[int, int]] | None = None
             "attention_mask": torch.tensor(mask, dtype=torch.long),
             "labels": torch.tensor(labels, dtype=torch.long),
             "d_labels": torch.tensor(d_labels, dtype=torch.long),
+            "kd_mask": torch.tensor(kd_mask, dtype=torch.float32),
             "word_idx": torch.tensor(word_idx, dtype=torch.long),
         }
         if "kd_topk_idx" in batch[0]:
@@ -723,6 +776,10 @@ def validate_input_paths(args: argparse.Namespace) -> None:
         missing.append(("--dev-m2", args.dev_m2))
     if args.clean_jsonl is not None and args.clean_ratio > 0.0 and not args.clean_jsonl.is_file():
         missing.append(("--clean-jsonl", args.clean_jsonl))
+    for uj in getattr(args, "unlabeled_jsonl", []):
+        p = Path(uj)
+        if not p.is_file():
+            missing.append(("--unlabeled-jsonl", p))
     if args.verb_dict is not None and not args.verb_dict.is_file():
         missing.append(("--verb-dict", args.verb_dict))
     if not missing:
@@ -813,6 +870,9 @@ def main() -> None:
     parser.add_argument("--dev-m2", type=Path, help="Optional dev M2 file for per-epoch F0.5 early stopping")
     parser.add_argument("--clean-jsonl", type=Path, help="Optional clean prose JSONL (e.g. arxiv_clean.jsonl)")
     parser.add_argument("--clean-ratio", type=float, default=0.0, help="Fraction of clean prose mixed into train")
+    parser.add_argument("--max-error-free-frac", type=float, default=1.0, help="Cap fraction of error-free M2 sentences (e.g. 0.2 matches scianek balance; 1.0 keeps all)")
+    parser.add_argument("--unlabeled-jsonl", action="append", default=[], help="Repeatable plain-text JSONL (`{\"text\": ...}`) for pure ensemble KD (no gold labels)")
+    parser.add_argument("--max-unlabeled", type=int, default=0, help="Optional cap on total unlabeled KD-only examples (0 keeps all)")
     parser.add_argument("--verb-dict", type=Path, help="Optional verb-form-vocab.txt for $TRANSFORM_VERB_* tags")
     parser.add_argument("--teacher-model", action="append", default=[], help="Repeatable teacher HF repo/dir for KD")
     parser.add_argument("--teacher-weight", action="append", type=float, default=[], help="Weights matching --teacher-model")
@@ -853,6 +913,16 @@ def main() -> None:
     args = parser.parse_args()
 
     validate_input_paths(args)
+    if args.unlabeled_jsonl and args.kd_mode == "dkd":
+        raise SystemExit("ERROR: --unlabeled-jsonl requires --kd-mode kl (DKD needs gold target labels).")
+    if args.unlabeled_jsonl and args.distill_alpha <= 0.0:
+        raise SystemExit("ERROR: --unlabeled-jsonl requires --distill-alpha > 0 and teacher/cache.")
+    if args.unlabeled_jsonl and not args.teacher_model and not (
+        args.teacher_logits_cache is not None and args.teacher_logits_cache.exists()
+    ):
+        raise SystemExit(
+            "ERROR: --unlabeled-jsonl requires --teacher-model or an existing --teacher-logits-cache."
+        )
     probe_dir = args.out_dir if args.out_dir.exists() else Path.cwd()
     free_gib = shutil.disk_usage(probe_dir).free / (1024 ** 3)
     min_gib = 1.8 if args.export_onnx else 1.0
@@ -879,6 +949,17 @@ def main() -> None:
     examples = []
     for m2 in args.train_m2:
         examples.extend(parse_m2_examples(Path(m2)))
+    if args.max_error_free_frac < 1.0:
+        before_n = len(examples)
+        examples, n_err, n_clean = subsample_error_free(examples, args.max_error_free_frac, seed=args.seed)
+        print(
+            f"subsampled error-free M2 sentences (max_frac={args.max_error_free_frac:.2f}): "
+            f"{before_n} -> {len(examples)} (errorful={n_err}, error_free={n_clean})",
+            flush=True,
+        )
+    else:
+        n_err = sum(1 for ex in examples if ex[1])
+        print(f"loaded M2 train: {len(examples)} sentences (errorful={n_err}, error_free={len(examples) - n_err})", flush=True)
     if args.clean_jsonl and args.clean_ratio > 0.0:
         clean_pool = load_clean_examples(args.clean_jsonl)
         if clean_pool:
@@ -886,6 +967,17 @@ def main() -> None:
             mixed = [random.choice(clean_pool) for _ in range(target_n)]
             print(f"mixing {len(mixed)} clean sentences (ratio={args.clean_ratio:.2f}) from {args.clean_jsonl}", flush=True)
             examples.extend(mixed)
+    kd_only_flags = [False] * len(examples)
+    if args.unlabeled_jsonl:
+        unlab_pool: list[tuple[list[str], list[tuple[int, int, str]]]] = []
+        for uj in args.unlabeled_jsonl:
+            unlab_pool.extend(load_clean_examples(Path(uj)))
+        if args.max_unlabeled > 0 and len(unlab_pool) > args.max_unlabeled:
+            rng = random.Random(args.seed)
+            unlab_pool = rng.sample(unlab_pool, args.max_unlabeled)
+        print(f"appending {len(unlab_pool)} unlabeled KD-only sentences", flush=True)
+        examples.extend(unlab_pool)
+        kd_only_flags.extend([True] * len(unlab_pool))
     # Keep deterministic order before attaching/building offline KD cache; DataLoader shuffles.
     use_cached_kd = False
     cache_path = args.teacher_logits_cache
@@ -937,10 +1029,11 @@ def main() -> None:
         verb_rev=verb_rev,
         teacher_tokenizers=cross_toks,
         teacher_max_len=args.teacher_max_len,
+        kd_only_flags=kd_only_flags,
     )
     print(
         f"train M2 tags: mapped_edits={ds.mapped_edits} masked_unmappable={ds.masked_tokens} "
-        f"keep={ds.keep_tokens}",
+        f"keep={ds.keep_tokens} kd_only_sents={ds.kd_only_examples}",
         flush=True,
     )
     pad_id = get_pad_id(tok)
@@ -1038,6 +1131,7 @@ def main() -> None:
             mask = batch["attention_mask"].to(device)
             labels = batch["labels"].to(device)
             d_labels = batch["d_labels"].to(device)
+            kd_mask = batch["kd_mask"].to(device)
             optimizer.zero_grad(set_to_none=True)
             t_out: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None
             cached_sparse = False
@@ -1061,18 +1155,21 @@ def main() -> None:
                 t_out = teacher_soft_probs(teachers, batch, device, n_labels, args.distill_temp, amp_dtype)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 ll, ld = model(ids, mask)
-                loss_l = F.cross_entropy(
-                    ll.view(-1, n_labels),
-                    labels.view(-1),
-                    weight=class_weights,
-                    ignore_index=-100,
-                    label_smoothing=args.label_smoothing,
-                )
-                loss_d = F.cross_entropy(ld.view(-1, 2), d_labels.view(-1), ignore_index=-100)
-                loss = loss_l + args.d_loss_weight * loss_d
+                loss_hard: torch.Tensor | None = None
+                if bool((labels != -100).any()):
+                    loss_l = F.cross_entropy(
+                        ll.view(-1, n_labels),
+                        labels.view(-1),
+                        weight=class_weights,
+                        ignore_index=-100,
+                        label_smoothing=args.label_smoothing,
+                    )
+                    loss_d = F.cross_entropy(ld.view(-1, 2), d_labels.view(-1), ignore_index=-100)
+                    loss_hard = loss_l + args.d_loss_weight * loss_d
+                loss_kd_scaled: torch.Tensor | None = None
                 if t_out is not None:
                     t_probs, t_d_probs, t_valid = t_out
-                    valid = (labels != -100).unsqueeze(-1).float() * t_valid
+                    valid = kd_mask.unsqueeze(-1).float() * t_valid
                     if cached_sparse:
                         tok_w = topk_keep_weights(
                             batch["kd_topk_idx"],
@@ -1100,9 +1197,16 @@ def main() -> None:
                     if args.d_kd_weight > 0.0:
                         d_kd = d_head_kd_loss(ld, t_d_probs, args.distill_temp)
                         loss_kd = loss_kd + args.d_kd_weight * ((d_kd * w_valid).sum() / denom)
-                    loss = (1.0 - args.distill_alpha) * loss + (
-                        args.distill_alpha * (args.distill_temp ** 2) * loss_kd
-                    )
+                    loss_kd_scaled = (args.distill_temp ** 2) * loss_kd
+                if loss_hard is not None and loss_kd_scaled is not None:
+                    loss = (1.0 - args.distill_alpha) * loss_hard + args.distill_alpha * loss_kd_scaled
+                elif loss_kd_scaled is not None:
+                    loss = loss_kd_scaled
+                elif loss_hard is not None:
+                    loss = loss_hard
+                else:
+                    scheduler.step()
+                    continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
