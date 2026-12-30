@@ -76,7 +76,13 @@ def kl_loss_from_probs(
 ) -> torch.Tensor:
     """Per-token standard KL divergence `[B, T, 1]` from temperature-scaled teacher probs."""
     s_logp = F.log_softmax(student_logits.float() / temp, dim=-1)
-    return F.kl_div(s_logp, teacher_probs, reduction="none").sum(dim=-1, keepdim=True)
+    t_p = torch.nan_to_num(
+        teacher_probs.to(device=student_logits.device, dtype=torch.float32),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    ).clamp_min(0.0)
+    return F.kl_div(s_logp, t_p, reduction="none").sum(dim=-1, keepdim=True)
 
 
 def d_head_kd_loss(
@@ -86,7 +92,15 @@ def d_head_kd_loss(
 ) -> torch.Tensor:
     """Per-token KL distillation `[B, T, 1]` for the binary detection head (`logits_d`)."""
     s_logp = F.log_softmax(student_d_logits.float() / temp, dim=-1)
-    return F.kl_div(s_logp, teacher_d_probs, reduction="none").sum(dim=-1, keepdim=True)
+    t_d = torch.nan_to_num(
+        teacher_d_probs.to(device=student_d_logits.device, dtype=torch.float32),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    ).clamp_min(0.0)
+    t_sum = t_d.sum(dim=-1, keepdim=True)
+    t_d = torch.where(t_sum > 0.0, t_d / t_sum.clamp_min(1e-7), t_d)
+    return F.kl_div(s_logp, t_d, reduction="none").sum(dim=-1, keepdim=True).clamp_min(0.0)
 
 
 def topk_keep_weights(
@@ -102,7 +116,9 @@ def topk_keep_weights(
     if edit_weight == 1.0:
         return torch.ones((*topk_probs.shape[:2], 1), device=target_device, dtype=torch.float32)
     idx = topk_idx.to(device=target_device, dtype=torch.long)
-    vals = topk_probs.to(device=target_device, dtype=torch.float32)
+    vals = torch.nan_to_num(
+        topk_probs.to(device=target_device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0
+    )
     p_keep = torch.where(idx == keep_id, vals, torch.zeros_like(vals)).sum(dim=-1, keepdim=True)
     return torch.where(p_keep < keep_thresh, edit_weight, 1.0).float()
 
@@ -116,18 +132,23 @@ def sparse_kl_loss_from_topk(
 ) -> torch.Tensor:
     """Exact `(K + 1)`-bucket KL divergence `[B, T, 1]` over top-K classes plus one residual tail bucket.
 
-    Avoids allocating dense `[B, T, C]` teacher tensors and never dumps missing tail mass onto `$KEEP`.
+    Avoids allocating dense `[B, T, C]` teacher tensors, never dumps missing tail mass onto `$KEEP`,
+    and sanitizes non-finite teacher entries so `torch.where` cannot leak `NaN` gradients.
     """
     c = student_logits.shape[-1]
     device = student_logits.device
     s_logp = F.log_softmax(student_logits.float() / temp, dim=-1)
     idx = topk_idx.to(device=device, dtype=torch.long).clamp(0, c - 1)
-    p_t_tk = topk_probs.to(device=device, dtype=torch.float32).clamp_min(0.0)
+    p_t_tk = torch.nan_to_num(
+        topk_probs.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0
+    ).clamp_min(0.0)
+    mass = p_t_tk.sum(dim=-1, keepdim=True)
+    p_t_tk = torch.where(mass > 1.0, p_t_tk / mass.clamp_min(eps), p_t_tk)
 
     s_logp_tk = s_logp.gather(-1, idx)
     s_p_tk = s_logp_tk.exp()
 
-    p_t_tail = (1.0 - p_t_tk.sum(dim=-1, keepdim=True)).clamp_min(0.0)
+    p_t_tail = (1.0 - p_t_tk.sum(dim=-1, keepdim=True)).clamp(0.0, 1.0)
     p_s_tail = (1.0 - s_p_tk.sum(dim=-1, keepdim=True)).clamp_min(eps)
 
     kl_tk = torch.where(
