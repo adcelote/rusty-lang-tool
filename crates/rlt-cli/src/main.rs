@@ -58,12 +58,18 @@ enum Command {
         /// Ignored for `--matcher nlprule` (which bundles its own analysis).
         #[arg(long, value_enum, default_value_t = AnalysisEngine::Native)]
         engine: AnalysisEngine,
+        /// Enable the opt-in MIT scientific/academic glossary (ignores units & domain terms like `Eq`, `qubit`, `keV`).
+        #[arg(long)]
+        sci_glossary: bool,
     },
     /// Convert a LanguageTool grammar.xml into the runtime rkyv artifact.
     Convert {
         /// Path to LanguageTool's English `grammar.xml`.
         #[arg(long, default_value = rlt_convert::DEFAULT_GRAMMAR)]
         grammar: PathBuf,
+        /// Additional rule XML files (`style.xml`, variant `grammar.xml`/`style.xml`) to append.
+        #[arg(long = "extra")]
+        extra: Vec<PathBuf>,
         /// Output artifact path.
         #[arg(long, default_value = rlt_convert::DEFAULT_OUT)]
         out: PathBuf,
@@ -141,17 +147,13 @@ fn main() -> Result<()> {
             lang,
             matcher,
             engine,
-        } => run_check(&file, matcher, engine, resolve_lang(&lang)?),
-        Command::Convert { grammar, out } => {
-            let report = rlt_convert::convert(&grammar, &out)?;
-            tracing::info!(
-                rules_total = report.rules_total,
-                rules_opaque = report.rules_opaque,
-                covered = format!("{:.1}%", report.covered_fraction() * 100.0),
-                "conversion complete",
-            );
-            Ok(())
-        }
+            sci_glossary,
+        } => run_check(&file, matcher, engine, resolve_lang(&lang)?, sci_glossary),
+        Command::Convert {
+            grammar,
+            extra,
+            out,
+        } => run_convert(&grammar, &extra, &out),
         Command::BuildConfusion {
             confusion_sets,
             unigrams,
@@ -231,6 +233,19 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn run_convert(grammar: &std::path::Path, extra: &[PathBuf], out: &std::path::Path) -> Result<()> {
+    let mut paths: Vec<&std::path::Path> = vec![grammar];
+    paths.extend(extra.iter().map(PathBuf::as_path));
+    let report = rlt_convert::convert_many(&paths, out)?;
+    tracing::info!(
+        rules_total = report.rules_total,
+        rules_opaque = report.rules_opaque,
+        covered = format!("{:.1}%", report.covered_fraction() * 100.0),
+        "conversion complete",
+    );
+    Ok(())
 }
 
 /// Resolve an ISO language code to its static config, erroring on unknown codes.
@@ -315,6 +330,19 @@ fn load_tagger(cfg: &rlt_lang::LangConfig) -> Option<Tagger<RtenTagSource>> {
     }
 }
 
+/// Load the optional compact bigram `spell-lm.rkyv` reranker when present on disk.
+fn load_spell_lm(cfg: &rlt_lang::LangConfig) -> Option<rlt_core::SpellLm> {
+    let path = cfg.spell_lm_path();
+    let bytes = std::fs::read(&path).ok()?;
+    match rlt_core::SpellLm::from_rkyv_bytes(&bytes) {
+        Ok(lm) => Some(lm),
+        Err(e) => {
+            tracing::warn!("spell-lm disabled ({path}): {e}");
+            None
+        }
+    }
+}
+
 /// Stack L3 confusion (always) and L4 neural tagging (when present) onto an L1/L2 backend and run
 /// the full cascade. Generic so both `--matcher` backends share one composition path.
 fn check_with_layers<B: Engine + GrammarChecker>(
@@ -323,19 +351,34 @@ fn check_with_layers<B: Engine + GrammarChecker>(
     tagger: Option<Tagger<RtenTagSource>>,
     cfg: &rlt_lang::LangConfig,
     text: &str,
+    sci_glossary: bool,
 ) -> Vec<Diagnostic> {
+    let spell_lm = load_spell_lm(cfg);
     let confused = WithConfusion::new(backend, confusion);
-    match tagger {
-        Some(t) => Checker::with_spell(
+    if let Some(t) = tagger {
+        let mut checker = Checker::with_spell(
             WithGrammar::new(confused, t),
             cfg.spell.alphabet,
             cfg.spell.message,
         )
-        .with_spell_priority(cfg.spell_priority())
-        .check(text),
-        None => Checker::with_spell(confused, cfg.spell.alphabet, cfg.spell.message)
-            .with_spell_priority(cfg.spell_priority())
-            .check(text),
+        .with_spell_priority(cfg.spell_priority());
+        if let Some(lm) = spell_lm {
+            checker = checker.with_spell_lm(lm, rlt_core::spell_lm::DEFAULT_ALPHA);
+        }
+        if sci_glossary {
+            checker = checker.with_ignored_words(rlt_core::scientific_glossary(cfg.code));
+        }
+        checker.check(text)
+    } else {
+        let mut checker = Checker::with_spell(confused, cfg.spell.alphabet, cfg.spell.message)
+            .with_spell_priority(cfg.spell_priority());
+        if let Some(lm) = spell_lm {
+            checker = checker.with_spell_lm(lm, rlt_core::spell_lm::DEFAULT_ALPHA);
+        }
+        if sci_glossary {
+            checker = checker.with_ignored_words(rlt_core::scientific_glossary(cfg.code));
+        }
+        checker.check(text)
     }
 }
 
@@ -364,6 +407,7 @@ fn run_check(
     matcher: Matcher,
     engine: AnalysisEngine,
     cfg: &'static rlt_lang::LangConfig,
+    sci_glossary: bool,
 ) -> Result<()> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
@@ -388,7 +432,7 @@ fn run_check(
                     "{rules} not found — spelling only (run `cargo xtask fetch-engine`)"
                 );
             }
-            check_with_layers(nlprule, confusion, tagger, cfg, &text)
+            check_with_layers(nlprule, confusion, tagger, cfg, &text, sci_glossary)
         }
         Matcher::Ir => match engine {
             AnalysisEngine::Native => {
@@ -403,12 +447,26 @@ fn run_check(
                     ir = ir.with_java_rules(rlt_cli::oracle_score::load_java_rules(cfg));
                     Ok((native, ir))
                 })?;
-                check_with_layers(Composite::new(native, ir), confusion, tagger, cfg, &text)
+                check_with_layers(
+                    Composite::new(native, ir),
+                    confusion,
+                    tagger,
+                    cfg,
+                    &text,
+                    sci_glossary,
+                )
             }
             AnalysisEngine::Nlprule => {
                 let nlprule = load_nlprule_engine()?;
                 let ir = load_ir_matcher(cfg, None)?;
-                check_with_layers(Composite::new(nlprule, ir), confusion, tagger, cfg, &text)
+                check_with_layers(
+                    Composite::new(nlprule, ir),
+                    confusion,
+                    tagger,
+                    cfg,
+                    &text,
+                    sci_glossary,
+                )
             }
         },
     };

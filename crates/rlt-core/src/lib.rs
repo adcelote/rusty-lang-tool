@@ -29,8 +29,12 @@ mod matcher;
 pub mod overlap;
 mod regex_cache;
 mod rule_filters;
+pub mod sci_glossary;
+pub use sci_glossary::scientific_glossary;
 mod spell;
+pub mod spell_lm;
 mod spelling_filters;
+pub use spell_lm::SpellLm;
 pub mod string_tools;
 mod suggestion_filter;
 mod synth;
@@ -250,6 +254,38 @@ pub trait Engine {
     fn is_valid_suggestion(&self, candidate: &str) -> bool {
         self.is_spelled_correctly(candidate)
     }
+
+    /// Relative word frequency (higher is more common) used to rank L1 spelling suggestions.
+    /// Defaults to `0` when the engine has no frequency dictionary.
+    fn suggestion_frequency(&self, _candidate: &str) -> i32 {
+        0
+    }
+
+    /// Whether L1 spell checking should also inspect 2-letter tokens (safe when backed by a
+    /// dedicated `spell.rkyv` dictionary that accepts valid short words and abbreviations).
+    fn checks_two_letter_words(&self) -> bool {
+        false
+    }
+
+    /// Fallback suggestions from a dedicated spelling dictionary when the primary edit search
+    /// yields zero candidates. Defaults to empty.
+    fn fallback_suggestions(&self, _word: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Distinct dictionary entries matching `word` ignoring single-character case (e.g.
+    /// `Youtube` -> `YouTube`, `ipod` -> `iPod`). Defaults to empty.
+    fn exact_case_variants(&self, _word: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Exact membership check against plain-text spelling/ignore lists for multi-word phrases
+    /// (e.g. `spelling_global.txt` proper names like `"Google Maps"` or `"Britney Spears"`),
+    /// bypassing single-token heuristics (`ignore_numbers`, `ignore_camel_case`,
+    /// `ignore_all_uppercase`). Defaults to `false`.
+    fn is_known_multiword(&self, _phrase: &str) -> bool {
+        false
+    }
 }
 
 /// L2 — rule-based grammar/style checking seam.
@@ -278,6 +314,11 @@ pub struct Checker<B: Engine + GrammarChecker> {
     /// Priority of L1 spelling diagnostics during overlap resolution (`0` by default; callers
     /// pass [`rlt_lang::LangConfig::spell_priority`]).
     spell_priority: i32,
+    /// Optional contextual bigram reranker for L1 spelling candidates `(lm, alpha)`.
+    spell_lm: Option<(SpellLm, f32)>,
+    /// Optional custom/domain dictionary (e.g. scientific terms, units, author names) suppressed
+    /// from L1 spelling alerts (exact match, or lowercase match for sentence-initial/capitalized forms).
+    ignored_words: std::collections::HashSet<String>,
 }
 
 /// English default for the L1 spelling message when no language-specific one is supplied (the nlprule
@@ -293,6 +334,8 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             alphabet: spell::ASCII_ALPHABET,
             spell_message: DEFAULT_SPELL_MESSAGE,
             spell_priority: 0,
+            spell_lm: None,
+            ignored_words: std::collections::HashSet::new(),
         }
     }
 
@@ -304,6 +347,8 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             alphabet,
             spell_message,
             spell_priority: 0,
+            spell_lm: None,
+            ignored_words: std::collections::HashSet::new(),
         }
     }
 
@@ -312,6 +357,46 @@ impl<B: Engine + GrammarChecker> Checker<B> {
     pub fn with_spell_priority(mut self, priority: i32) -> Self {
         self.spell_priority = priority;
         self
+    }
+
+    /// Attach a compact bigram language model to rerank L1 spelling candidates in context.
+    #[must_use]
+    pub fn with_spell_lm(mut self, lm: SpellLm, alpha: f32) -> Self {
+        self.spell_lm = (!lm.is_empty()).then_some((lm, alpha));
+        self
+    }
+
+    /// Attach custom/domain words (e.g. scientific terms, units, acronyms, BibTeX author names)
+    /// that L1 spelling will ignore. Matches exact tokens, and also accepts capitalized forms when
+    /// the lowercase entry is present (so `qubit` ignores both `qubit` and sentence-initial `Qubit`).
+    #[must_use]
+    pub fn with_ignored_words<I, S>(mut self, words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for w in words {
+            let trimmed = w.as_ref().trim();
+            if !trimmed.is_empty() {
+                self.ignored_words.insert(trimmed.to_owned());
+            }
+        }
+        self
+    }
+
+    fn is_ignored_word(&self, word: &str) -> bool {
+        if self.ignored_words.contains(word) {
+            return true;
+        }
+        // Only fall back to lowercase for non-all-caps forms (e.g. sentence-initial `Qubit` matching
+        // `qubit`) so lowercase entries do not accidentally silence unrelated uppercase acronyms.
+        if word.chars().next().is_some_and(char::is_uppercase)
+            && !string_tools::is_all_uppercase(word)
+        {
+            let lower: String = word.chars().flat_map(char::to_lowercase).collect();
+            return self.ignored_words.contains(&lower);
+        }
+        false
     }
 
     /// Run the full cascade (L1 spelling + L2 grammar) over `text` and return its diagnostics,
@@ -328,8 +413,21 @@ impl<B: Engine + GrammarChecker> Checker<B> {
             self.spell_message,
             self.spell_priority,
         );
+        if !self.ignored_words.is_empty() {
+            diagnostics.retain(|d| {
+                d.source != Source::Spelling
+                    || !text
+                        .get(d.span.start..d.span.end)
+                        .is_some_and(|w| self.is_ignored_word(w))
+            });
+        }
+        if let Some((lm, alpha)) = &self.spell_lm {
+            lm.rerank_diagnostics(text, &mut diagnostics, *alpha);
+        }
         diagnostics.extend(self.backend.grammar_diagnostics(text, &analysis));
         strip_noop_suggestions(text, &mut diagnostics);
+        suppress_statistical_next_to_errors(text, &mut diagnostics);
+        suppress_de_case_on_spelling(&mut diagnostics);
         diagnostics.sort_by_key(|d| d.span.start);
         overlap::clean_overlapping(text, diagnostics)
     }
@@ -358,6 +456,57 @@ fn strip_noop_suggestions(text: &str, diagnostics: &mut Vec<Diagnostic>) {
     });
 }
 
+/// Drop L3 bigram-based [`Source::Statistical`] alerts immediately adjacent (only whitespace
+/// between spans) to a non-picky L1/L2 diagnostic: when a neighbour is itself flagged as an error
+/// (e.g. German `Mit dieses Probleme`, `mit meine Familie`, `wir habe`, or English
+/// `the do's and don'ts`), L3 is conditioning on corrupted context and produces false positives.
+fn suppress_statistical_next_to_errors(text: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if !diagnostics.iter().any(|d| d.source == Source::Statistical) {
+        return;
+    }
+    let det_spans: Vec<Span> = diagnostics
+        .iter()
+        .filter(|d| d.source != Source::Statistical && d.priority >= i32::MIN / 2)
+        .map(|d| d.span)
+        .collect();
+    if det_spans.is_empty() {
+        return;
+    }
+    let ws_between = |a: usize, b: usize| {
+        a <= b
+            && text
+                .get(a..b)
+                .is_some_and(|s| s.chars().all(char::is_whitespace))
+    };
+    diagnostics.retain(|d| {
+        if d.source != Source::Statistical {
+            return true;
+        }
+        !det_spans
+            .iter()
+            .any(|o| ws_between(o.end, d.span.start) || ws_between(d.span.end, o.start))
+    });
+}
+
+/// Drop `DE_CASE` diagnostics sharing an exact span with an L1 [`Source::Spelling`] finding:
+/// lowercasing a word the speller flags as misspelled (e.g. `Gestallt -> gestallt`,
+/// `Nebenkostet -> nebenkostet`, `Kriminal -> kriminal`) never fixes the typo and would otherwise
+/// mask `SPELL` because `DE_CASE` has higher priority (`0 > -3`).
+fn suppress_de_case_on_spelling(diagnostics: &mut Vec<Diagnostic>) {
+    if !diagnostics.iter().any(|d| d.code == "DE_CASE") {
+        return;
+    }
+    let spell_spans: Vec<Span> = diagnostics
+        .iter()
+        .filter(|d| d.source == Source::Spelling)
+        .map(|d| d.span)
+        .collect();
+    if spell_spans.is_empty() {
+        return;
+    }
+    diagnostics.retain(|d| d.code != "DE_CASE" || !spell_spans.contains(&d.span));
+}
+
 /// Composes a separate [`Engine`] and [`GrammarChecker`] into one backend — e.g. nlprule for
 /// analysis (L0/L1) plus the IR matcher for L2 — so [`Checker`] can drive both.
 pub struct Composite<E: Engine, G: GrammarChecker> {
@@ -384,6 +533,21 @@ impl<E: Engine, G: GrammarChecker> Engine for Composite<E, G> {
     }
     fn is_valid_suggestion(&self, candidate: &str) -> bool {
         self.engine.is_valid_suggestion(candidate)
+    }
+    fn suggestion_frequency(&self, candidate: &str) -> i32 {
+        self.engine.suggestion_frequency(candidate)
+    }
+    fn checks_two_letter_words(&self) -> bool {
+        self.engine.checks_two_letter_words()
+    }
+    fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+        self.engine.fallback_suggestions(word)
+    }
+    fn exact_case_variants(&self, word: &str) -> Vec<String> {
+        self.engine.exact_case_variants(word)
+    }
+    fn is_known_multiword(&self, phrase: &str) -> bool {
+        self.engine.is_known_multiword(phrase)
     }
 }
 
@@ -434,6 +598,21 @@ impl<B: Engine + GrammarChecker, G: GrammarChecker> Engine for WithGrammar<B, G>
     }
     fn is_valid_suggestion(&self, candidate: &str) -> bool {
         self.inner.is_valid_suggestion(candidate)
+    }
+    fn suggestion_frequency(&self, candidate: &str) -> i32 {
+        self.inner.suggestion_frequency(candidate)
+    }
+    fn checks_two_letter_words(&self) -> bool {
+        self.inner.checks_two_letter_words()
+    }
+    fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+        self.inner.fallback_suggestions(word)
+    }
+    fn exact_case_variants(&self, word: &str) -> Vec<String> {
+        self.inner.exact_case_variants(word)
+    }
+    fn is_known_multiword(&self, phrase: &str) -> bool {
+        self.inner.is_known_multiword(phrase)
     }
 }
 
@@ -513,6 +692,45 @@ mod noop_guard_tests {
         strip_noop_suggestions(text, &mut d);
         assert_eq!(d.len(), 1);
     }
+
+    #[test]
+    fn suppresses_l3_adjacent_to_l1_or_l2_error() {
+        let text = "mit meine Familie, und form it";
+        let mut l3_adj = diag(0, 3, &["mir"]);
+        l3_adj.source = Source::Statistical;
+        l3_adj.priority = -100;
+        let l2_right = diag(4, 9, &["meiner"]);
+        let mut l3_far = diag(23, 27, &["from"]);
+        l3_far.source = Source::Statistical;
+        l3_far.priority = -100;
+        let mut picky_adj = diag(28, 30, &["it"]);
+        picky_adj.priority = i32::MIN + 10;
+
+        let mut d = vec![l3_adj, l2_right, l3_far, picky_adj];
+        suppress_statistical_next_to_errors(text, &mut d);
+        let kept: Vec<(usize, usize)> = d.iter().map(|x| (x.span.start, x.span.end)).collect();
+        // Adjacent L3 ("mit") dropped; distant L3 ("form") kept even next to a picky rule.
+        assert_eq!(kept, vec![(4, 9), (23, 27), (28, 30)]);
+    }
+
+    #[test]
+    fn suppresses_de_case_on_exact_spelling_span() {
+        let mut spell = diag(0, 8, &["Gestalt"]);
+        spell.source = Source::Spelling;
+        spell.code = "SPELL".into();
+        let mut de_case_same = diag(0, 8, &["gestallt"]);
+        de_case_same.code = "DE_CASE".into();
+        let mut de_case_other = diag(10, 15, &["schön"]);
+        de_case_other.code = "DE_CASE".into();
+
+        let mut d = vec![spell, de_case_same, de_case_other];
+        suppress_de_case_on_spelling(&mut d);
+        let kept: Vec<(&str, usize, usize)> = d
+            .iter()
+            .map(|x| (x.code.as_str(), x.span.start, x.span.end))
+            .collect();
+        assert_eq!(kept, vec![("SPELL", 0, 8), ("DE_CASE", 10, 15)]);
+    }
 }
 
 #[cfg(test)]
@@ -554,5 +772,53 @@ mod boundary_tests {
         assert!(!is_valid_span(S, 0, 3), "3 is mid-character");
         assert!(!is_valid_span(S, 0, 999), "past the end");
         assert!(!is_valid_span(S, 4, 2), "inverted");
+    }
+}
+
+#[cfg(test)]
+mod ignored_words_tests {
+    use super::*;
+
+    struct DummyBackend;
+
+    impl Engine for DummyBackend {
+        fn analyze(&self, text: &str) -> Analysis {
+            let mut tokens = Vec::new();
+            let mut at = 0usize;
+            for part in text.split(' ') {
+                tokens.push(Token {
+                    text: part.to_owned(),
+                    span: Span {
+                        start: at,
+                        end: at + part.len(),
+                    },
+                    ..Token::default()
+                });
+                at += part.len() + 1;
+            }
+            Analysis { tokens }
+        }
+
+        fn is_known(&self, word: &str) -> bool {
+            word == "and"
+        }
+    }
+
+    impl GrammarChecker for DummyBackend {
+        fn grammar_diagnostics(&self, _text: &str, _analysis: &Analysis) -> Vec<Diagnostic> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn ignored_words_suppress_exact_and_capitalized_but_not_all_caps() {
+        let checker = Checker::new(DummyBackend).with_ignored_words(["qubit", "keV", "EQ"]);
+        let diags = checker.check("Qubit qubit keV KEV QUBIT EQ");
+        let flagged: Vec<&str> = diags
+            .iter()
+            .map(|d| &("Qubit qubit keV KEV QUBIT EQ")[d.span.start..d.span.end])
+            .collect();
+        // `qubit` ignores `Qubit` and `qubit`, NOT `QUBIT`; `keV` is exact-case so `KEV` stays flagged.
+        assert_eq!(flagged, vec!["KEV", "QUBIT"]);
     }
 }

@@ -288,14 +288,84 @@ fn restore_chunks<R: PatternTokens>(
     Ok(())
 }
 
-/// Serialize rules as the grammar artifact [`deserialize_rules`] reads.
+/// Magic header prefixing gzip-compressed RLT artifacts (`RLGZ\x01`).
+/// Readers fall back to legacy uncompressed `rkyv` bytes when this prefix is absent.
+pub const GZIP_MAGIC: &[u8; 5] = b"RLGZ\x01";
+
+/// Maximum allowed decompressed payload size for [`unwrap_gzip`] (guards fuzz/untrusted inputs
+/// against zip bombs).
+const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug)]
+struct GzipArtifactError(String);
+
+impl core::fmt::Display for GzipArtifactError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "gzip artifact error: {}", self.0)
+    }
+}
+
+impl core::error::Error for GzipArtifactError {}
+
+/// Compress `payload` with gzip (level 6) and prefix [`GZIP_MAGIC`].
 ///
 /// # Errors
-/// Returns an error if rkyv fails, or there are more than `u32::MAX` rules or tokens in a rule.
+/// Returns an I/O error if gzip encoding fails.
+pub fn wrap_gzip(payload: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(payload)?;
+    let gz = enc.finish()?;
+    let mut out = Vec::with_capacity(GZIP_MAGIC.len() + gz.len());
+    out.extend_from_slice(GZIP_MAGIC);
+    out.extend_from_slice(&gz);
+    Ok(out)
+}
+
+/// If `bytes` begins with [`GZIP_MAGIC`], decompress and return `Ok(Some(raw))` (capped at
+/// 256 MiB). Otherwise return `Ok(None)` so callers can fall back to legacy uncompressed bytes.
+///
+/// # Errors
+/// Returns an I/O error if the gzip stream is malformed, truncated, or exceeds the size cap.
+pub fn unwrap_gzip(bytes: &[u8]) -> Result<Option<Vec<u8>>, std::io::Error> {
+    use std::io::Read;
+    let Some(rest) = bytes.strip_prefix(GZIP_MAGIC) else {
+        return Ok(None);
+    };
+    let dec = flate2::read::GzDecoder::new(rest);
+    let mut out = Vec::new();
+    let read = dec.take(MAX_DECOMPRESSED_BYTES + 1).read_to_end(&mut out)?;
+    if read as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "compressed artifact exceeds 256 MiB cap",
+        ));
+    }
+    Ok(Some(out))
+}
+
+fn wrap_gzip_aligned(bytes: &[u8]) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error> {
+    let packed = wrap_gzip(bytes)
+        .map_err(|e| <rkyv::rancor::Error as rkyv::rancor::Source>::new(GzipArtifactError(e.to_string())))?;
+    let mut aligned = rkyv::util::AlignedVec::with_capacity(packed.len());
+    aligned.extend_from_slice(&packed);
+    Ok(aligned)
+}
+
+fn unwrap_gzip_rkyv(bytes: &[u8]) -> Result<Option<Vec<u8>>, rkyv::rancor::Error> {
+    unwrap_gzip(bytes)
+        .map_err(|e| <rkyv::rancor::Error as rkyv::rancor::Source>::new(GzipArtifactError(e.to_string())))
+}
+
+/// Serialize rules as the gzip-wrapped grammar artifact ([`GZIP_MAGIC`]) [`deserialize_rules`] reads.
+///
+/// # Errors
+/// Returns an error if rkyv fails, compression fails, or there are more than `u32::MAX` rules or tokens in a rule.
 pub fn serialize_rules(rules: &[Rule]) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error> {
     let mut rules = rules.to_vec();
     let chunks = take_chunks(&mut rules)?;
-    rkyv::to_bytes::<rkyv::rancor::Error>(&GrammarArtifact { rules, chunks })
+    let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&GrammarArtifact { rules, chunks })?;
+    wrap_gzip_aligned(&raw)
 }
 
 /// More rules or tokens than the artifact's `u32` indexes hold.
@@ -303,14 +373,17 @@ pub fn serialize_rules(rules: &[Rule]) -> Result<rkyv::util::AlignedVec, rkyv::r
 #[error("more than u32::MAX rules or tokens in a rule")]
 struct TooMany;
 
-/// Deserialize the rules of a grammar artifact [`serialize_rules`] wrote.
+/// Deserialize the rules of a grammar artifact [`serialize_rules`] wrote (accepting both
+/// [`GZIP_MAGIC`] and legacy uncompressed `rkyv`).
 ///
 /// # Errors
 /// Returns an error if `bytes` is not a valid grammar artifact, or a chunk constraint names a rule or
 /// token that does not exist.
 pub fn deserialize_rules(bytes: &[u8]) -> Result<Vec<Rule>, rkyv::rancor::Error> {
+    let owned = unwrap_gzip_rkyv(bytes)?;
+    let raw = owned.as_deref().unwrap_or(bytes);
     let GrammarArtifact { mut rules, chunks } =
-        rkyv::from_bytes::<GrammarArtifact, rkyv::rancor::Error>(&align_bytes(bytes))?;
+        rkyv::from_bytes::<GrammarArtifact, rkyv::rancor::Error>(&align_bytes(raw))?;
     restore_chunks(&mut rules, chunks)?;
     Ok(rules)
 }
@@ -358,6 +431,131 @@ pub struct ConfusionPair {
     pub factor: f32,
     /// Whether the pair is bidirectional (`a; b`) rather than directional (`a -> b`).
     pub symmetric: bool,
+}
+
+/// Compact contextual bigram language model for reranking L1 spelling suggestions.
+/// Log-counts are quantized to `u8` via `round(10.0 * ln(1 + count)).min(255)`.
+#[derive(Debug, Clone, Default, Archive, Serialize, Deserialize)]
+pub struct SpellLmModel {
+    /// Lower-cased vocabulary ordered by descending unigram/reference frequency.
+    pub vocab: Vec<String>,
+    /// Quantized unigram log-score `round(10 * ln(1 + count)).min(255)`, parallel to `vocab`.
+    pub unigrams: Vec<u8>,
+    /// Packed `(prev_idx, next_idx, log_score)`, sorted by `(prev_idx, next_idx)`.
+    pub bigrams: Vec<(u32, u32, u8)>,
+}
+
+/// Quantize a raw n-gram count into a 1-byte log-score (`10 * ln(1 + count)`).
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub fn quantize_ngram_count(count: u64) -> u8 {
+    let q = (10.0 * (count as f64).ln_1p()).round();
+    q.clamp(0.0, 255.0) as u8
+}
+
+const SPELL_LM_MAGIC: &[u8; 4] = b"RLSL";
+const SPELL_LM_VERSION: u8 = 1;
+
+/// Serialize a [`SpellLmModel`] to the compact columnar delta+varint `RLSL1` format.
+///
+/// Replaces rkyv's padded 12-byte `(u32, u32, u8)` bigram structs with three homogeneous columns:
+/// delta-varint `prev`, within-run delta-varint `next`, and raw `u8` quantized scores.
+///
+/// # Errors
+/// Infallible in practice (signature preserved for existing callers).
+pub fn serialize_spell_lm(model: &SpellLmModel) -> Result<Vec<u8>, rkyv::rancor::Error> {
+    let mut out = Vec::new();
+    out.extend_from_slice(SPELL_LM_MAGIC);
+    out.push(SPELL_LM_VERSION);
+    write_len(&mut out, model.vocab.len());
+    for s in &model.vocab {
+        write_str(&mut out, s);
+    }
+    write_len(&mut out, model.unigrams.len());
+    out.extend_from_slice(&model.unigrams);
+    write_len(&mut out, model.bigrams.len());
+    let mut prev_a = 0u32;
+    for &(a, _, _) in &model.bigrams {
+        write_varint(&mut out, u64::from(a.wrapping_sub(prev_a)));
+        prev_a = a;
+    }
+    for (i, &(a, b, _)) in model.bigrams.iter().enumerate() {
+        if i > 0 && model.bigrams[i - 1].0 == a {
+            write_varint(&mut out, u64::from(b.wrapping_sub(model.bigrams[i - 1].1)));
+        } else {
+            write_varint(&mut out, u64::from(b));
+        }
+    }
+    for &(_, _, score) in &model.bigrams {
+        out.push(score);
+    }
+    wrap_gzip(&out).map_err(|e| {
+        <rkyv::rancor::Error as rkyv::rancor::Source>::new(GzipArtifactError(e.to_string()))
+    })
+}
+
+fn decode_spell_lm_v1(bytes: &[u8]) -> Result<SpellLmModel, ConfusionDecodeError> {
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != SPELL_LM_MAGIC || r.byte()? != SPELL_LM_VERSION {
+        return Err(ConfusionDecodeError("bad spell-lm magic or version"));
+    }
+    let n_vocab = r.count()?;
+    let mut vocab = Vec::with_capacity(r.cap(n_vocab));
+    for _ in 0..n_vocab {
+        vocab.push(r.string()?);
+    }
+    let n_uni = r.count()?;
+    let unigrams = r.take(n_uni)?.to_vec();
+    let n_bi = r.count()?;
+    let mut col_a = Vec::with_capacity(r.cap(n_bi));
+    let mut prev = 0u32;
+    for _ in 0..n_bi {
+        prev = prev.wrapping_add(r.u32v()?);
+        col_a.push(prev);
+    }
+    let mut col_b: Vec<u32> = Vec::with_capacity(r.cap(n_bi));
+    for i in 0..n_bi {
+        let delta = r.u32v()?;
+        let val = if i > 0 && col_a[i] == col_a[i - 1] {
+            col_b[i - 1].wrapping_add(delta)
+        } else {
+            delta
+        };
+        col_b.push(val);
+    }
+    let scores = r.take(n_bi)?;
+    let mut bigrams = Vec::with_capacity(r.cap(n_bi));
+    for i in 0..n_bi {
+        bigrams.push((col_a[i], col_b[i], scores[i]));
+    }
+    if r.remaining() != 0 {
+        return Err(ConfusionDecodeError("trailing bytes in spell-lm"));
+    }
+    Ok(SpellLmModel {
+        vocab,
+        unigrams,
+        bigrams,
+    })
+}
+
+/// Deserialize a [`SpellLmModel`] from gzipped/raw `RLSL1` bytes (falling back to legacy `rkyv`).
+///
+/// # Errors
+/// Returns an error if `bytes` is not a valid `RLSL1` or legacy archived [`SpellLmModel`].
+pub fn deserialize_spell_lm(bytes: &[u8]) -> Result<SpellLmModel, rkyv::rancor::Error> {
+    let owned = unwrap_gzip_rkyv(bytes)?;
+    let inner = owned.as_deref().unwrap_or(bytes);
+    if inner.starts_with(SPELL_LM_MAGIC) {
+        decode_spell_lm_v1(inner).map_err(|e| {
+            <rkyv::rancor::Error as rkyv::rancor::Source>::new(e)
+        })
+    } else {
+        rkyv::from_bytes::<SpellLmModel, rkyv::rancor::Error>(&align_bytes(inner))
+    }
 }
 
 // ── L3 confusion artifact codec ──────────────────────────────────────────────────────────────
@@ -467,7 +665,7 @@ pub fn serialize_confusion(model: &ConfusionModel) -> Vec<u8> {
     write_triples(&mut out, &model.bigrams);
     write_triples(&mut out, &model.left_pos);
     write_triples(&mut out, &model.right_pos);
-    out
+    wrap_gzip(&out).unwrap_or(out)
 }
 
 /// Bounds-checked cursor over the artifact bytes — every read returns `Err` rather than panicking, so
@@ -624,7 +822,9 @@ fn decode_confusion(bytes: &[u8]) -> Result<ConfusionModel, ConfusionDecodeError
 /// Returns an error if `bytes` is not a valid confusion artifact (bad magic/version, truncated, or
 /// malformed) — never panics, so it is safe on untrusted input.
 pub fn deserialize_confusion(bytes: &[u8]) -> Result<ConfusionModel, rkyv::rancor::Error> {
-    decode_confusion(bytes).map_err(rkyv::rancor::Source::new)
+    let owned = unwrap_gzip_rkyv(bytes)?;
+    let inner = owned.as_deref().unwrap_or(bytes);
+    decode_confusion(inner).map_err(rkyv::rancor::Source::new)
 }
 
 /// One element of a rule's pattern. Known constructs get explicit variants; the `<filter>` escape
@@ -1047,24 +1247,28 @@ pub fn serialize_disambig_bundle(
 ) -> Result<rkyv::util::AlignedVec, rkyv::rancor::Error> {
     let mut rules = rules.to_vec();
     let chunks = take_chunks(&mut rules)?;
-    rkyv::to_bytes::<rkyv::rancor::Error>(&DisambigArtifact {
+    let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&DisambigArtifact {
         multiwords: multiwords.to_vec(),
         rules,
         chunks,
-    })
+    })?;
+    wrap_gzip_aligned(&raw)
 }
 
-/// Deserialize [`DisambigBundle`] from an artifact [`serialize_disambig_bundle`] wrote.
+/// Deserialize [`DisambigBundle`] from an artifact [`serialize_disambig_bundle`] wrote (accepting
+/// both [`GZIP_MAGIC`] and legacy uncompressed `rkyv`).
 ///
 /// # Errors
 /// Returns an error if `bytes` is not a valid disambiguation artifact, or a chunk constraint names a
 /// rule or token that does not exist.
 pub fn deserialize_disambig_bundle(bytes: &[u8]) -> Result<DisambigBundle, rkyv::rancor::Error> {
+    let owned = unwrap_gzip_rkyv(bytes)?;
+    let raw = owned.as_deref().unwrap_or(bytes);
     let DisambigArtifact {
         multiwords,
         mut rules,
         chunks,
-    } = rkyv::from_bytes::<DisambigArtifact, rkyv::rancor::Error>(&align_bytes(bytes))?;
+    } = rkyv::from_bytes::<DisambigArtifact, rkyv::rancor::Error>(&align_bytes(raw))?;
     restore_chunks(&mut rules, chunks)?;
     Ok(DisambigBundle { multiwords, rules })
 }
@@ -1350,6 +1554,35 @@ mod tests {
         for cut in 0..good.len() {
             // Every truncation of a valid artifact must error, never panic.
             let _ = deserialize_confusion(&good[..cut]);
+        }
+    }
+
+    #[test]
+    fn spell_lm_round_trips_and_reads_legacy_rkyv() {
+        let model = SpellLmModel {
+            vocab: vec!["the".into(), "cat".into(), "sat".into(), "mat".into()],
+            unigrams: vec![200, 120, 90, 80],
+            bigrams: vec![(0, 1, 150), (0, 3, 100), (1, 2, 110), (2, 0, 95)],
+        };
+        let compact = serialize_spell_lm(&model).expect("serialize RLSL1");
+        assert!(compact.starts_with(GZIP_MAGIC));
+        let inner = unwrap_gzip(&compact).expect("gunzip").expect("wrapped");
+        assert!(inner.starts_with(SPELL_LM_MAGIC));
+        let back = deserialize_spell_lm(&compact).expect("deserialize RLSL1");
+        assert_eq!(back.vocab, model.vocab);
+        assert_eq!(back.unigrams, model.unigrams);
+        assert_eq!(back.bigrams, model.bigrams);
+
+        // Legacy rkyv fallback.
+        let legacy = rkyv::to_bytes::<rkyv::rancor::Error>(&model).expect("legacy rkyv");
+        let back_legacy = deserialize_spell_lm(&legacy).expect("deserialize legacy");
+        assert_eq!(back_legacy.vocab, model.vocab);
+        assert_eq!(back_legacy.unigrams, model.unigrams);
+        assert_eq!(back_legacy.bigrams, model.bigrams);
+
+        // Truncation never panics.
+        for cut in 0..compact.len() {
+            assert!(deserialize_spell_lm(&compact[..cut]).is_err());
         }
     }
 }

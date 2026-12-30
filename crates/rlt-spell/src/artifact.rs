@@ -56,15 +56,32 @@ impl SpellData {
     }
 }
 
-/// Serialize `data` to the artifact's bytes.
-///
-/// # Errors
-/// Returns rkyv's error if serialization fails (it does not for well-formed data).
-pub fn to_bytes(data: &SpellData) -> Result<Vec<u8>, rkyv::rancor::Error> {
-    rkyv::to_bytes::<rkyv::rancor::Error>(data).map(|b| b.to_vec())
+#[derive(Debug)]
+struct GzipSpellError(std::io::Error);
+
+impl std::fmt::Display for GzipSpellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "spell gzip error: {}", self.0)
+    }
 }
 
-/// Deserialize and validate artifact bytes (any alignment).
+impl std::error::Error for GzipSpellError {}
+
+/// Serialize `data` to gzip-wrapped artifact bytes ([`rlt_ir::GZIP_MAGIC`]).
+///
+/// # Errors
+/// Returns rkyv's error if serialization or compression fails.
+pub fn to_bytes(data: &SpellData) -> Result<Vec<u8>, rkyv::rancor::Error> {
+    let raw = rkyv::to_bytes::<rkyv::rancor::Error>(data)?;
+    rlt_ir::wrap_gzip(&raw)
+        .map_err(|e| <rkyv::rancor::Error as rkyv::rancor::Source>::new(GzipSpellError(e)))
+}
+
+/// Deserialize and validate artifact bytes (accepting [`rlt_ir::GZIP_MAGIC`] and legacy
+/// uncompressed `rkyv`, at any alignment).
 pub(crate) fn from_bytes(bytes: &[u8]) -> Result<SpellData, rkyv::rancor::Error> {
-    rkyv::from_bytes::<SpellData, rkyv::rancor::Error>(&rlt_ir::align_bytes(bytes))
+    let owned = rlt_ir::unwrap_gzip(bytes)
+        .map_err(|e| <rkyv::rancor::Error as rkyv::rancor::Source>::new(GzipSpellError(e)))?;
+    let raw = owned.as_deref().unwrap_or(bytes);
+    rkyv::from_bytes::<SpellData, rkyv::rancor::Error>(&rlt_ir::align_bytes(raw))
 }

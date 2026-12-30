@@ -16,8 +16,12 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
-use rlt_core::{Checker, Composite, ConfusionChecker, Diagnostic, IrMatcher, Lexicon, Source};
+use rlt_core::{
+    Analysis, Checker, Composite, ConfusionChecker, Diagnostic, GrammarChecker, IrMatcher, Lexicon,
+    Source, WithGrammar,
+};
 use rlt_lang::LangConfig;
+use rlt_tagger::{EnsembleTagSource, RtenTagSource, TagSource, Tagger};
 use serde::{Deserialize, Serialize};
 
 use crate::coverage;
@@ -75,6 +79,73 @@ pub struct Options {
     /// Skip running ported LT 6.8 Java rules (for BEFORE/AFTER ablations).
     #[arg(long)]
     pub no_java_rules: bool,
+    /// Drop diagnostics from `tags="picky"` rules (`priority < i32::MIN / 2`) for an
+    /// apples-to-apples comparison against LT 6.8's default level.
+    #[arg(long)]
+    pub exclude_picky: bool,
+    /// Optional L4 ONNX GECToR model directory (`gotutiyan` or Proofbird layout) to evaluate
+    /// via pure-Rust `rten`.
+    #[arg(long)]
+    pub l4_dir: Option<PathBuf>,
+    /// Override L4 `keep_confidence` (bonus added to `$KEEP`).
+    #[arg(long)]
+    pub l4_keep_confidence: Option<f32>,
+    /// Override L4 `min_error_probability` (sentence + token gate).
+    #[arg(long)]
+    pub l4_min_error_prob: Option<f32>,
+    /// Override L4 sentence-level detect gate (`error_prob`).
+    #[arg(long)]
+    pub l4_min_detect_prob: Option<f32>,
+    /// Override L4 per-token edit-probability gate (`edit_prob`).
+    #[arg(long)]
+    pub l4_min_edit_prob: Option<f32>,
+    /// Optional per-token detect-head floor (`pred.error_prob`).
+    #[arg(long)]
+    pub l4_min_token_detect_prob: Option<f32>,
+    /// Override L4 `max_iterations`.
+    #[arg(long)]
+    pub l4_max_iter: Option<usize>,
+    /// Diagnostic priority for `Source::Neural` matches (default `0`; negative lets L1/L2 win).
+    #[arg(long, default_value_t = 0)]
+    pub l4_priority: i32,
+    /// Run L4 sequentially on top of RLT's top-1 corrected text instead of stacking via
+    /// `WithGrammar` (so L1 spelling fixes are already applied before L4 tags grammar).
+    #[arg(long)]
+    pub l4_sequential: bool,
+    /// Run L4 alone (no L1/L2/L3) for standalone ablations.
+    #[arg(long)]
+    pub l4_only: bool,
+    /// Optional compact bigram `spell-lm.rkyv` path for contextual L1 spelling reranking.
+    #[arg(long)]
+    pub spell_lm: Option<PathBuf>,
+    /// Rank-decay weight for `--spell-lm` (default `1.0`).
+    #[arg(long, default_value_t = rlt_core::spell_lm::DEFAULT_ALPHA)]
+    pub spell_lm_alpha: f32,
+    /// Optional path to write top-1 corrected sentences (one per line) for external scorers such
+    /// as `errant_parallel` + `errant_compare`.
+    #[arg(long)]
+    pub dump_hyps: Option<PathBuf>,
+    /// Repeatable L4 model directories for a weighted probability-averaging ensemble (must share
+    /// the exact same `labels.json` and `keep_label_index`).
+    #[arg(long)]
+    pub l4_ensemble_dir: Vec<PathBuf>,
+    /// Optional repeatable ensemble weights corresponding to `--l4-ensemble-dir` (default `1.0`).
+    #[arg(long)]
+    pub l4_ensemble_weight: Vec<f32>,
+    /// Optional repeatable softmax temperatures corresponding to `--l4-ensemble-dir` (default `1.0`).
+    #[arg(long)]
+    pub l4_ensemble_temp: Vec<f32>,
+    /// Average log-probabilities (product-of-experts) instead of probabilities in L4 ensembles.
+    #[arg(long)]
+    pub l4_ensemble_log_prob: bool,
+    /// Enable fast→slow cascade routing in L4 ensembles: skip remaining members when member 0's
+    /// `max(error_prob)` is strictly below this threshold.
+    #[arg(long)]
+    pub l4_cascade_tau: Option<f32>,
+    /// Apply the opt-in MIT scientific/academic glossary via `Checker::with_ignored_words`
+    /// (suppresses L1 FPs on units, abbreviations, and domain terms like `Eq`, `qubit`, `keV`).
+    #[arg(long)]
+    pub sci_glossary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +301,8 @@ struct EvalReport {
     chars: usize,
     spell_artifact_loaded: bool,
     confusion_loaded: bool,
+    l4_loaded: bool,
+    l4_mode: Option<String>,
     latency: LatencyStats,
     rlt: RltCounts,
     lt: Option<LtCounts>,
@@ -276,8 +349,21 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
         Some(run_or_load_lt(&runtime, cfg.code, &version, &items)?)
     };
 
-    let (checker, spell_loaded, confusion_loaded) = build_checker(cfg, opts)?;
-    let (rlt_outputs, latency) = measure_rlt(&checker, &items);
+    let (rlt_outputs, override_hyps, latency, spell_loaded, confusion_loaded, l4_loaded, l4_mode) =
+        if opts.l4_ensemble_dir.is_empty() {
+            if let Some(t) = load_l4(opts)? {
+                let (d, ov, lat, sl, cl, mode) = run_with_tagger(cfg, opts, &items, t, "")?;
+                (d, ov, lat, sl, cl, true, Some(mode))
+            } else {
+                let (checker, sl, cl) = build_checker(cfg, opts)?;
+                let (diags, lat) = measure_generic(&checker, &items, opts.exclude_picky);
+                (diags, None, lat, sl, cl, false, None)
+            }
+        } else {
+            let ens = load_l4_ensemble(opts)?;
+            let (d, ov, lat, sl, cl, mode) = run_with_tagger(cfg, opts, &items, ens, "ensemble-")?;
+            (d, ov, lat, sl, cl, true, Some(mode))
+        };
 
     let report = compute_report(
         cfg,
@@ -285,9 +371,12 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
         opts,
         &items,
         &rlt_outputs,
+        override_hyps.as_deref(),
         lt_rows.as_deref(),
         spell_loaded,
         confusion_loaded,
+        l4_loaded,
+        l4_mode,
         latency,
     );
 
@@ -301,6 +390,9 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
         &rlt_outputs,
         lt_rows.as_deref(),
     )?;
+    if let Some(hyps_path) = &opts.dump_hyps {
+        write_hyps(hyps_path, &items, &rlt_outputs, override_hyps.as_deref())?;
+    }
     print!("{}", format_summary(&report));
     println!(
         "details: {}/report.json, {}/diff.jsonl",
@@ -310,10 +402,142 @@ pub fn run(cfg: &'static LangConfig, default_lt_version: &str, opts: &Options) -
     Ok(())
 }
 
-fn build_checker(
+fn write_hyps(
+    hyps_path: &std::path::Path,
+    items: &[CorpusItem],
+    rlt_outputs: &[Vec<Diagnostic>],
+    override_hyps: Option<&[String]>,
+) -> Result<()> {
+    let mut buf = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let hyp = if let Some(ov) = override_hyps {
+            ov[i].clone()
+        } else {
+            let edits: Vec<(usize, usize, String)> = rlt_outputs[i]
+                .iter()
+                .filter_map(|d| {
+                    let repl = d.suggestions.first()?.replacement.clone();
+                    Some((d.span.start, d.span.end, repl))
+                })
+                .collect();
+            apply_top1_edits(&item.text, edits)
+        };
+        buf.push_str(&hyp.replace(['\r', '\n'], " "));
+        buf.push('\n');
+    }
+    if let Some(parent) = hyps_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(hyps_path, buf)?;
+    Ok(())
+}
+
+fn apply_l4_config(mut cfg: rlt_tagger::TaggerConfig, opts: &Options) -> rlt_tagger::TaggerConfig {
+    if let Some(kc) = opts.l4_keep_confidence {
+        cfg.keep_confidence = kc;
+    }
+    if let Some(me) = opts.l4_min_error_prob {
+        cfg.min_error_probability = me;
+    }
+    if opts.l4_min_detect_prob.is_some() {
+        cfg.min_detect_prob = opts.l4_min_detect_prob;
+    }
+    if opts.l4_min_edit_prob.is_some() {
+        cfg.min_edit_prob = opts.l4_min_edit_prob;
+    }
+    if opts.l4_min_token_detect_prob.is_some() {
+        cfg.min_token_detect_prob = opts.l4_min_token_detect_prob;
+    }
+    if let Some(mi) = opts.l4_max_iter {
+        cfg.max_iterations = mi;
+    }
+    cfg
+}
+
+fn load_l4(opts: &Options) -> Result<Option<Tagger<RtenTagSource>>> {
+    let Some(dir) = &opts.l4_dir else {
+        return Ok(None);
+    };
+    let tagger = Tagger::from_dir(dir)
+        .map_err(|e| anyhow::anyhow!("loading L4 model from {}: {e}", dir.display()))?;
+    let cfg = apply_l4_config(tagger.config(), opts);
+    Ok(Some(
+        tagger.with_config(cfg).with_priority(opts.l4_priority),
+    ))
+}
+
+fn load_l4_ensemble(opts: &Options) -> Result<Tagger<EnsembleTagSource>> {
+    let dirs: Vec<&Path> = opts.l4_ensemble_dir.iter().map(PathBuf::as_path).collect();
+    let tagger = Tagger::from_ensemble_dirs_with_cascade(
+        &dirs,
+        &opts.l4_ensemble_weight,
+        &opts.l4_ensemble_temp,
+        opts.l4_ensemble_log_prob,
+        opts.l4_cascade_tau,
+    )
+    .map_err(|e| anyhow::anyhow!("loading L4 ensemble: {e}"))?;
+    let cfg = apply_l4_config(tagger.config(), opts);
+    Ok(tagger.with_config(cfg).with_priority(opts.l4_priority))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn print_cascade_stats(stats: Option<(u64, u64)>) {
+    if let Some((calls, esc)) = stats
+        && calls > 0
+    {
+        let pct = (esc as f64 / calls as f64) * 100.0;
+        println!("L4 cascade: {esc}/{calls} passes escalated ({pct:.1}%)");
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn run_with_tagger<S: TagSource>(
     cfg: &'static LangConfig,
     opts: &Options,
-) -> Result<(Checker<ConfusionComposite>, bool, bool)> {
+    items: &[CorpusItem],
+    tagger: Tagger<S>,
+    prefix: &str,
+) -> Result<(
+    Vec<Vec<Diagnostic>>,
+    Option<Vec<String>>,
+    LatencyStats,
+    bool,
+    bool,
+    String,
+)> {
+    if opts.l4_only {
+        let (diags, lat) = measure_l4_only(&tagger, items);
+        if opts.l4_cascade_tau.is_some() {
+            print_cascade_stats(tagger.source().cascade_stats());
+        }
+        Ok((diags, None, lat, false, false, format!("{prefix}only")))
+    } else if opts.l4_sequential {
+        let (checker, sl, cl) = build_checker(cfg, opts)?;
+        let (diags, hyps, lat) = measure_sequential(&checker, &tagger, items, opts.exclude_picky);
+        if opts.l4_cascade_tau.is_some() {
+            print_cascade_stats(tagger.source().cascade_stats());
+        }
+        Ok((
+            diags,
+            Some(hyps),
+            lat,
+            sl,
+            cl,
+            format!("{prefix}sequential"),
+        ))
+    } else {
+        let (checker, sl, cl) = build_checker_with_l4(cfg, opts, tagger)?;
+        let (diags, lat) = measure_generic(&checker, items, opts.exclude_picky);
+        Ok((diags, None, lat, sl, cl, format!("{prefix}stacked")))
+    }
+}
+
+fn build_composite(
+    cfg: &'static LangConfig,
+    opts: &Options,
+) -> Result<(ConfusionComposite, bool, bool)> {
     let mut engine = rlt_native::NativeEngine::for_lang(cfg)
         .map_err(|e| anyhow::anyhow!("loading {} native engine: {e}", cfg.code))?;
     if opts.no_spell_artifact {
@@ -376,16 +600,63 @@ fn build_checker(
         (ConfusionChecker::empty(), false)
     };
 
-    let checker = Checker::with_spell(
+    Ok((
         rlt_core::WithConfusion::new(Composite::new(engine, ir), confusion),
+        spell_loaded,
+        confusion_loaded,
+    ))
+}
+
+fn load_spell_lm(opts: &Options) -> Result<Option<(rlt_core::SpellLm, f32)>> {
+    let Some(path) = &opts.spell_lm else {
+        return Ok(None);
+    };
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading spell LM {}", path.display()))?;
+    let lm = rlt_core::SpellLm::from_rkyv_bytes(&bytes)
+        .map_err(|e| anyhow::anyhow!("loading {}: {e}", path.display()))?;
+    Ok(Some((lm, opts.spell_lm_alpha)))
+}
+
+fn build_checker(
+    cfg: &'static LangConfig,
+    opts: &Options,
+) -> Result<(Checker<ConfusionComposite>, bool, bool)> {
+    let (comp, spell_loaded, confusion_loaded) = build_composite(cfg, opts)?;
+    let mut checker = Checker::with_spell(comp, cfg.spell.alphabet, cfg.spell.message)
+        .with_spell_priority(cfg.spell_priority());
+    if let Some((lm, alpha)) = load_spell_lm(opts)? {
+        checker = checker.with_spell_lm(lm, alpha);
+    }
+    if opts.sci_glossary {
+        checker = checker.with_ignored_words(rlt_core::scientific_glossary(cfg.code));
+    }
+    Ok((checker, spell_loaded, confusion_loaded))
+}
+
+fn build_checker_with_l4<S: TagSource>(
+    cfg: &'static LangConfig,
+    opts: &Options,
+    tagger: Tagger<S>,
+) -> Result<(Checker<L4Composite<S>>, bool, bool)> {
+    let (comp, spell_loaded, confusion_loaded) = build_composite(cfg, opts)?;
+    let mut checker = Checker::with_spell(
+        WithGrammar::new(comp, tagger),
         cfg.spell.alphabet,
         cfg.spell.message,
     )
     .with_spell_priority(cfg.spell_priority());
+    if let Some((lm, alpha)) = load_spell_lm(opts)? {
+        checker = checker.with_spell_lm(lm, alpha);
+    }
+    if opts.sci_glossary {
+        checker = checker.with_ignored_words(rlt_core::scientific_glossary(cfg.code));
+    }
     Ok((checker, spell_loaded, confusion_loaded))
 }
 
 type ConfusionComposite = rlt_core::WithConfusion<Composite<rlt_native::NativeEngine, IrMatcher>>;
+type L4Composite<S> = WithGrammar<ConfusionComposite, Tagger<S>>;
 
 fn run_or_load_lt(
     runtime: &Path,
@@ -440,9 +711,10 @@ fn run_or_load_lt(
     clippy::cast_precision_loss,
     reason = "word/sentence counts fit cleanly in f64"
 )]
-fn measure_rlt(
-    checker: &Checker<ConfusionComposite>,
+fn measure_generic<C: rlt_core::Engine + GrammarChecker>(
+    checker: &Checker<C>,
     items: &[CorpusItem],
+    exclude_picky: bool,
 ) -> (Vec<Vec<Diagnostic>>, LatencyStats) {
     let mut outputs = Vec::with_capacity(items.len());
     let mut lat_ms = Vec::with_capacity(items.len());
@@ -451,27 +723,124 @@ fn measure_rlt(
     for item in items {
         total_words += item.text.split_whitespace().count();
         let t0 = Instant::now();
-        let diags = checker.check(&item.text);
+        let mut diags = checker.check(&item.text);
+        if exclude_picky {
+            diags.retain(|d| d.priority >= i32::MIN / 2);
+        }
         lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         outputs.push(diags);
     }
+    let stats = finalize_latency(total_t0, items.len(), total_words, &mut lat_ms);
+    (outputs, stats)
+}
+
+fn measure_l4_only<S: TagSource>(
+    tagger: &Tagger<S>,
+    items: &[CorpusItem],
+) -> (Vec<Vec<Diagnostic>>, LatencyStats) {
+    let mut outputs = Vec::with_capacity(items.len());
+    let mut lat_ms = Vec::with_capacity(items.len());
+    let mut total_words = 0usize;
+    let empty_analysis = Analysis::default();
+    let total_t0 = Instant::now();
+    for item in items {
+        total_words += item.text.split_whitespace().count();
+        let t0 = Instant::now();
+        let diags = tagger.grammar_diagnostics(&item.text, &empty_analysis);
+        lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        outputs.push(diags);
+    }
+    let stats = finalize_latency(total_t0, items.len(), total_words, &mut lat_ms);
+    (outputs, stats)
+}
+
+fn measure_sequential<S: TagSource>(
+    checker: &Checker<ConfusionComposite>,
+    tagger: &Tagger<S>,
+    items: &[CorpusItem],
+    exclude_picky: bool,
+) -> (Vec<Vec<Diagnostic>>, Vec<String>, LatencyStats) {
+    let mut outputs = Vec::with_capacity(items.len());
+    let mut hyps = Vec::with_capacity(items.len());
+    let mut lat_ms = Vec::with_capacity(items.len());
+    let mut total_words = 0usize;
+    let empty_analysis = Analysis::default();
+    let total_t0 = Instant::now();
+    for item in items {
+        total_words += item.text.split_whitespace().count();
+        let t0 = Instant::now();
+        let mut rlt_diags = checker.check(&item.text);
+        if exclude_picky {
+            rlt_diags.retain(|d| d.priority >= i32::MIN / 2);
+        }
+        let rlt_edits: Vec<(usize, usize, String)> = rlt_diags
+            .iter()
+            .filter_map(|d| {
+                d.suggestions
+                    .first()
+                    .map(|s| (d.span.start, d.span.end, s.replacement.clone()))
+            })
+            .collect();
+        let (mid_text, applied) = apply_top1_edits_with_map(&item.text, rlt_edits);
+        let mut l4_diags = tagger.grammar_diagnostics(&mid_text, &empty_analysis);
+        let l4_edits: Vec<(usize, usize, String)> = l4_diags
+            .iter()
+            .filter_map(|d| {
+                d.suggestions
+                    .first()
+                    .map(|s| (d.span.start, d.span.end, s.replacement.clone()))
+            })
+            .collect();
+        let final_text = apply_top1_edits(&mid_text, l4_edits);
+        let mut reverted_spans = Vec::new();
+        l4_diags.retain_mut(|d| {
+            let (s, e) = remap_span_to_src(d.span.start, d.span.end, &applied);
+            d.span.start = s;
+            d.span.end = e;
+            let is_noop = d
+                .suggestions
+                .first()
+                .zip(item.text.get(s..e))
+                .is_some_and(|(sug, orig)| sug.replacement == orig);
+            if is_noop {
+                reverted_spans.push((s, e));
+                return false;
+            }
+            true
+        });
+        if !reverted_spans.is_empty() {
+            rlt_diags.retain(|d| !reverted_spans.contains(&(d.span.start, d.span.end)));
+        }
+        lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        rlt_diags.extend(l4_diags);
+        outputs.push(rlt_diags);
+        hyps.push(final_text);
+    }
+    let stats = finalize_latency(total_t0, items.len(), total_words, &mut lat_ms);
+    (outputs, hyps, stats)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "word/sentence counts fit cleanly in f64"
+)]
+fn finalize_latency(
+    total_t0: Instant,
+    n_items: usize,
+    total_words: usize,
+    lat_ms: &mut [f64],
+) -> LatencyStats {
     let total_secs = total_t0.elapsed().as_secs_f64().max(1e-9);
     let total_ms = total_secs * 1000.0;
     lat_ms.sort_by(f64::total_cmp);
-    let p50_ms = percentile(&lat_ms, 50);
-    let p95_ms = percentile(&lat_ms, 95);
-    let mean_ms = total_ms / items.len().max(1) as f64;
-    (
-        outputs,
-        LatencyStats {
-            total_ms,
-            mean_ms,
-            p50_ms,
-            p95_ms,
-            sentences_per_sec: items.len() as f64 / total_secs,
-            words_per_sec: total_words as f64 / total_secs,
-        },
-    )
+    LatencyStats {
+        total_ms,
+        mean_ms: total_ms / n_items.max(1) as f64,
+        p50_ms: percentile(lat_ms, 50),
+        p95_ms: percentile(lat_ms, 95),
+        sentences_per_sec: n_items as f64 / total_secs,
+        words_per_sec: total_words as f64 / total_secs,
+    }
 }
 
 fn percentile(sorted: &[f64], pct: usize) -> f64 {
@@ -744,6 +1113,7 @@ fn is_ported_java_rule(code: &str) -> bool {
             | "DE_AGREEMENT"
             | "DE_VERBAGREEMENT"
             | "DE_CASE"
+            | "COMMA_IN_FRONT_RELATIVE_CLAUSE"
     )
 }
 
@@ -828,9 +1198,12 @@ fn compute_report(
     opts: &Options,
     items: &[CorpusItem],
     rlt_outputs: &[Vec<Diagnostic>],
+    override_hyps: Option<&[String]>,
     lt_rows: Option<&[LtProbeRow]>,
     spell_loaded: bool,
     confusion_loaded: bool,
+    l4_loaded: bool,
+    l4_mode: Option<String>,
     latency: LatencyStats,
 ) -> EvalReport {
     let words: usize = items
@@ -1036,7 +1409,10 @@ fn compute_report(
     let has_gec = items
         .iter()
         .any(|i| i.tgt.is_some() || i.gold_edits.is_some());
-    let gec_ours = has_gec.then(|| score_gec_rlt(items, rlt_outputs));
+    let gec_ours = has_gec.then(|| match override_hyps {
+        Some(hyps) => score_gec_items(items, hyps),
+        None => score_gec_rlt(items, rlt_outputs),
+    });
     let gec_ref = if has_gec {
         lt_rows.map(|rows| score_gec_lt(items, rows))
     } else {
@@ -1052,6 +1428,8 @@ fn compute_report(
         chars,
         spell_artifact_loaded: spell_loaded,
         confusion_loaded,
+        l4_loaded,
+        l4_mode,
         latency,
         rlt: rlt_counts,
         lt: lt_counts,
@@ -1153,20 +1531,67 @@ fn parity_from_tally((tp, rlt_only, lt_only): (usize, usize, usize)) -> SpanPari
     }
 }
 
-/// Apply greedy non-overlapping top-1 edits `[start..end -> repl]` in document order.
-fn apply_top1_edits(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+struct AppliedEdit {
+    src_start: usize,
+    src_end: usize,
+    mid_start: usize,
+    mid_end: usize,
+}
+
+/// Apply greedy non-overlapping top-1 edits `[start..end -> repl]` in document order, returning
+/// the rewritten string and the applied edit offset map.
+fn apply_top1_edits_with_map(
+    text: &str,
+    mut edits: Vec<(usize, usize, String)>,
+) -> (String, Vec<AppliedEdit>) {
     edits.sort_by_key(|e| (e.0, e.1));
     let mut out = String::with_capacity(text.len());
+    let mut applied = Vec::new();
     let mut at = 0usize;
     for (s, e, repl) in edits {
         if s >= at && rlt_core::is_valid_span(text, s, e) {
             out.push_str(&text[at..s]);
+            let mid_start = out.len();
             out.push_str(&repl);
+            let mid_end = out.len();
+            applied.push(AppliedEdit {
+                src_start: s,
+                src_end: e,
+                mid_start,
+                mid_end,
+            });
             at = e;
         }
     }
     out.push_str(&text[at..]);
-    out
+    (out, applied)
+}
+
+fn remap_pos_to_src(pos: usize, applied: &[AppliedEdit], is_end: bool) -> usize {
+    let mut shift: isize = 0;
+    for ed in applied {
+        if pos < ed.mid_start {
+            break;
+        }
+        if pos < ed.mid_end {
+            return if is_end { ed.src_end } else { ed.src_start };
+        }
+        let src_len = isize::try_from(ed.src_end - ed.src_start).unwrap_or(0);
+        let mid_len = isize::try_from(ed.mid_end - ed.mid_start).unwrap_or(0);
+        shift += src_len - mid_len;
+    }
+    let mapped = isize::try_from(pos).unwrap_or(0) + shift;
+    usize::try_from(mapped.max(0)).unwrap_or(0)
+}
+
+fn remap_span_to_src(start: usize, end: usize, applied: &[AppliedEdit]) -> (usize, usize) {
+    let s = remap_pos_to_src(start, applied, false);
+    let e = remap_pos_to_src(end, applied, true);
+    (s, e.max(s))
+}
+
+fn apply_top1_edits(text: &str, edits: Vec<(usize, usize, String)>) -> String {
+    apply_top1_edits_with_map(text, edits).0
 }
 
 /// Extract minimal token-level edit spans from `src` to `tgt` via DP LCS.
@@ -1377,8 +1802,10 @@ fn format_summary(r: &EvalReport) -> String {
     );
     let _ = writeln!(
         out,
-        "runtime config: spell.rkyv={}, confusion.rkyv={}",
-        r.spell_artifact_loaded, r.confusion_loaded
+        "runtime config: spell.rkyv={}, confusion.rkyv={}, l4={}",
+        r.spell_artifact_loaded,
+        r.confusion_loaded,
+        r.l4_mode.as_deref().unwrap_or("off")
     );
     let _ = writeln!(
         out,
@@ -1590,5 +2017,18 @@ mod tests {
         assert_eq!(classify_lt("MORFOLOGIK_RULE_ES", true), LtKind::Spelling);
         assert_eq!(classify_lt("DE_AGREEMENT", true), LtKind::JavaOther);
         assert_eq!(classify_lt("CONFUSION_RULE", false), LtKind::Xml);
+    }
+
+    #[test]
+    fn remaps_sequential_l4_spans_to_original_text() {
+        let src = "Teh cat are happy.";
+        let (mid, applied) = apply_top1_edits_with_map(src, vec![(0, 3, "There".into())]);
+        assert_eq!(mid, "There cat are happy.");
+        let are_mid = mid.find("are").expect("are in mid");
+        let (s, e) = remap_span_to_src(are_mid, are_mid + 3, &applied);
+        assert_eq!(&src[s..e], "are");
+        // Span inside a rewritten edit clamps cleanly to the original edit span.
+        let (cs, ce) = remap_span_to_src(0, 5, &applied);
+        assert_eq!(&src[cs..ce], "Teh");
     }
 }

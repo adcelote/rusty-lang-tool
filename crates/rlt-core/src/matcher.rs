@@ -730,10 +730,11 @@ impl IrMatcher {
             }
         }
         let skip_first = self.first_group[ri].is_some();
+        let sent_tokens = &ctx.tokens[..ctx.sentence.end];
         let Some(end) = (if rule.is_fixed_linear {
             match_fixed_linear(
                 &rule.elements,
-                ctx.tokens,
+                sent_tokens,
                 start,
                 skip_first,
                 true,
@@ -745,7 +746,7 @@ impl IrMatcher {
             bufs.scratch.skip_immunized = true;
             match_elements_inner(
                 &rule.elements,
-                ctx.tokens,
+                sent_tokens,
                 start,
                 &mut bufs.scratch,
                 synth,
@@ -2004,6 +2005,9 @@ fn compile_suggestions(
     suggestions: &[IrSuggestion],
     synthesis: bool,
 ) -> Option<Vec<Option<CompiledSuggestion>>> {
+    if suggestions.is_empty() {
+        return Some(Vec::new());
+    }
     let compiled: Vec<Option<CompiledSuggestion>> = suggestions
         .iter()
         .map(|s| compile_suggestion(s, synthesis))
@@ -2189,7 +2193,7 @@ impl CompiledRegexpRule {
                         t.as_ref().is_some_and(CompiledSuggestion::deletes),
                     )
                 }));
-            if suggestions.is_empty() {
+            if suggestions.is_empty() && !self.suggestions.is_empty() {
                 continue;
             }
             out.push((
@@ -4542,17 +4546,29 @@ fn antipatterns_suppress(
     scratch: &mut MatchScratch,
 ) -> bool {
     scratch.skip_immunized = false;
+    let is_sent_start = |t: &Token| t.text.is_empty() && t.span.start == t.span.end;
+    let sent_lo = (0..=start.min(tokens.len().saturating_sub(1)))
+        .rev()
+        .find(|&k| is_sent_start(&tokens[k]))
+        .unwrap_or(0);
+    let sent_hi = (start.saturating_add(1)..tokens.len())
+        .find(|&k| is_sent_start(&tokens[k]))
+        .unwrap_or(tokens.len());
+    let sent_tokens = &tokens[..sent_hi];
     antipatterns.iter().any(|ap| {
         // Overlap requires the antipattern to start before the rule match ends, and to end after
         // it starts. A match from `from` ends by `from + reach` (every element at its longest run
-        // and skip), so it must start after `start - reach`. Trying every position from the text's
-        // start instead made long texts quadratic (64 000 characters took 4.5 s, 2026-11-24).
+        // and skip), so it must start after `start - reach`. Clamp to the enclosing sentence so
+        // `skip` antipatterns never suppress matches in the next sentence (matching LT's
+        // per-sentence `match(AnalyzedSentence)`), and avoid quadratic scans on long texts.
         let reach: usize = ap.elements.iter().map(|e| e.max + e.skip).sum();
-        (start.saturating_sub(reach)..end).any(|from| {
+        let lo = start.saturating_sub(reach).max(sent_lo);
+        let hi = end.min(sent_hi);
+        (lo..hi).any(|from| {
             let stop = if ap.is_fixed_linear {
                 match_fixed_linear(
                     &ap.elements,
-                    tokens,
+                    sent_tokens,
                     from,
                     false,
                     false,
@@ -4561,7 +4577,7 @@ fn antipatterns_suppress(
                 )
             } else {
                 scratch.reset(ap.elements.len());
-                match_elements_inner(&ap.elements, tokens, from, scratch, synth, false)
+                match_elements_inner(&ap.elements, sent_tokens, from, scratch, synth, false)
             };
             let Some(stop) = stop else {
                 return false;
@@ -4699,6 +4715,14 @@ fn substitute(text: &str, subst: &[(&str, String)]) -> String {
         .fold(text.to_owned(), |t, (from, to)| t.replace(from, to))
 }
 
+fn allows_empty(rule: &CompiledRule) -> bool {
+    rule.suggestions.is_empty()
+        && rule
+            .filter
+            .as_ref()
+            .is_none_or(|f| !f.supplies_suggestions())
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the match, its analysis and the filter's verdict all feed one diagnostic"
@@ -4779,7 +4803,7 @@ fn render(
         _ => (span, suggestions),
     };
     let mut msg = message(subst);
-    let mut allow_empty = false;
+    let mut allow_empty = allows_empty(rule);
     if let Some(f) = rule.filter.as_ref().filter(|f| f.is_post_render()) {
         let lasts = last_tokens(captures);
         let outcome = apply_post_filter(
@@ -4808,14 +4832,60 @@ fn render(
     if suggestions.is_empty() && !allow_empty {
         return None;
     }
-    Some(Diagnostic {
+    Some(finalize_diagnostic(
+        rule,
+        text,
+        tokens,
+        sentence.start,
+        mtok_start,
+        span,
+        msg,
+        suggestions,
+    ))
+}
+
+/// Mirror LT 6.8 `PatternRuleMatcher`: when a rule's suggestions start with `,` (e.g.
+/// `<suggestion>, pero</suggestion>`, `<suggestion>, and</suggestion>`, `<suggestion>, ob</suggestion>`),
+/// extend `span.start` back over the preceding whitespace to the previous token's end so
+/// replacing `span` produces `", word"` instead of `" , word"`.
+#[allow(clippy::too_many_arguments)]
+fn finalize_diagnostic(
+    rule: &CompiledRule,
+    text: &str,
+    tokens: &[Token],
+    sentence_start: usize,
+    mtok_start: usize,
+    mut span: Span,
+    message: String,
+    suggestions: Vec<Suggestion>,
+) -> Diagnostic {
+    let has_leading_comma = suggestions.iter().any(|s| s.replacement.starts_with(','));
+    let all_comma_or_space = suggestions
+        .iter()
+        .all(|s| s.replacement.starts_with(',') || s.replacement.starts_with(' '));
+    if mtok_start > sentence_start
+        && span.start == tokens[mtok_start].span.start
+        && has_leading_comma
+        && all_comma_or_space
+    {
+        let prev = &tokens[mtok_start - 1];
+        if prev.span.start < prev.span.end
+            && prev.span.end < span.start
+            && text
+                .get(prev.span.end..span.start)
+                .is_some_and(|gap| gap.chars().all(char::is_whitespace))
+        {
+            span.start = prev.span.end;
+        }
+    }
+    Diagnostic {
         span,
         code: rule.id.clone(),
-        message: msg,
+        message,
         suggestions,
         source: Source::Grammar,
         priority: rule.priority,
-    })
+    }
 }
 
 fn apply_post_filter(
@@ -10205,5 +10275,172 @@ mod tests {
         assert_eq!(tokens[1].tags, ["SENT_END", "UNKNOWN"]);
         assert_eq!(tokens[2].tags, ["JJ"]);
         assert_eq!(tokens[3].tags, ["UNKNOWN"]);
+    }
+
+    #[test]
+    fn antipattern_does_not_cross_sentence_boundary() {
+        let mut ap_first = lit("ist");
+        if let Construct::Token(ref mut tp) = ap_first {
+            tp.skip = Some(5);
+        }
+        let ap = compile_antipattern(&[ap_first, lit("das"), lit("beste")])
+            .expect("compile antipattern");
+        let sent_start = |pos| Token {
+            text: String::new(),
+            span: Span {
+                start: pos,
+                end: pos,
+            },
+            tags: vec!["SENT_START".to_owned()],
+            ..Default::default()
+        };
+        let w = |t: &str, s: usize| Token {
+            text: t.to_owned(),
+            span: Span {
+                start: s,
+                end: s + t.len(),
+            },
+            ..Default::default()
+        };
+        let mut scratch = MatchScratch::default();
+
+        // Cross-sentence: "ist" is in sentence 1, "das beste" is in sentence 2 -> NOT suppressed.
+        let cross = vec![
+            sent_start(0),
+            w("ist", 0),
+            w("weg", 4),
+            w(".", 7),
+            sent_start(9),
+            w("das", 9),
+            w("beste", 13),
+            w(".", 18),
+        ];
+        assert!(
+            !antipatterns_suppress(
+                std::slice::from_ref(&ap),
+                &cross,
+                5,
+                7,
+                &[Some((5, 7))],
+                None,
+                &mut scratch
+            ),
+            "antipattern must not cross SENT_START boundary"
+        );
+
+        // Same-sentence: "ist ... das beste" within sentence 1 -> suppressed.
+        let same = vec![
+            sent_start(0),
+            w("ist", 0),
+            w("doch", 4),
+            w("das", 9),
+            w("beste", 13),
+            w(".", 18),
+        ];
+        assert!(
+            antipatterns_suppress(
+                std::slice::from_ref(&ap),
+                &same,
+                3,
+                5,
+                &[Some((3, 5))],
+                None,
+                &mut scratch
+            ),
+            "same-sentence antipattern must still suppress"
+        );
+    }
+
+    #[test]
+    fn leading_comma_suggestion_includes_preceding_space() {
+        let rule = Rule {
+            id: "COMMA_PERO".to_owned(),
+            pattern: vec![lit("pero")],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![IrSuggestion {
+                parts: vec![SugPart::Text(", pero".to_owned())],
+            }],
+            priority: 0,
+        };
+        let matcher = IrMatcher::new(&[rule]);
+        let w = |t: &str, s: usize| Token {
+            text: t.to_owned(),
+            span: Span {
+                start: s,
+                end: s + t.len(),
+            },
+            ..Default::default()
+        };
+        let sent_start = |pos| Token {
+            text: String::new(),
+            span: Span {
+                start: pos,
+                end: pos,
+            },
+            tags: vec!["SENT_START".to_owned()],
+            ..Default::default()
+        };
+        let text = "algo pero no";
+        let analysis = Analysis {
+            tokens: vec![sent_start(0), w("algo", 0), w("pero", 5), w("no", 10)],
+        };
+        let diags = matcher.grammar_diagnostics(text, &analysis);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(&text[diags[0].span.start..diags[0].span.end], " pero");
+        assert_eq!(diags[0].suggestions[0].replacement, ", pero");
+
+        // No whitespace before token (`(pero`) -> keep original span untouched.
+        let tight_text = "(pero no";
+        let tight = Analysis {
+            tokens: vec![sent_start(0), w("(", 0), w("pero", 1), w("no", 6)],
+        };
+        let tight_diags = matcher.grammar_diagnostics(tight_text, &tight);
+        assert_eq!(tight_diags.len(), 1);
+        assert_eq!(
+            &tight_text[tight_diags[0].span.start..tight_diags[0].span.end],
+            "pero"
+        );
+
+        // Mixed `[", pero", " sino"]` (as in ES `YA_QUE`) -> shifts over space.
+        let mixed_spaced = IrMatcher::new(&[Rule {
+            id: "YA_QUE".to_owned(),
+            pattern: vec![lit("pero")],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![
+                IrSuggestion {
+                    parts: vec![SugPart::Text(", pero".to_owned())],
+                },
+                IrSuggestion {
+                    parts: vec![SugPart::Text(" sino".to_owned())],
+                },
+            ],
+            priority: 0,
+        }]);
+        let ms_diags = mixed_spaced.grammar_diagnostics(text, &analysis);
+        assert_eq!(&text[ms_diags[0].span.start..ms_diags[0].span.end], " pero");
+
+        // Mixed `[", pero", "sino"]` (bare word without space) -> keeps span untouched.
+        let mixed_bare = IrMatcher::new(&[Rule {
+            id: "MIXED_BARE".to_owned(),
+            pattern: vec![lit("pero")],
+            antipatterns: vec![],
+            message: String::new(),
+            suggestions: vec![
+                IrSuggestion {
+                    parts: vec![SugPart::Text(", pero".to_owned())],
+                },
+                IrSuggestion {
+                    parts: vec![SugPart::Text("sino".to_owned())],
+                },
+            ],
+            priority: 0,
+        }]);
+        let bare_diags = mixed_bare.grammar_diagnostics(text, &analysis);
+        assert_eq!(
+            &text[bare_diags[0].span.start..bare_diags[0].span.end],
+            "pero"
+        );
     }
 }

@@ -49,6 +49,9 @@ pub struct ConfusionChecker {
     /// `(leftPOS_idx, member_idx)` → count, and `(member_idx, rightPOS_idx)` → count.
     left_pos: HashMap<(u32, u32), u32>,
     right_pos: HashMap<(u32, u32), u32>,
+    /// Censored count floor for missing bigrams (`1.0` for untruncated tables or tiny synthetic
+    /// models; `min_nonzero_bigram_count` for frequency-truncated tables like Norvig EN).
+    bigram_floor: f64,
 }
 
 impl ConfusionChecker {
@@ -73,6 +76,20 @@ impl ConfusionChecker {
         // even for a hand-built model (cheap: a single near-sorted pass at load time).
         let mut bigrams = model.bigrams.clone();
         bigrams.sort_unstable();
+        // Frequency-truncated tables (e.g. Norvig `count_2w.txt`, floored at 100k raw) omit low-count
+        // bigrams entirely; treating them as 0 inflates log-ratios by ~10 nats. Only infer the
+        // floor on real tables so tiny hand-built unit-test models keep Laplace smoothing.
+        let bigram_floor = if bigrams.len() >= 1000 {
+            let min_bg = bigrams
+                .iter()
+                .map(|&(_, _, c)| c)
+                .filter(|&c| c > 0)
+                .min()
+                .unwrap_or(1);
+            f64::from(min_bg)
+        } else {
+            SMOOTH
+        };
         Self {
             alternatives,
             // `vocab.len()` is bounded by the artifact builder's `u32` indices, so the cast is total.
@@ -94,6 +111,7 @@ impl ConfusionChecker {
                 .iter()
                 .map(|&(m, p, c)| ((m, p), c))
                 .collect(),
+            bigram_floor,
         }
     }
 
@@ -108,6 +126,7 @@ impl ConfusionChecker {
             bigrams: Vec::new(),
             left_pos: HashMap::new(),
             right_pos: HashMap::new(),
+            bigram_floor: SMOOTH,
         }
     }
 
@@ -133,6 +152,25 @@ impl ConfusionChecker {
             .map_or(0, |i| self.bigrams[i].2)
     }
 
+    /// Conservative log-ratio `ln(alt) − ln(word)` under left-censoring at `bigram_floor`:
+    /// - Both zero (censored/unseen): `0.0` (uninformative — do not penalise rare neighbours).
+    /// - Only `word` zero: censor `word` *up* to `bigram_floor` so an omitted bigram never inflates
+    ///   the ratio by ~10 nats.
+    /// - Only `alt` zero: keep `alt` at `SMOOTH` (`1.0`) so an unseen alternative is never inflated
+    ///   up to the truncation floor (e.g. `looks bets` vs attested `looks best`).
+    fn pair_log_ratio(&self, c_alt: u32, c_word: u32) -> f64 {
+        if c_alt == 0 && c_word == 0 {
+            return 0.0;
+        }
+        let a = if c_alt == 0 { SMOOTH } else { f64::from(c_alt) };
+        let w = if c_word == 0 {
+            self.bigram_floor
+        } else {
+            f64::from(c_word)
+        };
+        a.ln() - w.ln()
+    }
+
     fn unigram_smoothed(&self, w: &str) -> f64 {
         let count = self
             .idx(w)
@@ -142,18 +180,21 @@ impl ConfusionChecker {
         f64::from(count) + SMOOTH
     }
 
-    /// `log P(alt | context) − log P(word | context)` under a bigram model with add-one smoothing.
-    /// On the left side `count(left)` cancels; on the right side the conditionals normalise by the
-    /// candidates' unigram counts (so a generally-common word does not win on raw frequency).
+    /// `log P(alt | context) − log P(word | context)` under a bigram model with censored-floor
+    /// smoothing for missing bigrams. On the left side `count(left)` cancels; on the right side
+    /// the conditionals normalise by the candidates' unigram counts (so a generally-common word
+    /// does not win on raw frequency).
     fn log_ratio(&self, left: Option<&str>, word: &str, right: Option<&str>, alt: &str) -> f64 {
         let mut lr = 0.0;
         if let Some(l) = left {
-            lr += (f64::from(self.bigram(l, alt)) + SMOOTH).ln()
-                - (f64::from(self.bigram(l, word)) + SMOOTH).ln();
+            lr += self.pair_log_ratio(self.bigram(l, alt), self.bigram(l, word));
         }
         if let Some(r) = right {
-            lr += ((f64::from(self.bigram(alt, r)) + SMOOTH) / self.unigram_smoothed(alt)).ln()
-                - ((f64::from(self.bigram(word, r)) + SMOOTH) / self.unigram_smoothed(word)).ln();
+            let (ca, cw) = (self.bigram(alt, r), self.bigram(word, r));
+            if ca != 0 || cw != 0 {
+                lr += self.pair_log_ratio(ca, cw)
+                    - (self.unigram_smoothed(alt).ln() - self.unigram_smoothed(word).ln());
+            }
         }
         lr
     }
@@ -168,21 +209,28 @@ impl ConfusionChecker {
     /// (context-disambiguated) POS instead of their surface words — so it still discriminates even
     /// when the exact word bigram was unseen. Generalises e.g. "the/to before a noun".
     fn pos_log_ratio(&self, lpos: Option<&str>, word: &str, rpos: Option<&str>, alt: &str) -> f64 {
-        // `(a, b)` → count via the interned indices; an unseen token (or POS) ⇒ 0.
-        let count = |map: &HashMap<(u32, u32), u32>, a: &str, b: &str| -> f64 {
-            let (Some(ia), Some(ib)) = (self.idx(a), self.idx(b)) else {
-                return 0.0;
-            };
-            f64::from(map.get(&(ia, ib)).copied().unwrap_or(0))
+        let count = |map: &HashMap<(u32, u32), u32>, a: &str, b: &str| -> u32 {
+            self.idx(a)
+                .zip(self.idx(b))
+                .and_then(|k| map.get(&k).copied())
+                .unwrap_or(0)
         };
         let mut lr = 0.0;
         if let Some(p) = lpos {
-            lr += (count(&self.left_pos, p, alt) + SMOOTH).ln()
-                - (count(&self.left_pos, p, word) + SMOOTH).ln();
+            lr += self.pair_log_ratio(
+                count(&self.left_pos, p, alt),
+                count(&self.left_pos, p, word),
+            );
         }
         if let Some(p) = rpos {
-            lr += (count(&self.right_pos, alt, p) + SMOOTH).ln()
-                - (count(&self.right_pos, word, p) + SMOOTH).ln();
+            let (ca, cw) = (
+                count(&self.right_pos, alt, p),
+                count(&self.right_pos, word, p),
+            );
+            if ca != 0 || cw != 0 {
+                lr += self.pair_log_ratio(ca, cw)
+                    - (self.unigram_smoothed(alt).ln() - self.unigram_smoothed(word).ln());
+            }
         }
         lr
     }
@@ -200,8 +248,13 @@ impl GrammarChecker for ConfusionChecker {
             let Some(alts) = self.alternatives.get(word) else {
                 continue;
             };
-            // Only plain words, and skip contraction heads (the "they" of a "they"+"'re" split).
-            if !is_word(word) || tokens.get(i + 1).is_some_and(|t| t.text.starts_with('\'')) {
+            // Only plain words, and skip contraction heads (the "they" of a "they"+"'re" split,
+            // including curly apostrophes `’` and backticks `` ` `` used by learner corpora).
+            if !is_word(word)
+                || tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.text.starts_with(['\'', '’', '`']))
+            {
                 continue;
             }
             // Word-only neighbours (punctuation contributes no usable word context).
@@ -230,8 +283,11 @@ impl GrammarChecker for ConfusionChecker {
                     if self.evidence(left, alt, right) < MIN_EVIDENCE {
                         return None;
                     }
-                    let lr = self.log_ratio(left, word, right, alt)
-                        + self.pos_log_ratio(lpos, word, rpos, alt);
+                    let word_lr = self.log_ratio(left, word, right, alt);
+                    if word_lr < 0.0 {
+                        return None;
+                    }
+                    let lr = word_lr + self.pos_log_ratio(lpos, word, rpos, alt);
                     (lr >= log_threshold(*factor)).then_some((alt, lr))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1));
@@ -245,7 +301,9 @@ impl GrammarChecker for ConfusionChecker {
                         replacement: recase(&tokens[i].text, alt),
                     }],
                     source: Source::Statistical,
-                    priority: 0,
+                    // Yield to deterministic L2 rules when spans overlap, while staying above
+                    // picky rules (`i32::MIN` range).
+                    priority: -100,
                 });
             }
         }
@@ -338,5 +396,164 @@ mod tests {
         // Neither "blorp their" nor "blorp there" is attested → no decision.
         let diags = checker.grammar_diagnostics("", &analysis(&["blorp", "their"]));
         assert_eq!(diags, [], "expected no diagnostics, got {diags:?}");
+    }
+
+    #[test]
+    fn right_pos_normalizes_by_unigram_and_low_priority() {
+        // vocab: word=0 ("if"), alt=1 ("of"), ctx=2 ("there"), rpos=3 ("EX").
+        // Same conditional right-POS rate (10% of unigram count), but "of" is 100x more frequent.
+        // Without unigram normalization, right_pos would falsely add ln(100) ≈ 4.6 toward "of".
+        let model = ConfusionModel {
+            pairs: vec![ConfusionPair {
+                a: "if".to_owned(),
+                b: "of".to_owned(),
+                factor: 1000.0,
+                symmetric: true,
+            }],
+            vocab: vec![
+                "if".to_owned(),
+                "of".to_owned(),
+                "there".to_owned(),
+                "EX".to_owned(),
+            ],
+            unigrams: vec![(0, 100_000), (1, 10_000_000)],
+            bigrams: vec![(0, 2, 10_000), (1, 2, 1_000_000)],
+            left_pos: vec![],
+            right_pos: vec![(0, 3, 10_000), (1, 3, 1_000_000)],
+        };
+        let checker = ConfusionChecker::new(&model);
+        let mut a = analysis(&["if", "there"]);
+        a.tokens[1].tags = vec!["EX".to_owned()];
+        let diags = checker.grammar_diagnostics("", &a);
+        assert_eq!(
+            diags,
+            [],
+            "unigram bias must not trigger CONFUSION: {diags:?}"
+        );
+
+        let m = self::model();
+        let c = ConfusionChecker::new(&m);
+        let d = c.grammar_diagnostics("", &analysis(&["over", "their"]));
+        assert_eq!(d[0].priority, -100);
+    }
+
+    #[test]
+    fn truncated_table_uses_inferred_bigram_floor() {
+        // Simulate a frequency-truncated table (1000+ bigrams, minimum count 20_000).
+        // Unseen "they fire" must be censored at 20_000 rather than 1.0 so "the fire" (900_000)
+        // does not blow up the log-ratio past LOGR_MAX (6.5) when paired with "if they" > "if the".
+        let mut bigrams = Vec::with_capacity(1005);
+        bigrams.push((2, 0, 6_000_000)); // if they
+        bigrams.push((2, 1, 2_000_000)); // if the
+        bigrams.push((1, 3, 900_000)); // the fire (they fire = 0, censored below 20_000)
+        for i in 0..1000u32 {
+            bigrams.push((10 + i, 10 + i, 20_000));
+        }
+        let mut vocab = vec![
+            "they".to_owned(),
+            "the".to_owned(),
+            "if".to_owned(),
+            "fire".to_owned(),
+        ];
+        for i in 0..1000u32 {
+            vocab.push(format!("pad{i}"));
+        }
+        let model = ConfusionModel {
+            pairs: vec![ConfusionPair {
+                a: "they".to_owned(),
+                b: "the".to_owned(),
+                factor: 1e6,
+                symmetric: true,
+            }],
+            vocab,
+            unigrams: vec![(0, 10_000_000), (1, 10_000_000)],
+            bigrams,
+            left_pos: vec![],
+            right_pos: vec![],
+        };
+        let checker = ConfusionChecker::new(&model);
+        assert!((checker.bigram_floor - 20_000.0).abs() < f64::EPSILON);
+        let diags = checker.grammar_diagnostics("", &analysis(&["if", "they", "fire"]));
+        assert_eq!(
+            diags,
+            [],
+            "truncated zero bigram must not trigger false positive: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn asymmetric_censoring_does_not_inflate_missing_alt() {
+        // Simulate a truncated model (floor = 20_000) where "looks best" is attested,
+        // "looks bets" is missing (0), and "bets on" has a higher conditional rate than "best on".
+        // Censoring missing alt up to floor would let "bets" win; keeping alt at 1.0 prevents it.
+        let mut bigrams = Vec::with_capacity(1005);
+        bigrams.push((2, 0, 25_000)); // looks best
+        bigrams.push((0, 3, 100_000)); // best on
+        bigrams.push((1, 3, 40_000)); // bets on
+        for i in 0..1000u32 {
+            bigrams.push((10 + i, 10 + i, 20_000));
+        }
+        let mut vocab = vec![
+            "best".to_owned(),
+            "bets".to_owned(),
+            "looks".to_owned(),
+            "on".to_owned(),
+        ];
+        for i in 0..1000u32 {
+            vocab.push(format!("pad{i}"));
+        }
+        let model = ConfusionModel {
+            pairs: vec![ConfusionPair {
+                a: "best".to_owned(),
+                b: "bets".to_owned(),
+                factor: 1e7,
+                symmetric: true,
+            }],
+            vocab,
+            unigrams: vec![(0, 370_000_000), (1, 3_600_000)],
+            bigrams,
+            left_pos: vec![],
+            right_pos: vec![],
+        };
+        let checker = ConfusionChecker::new(&model);
+        let diags = checker.grammar_diagnostics("", &analysis(&["looks", "best", "on"]));
+        assert_eq!(
+            diags,
+            [],
+            "unseen left alt bigram must not lose to attested word: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn zero_zero_right_context_skips_unigram_bias() {
+        // Left context strongly favours "alt" (factor = 1e6 -> threshold 3.5), while the right
+        // neighbour is completely unseen for both words (0, 0). Previously `(1/u_alt)/(1/u_word)`
+        // subtracted `ln(1000) ≈ 6.91`, suppressing recovery of the common target word.
+        let model = ConfusionModel {
+            pairs: vec![ConfusionPair {
+                a: "rare".to_owned(),
+                b: "common".to_owned(),
+                factor: 1e6,
+                symmetric: true,
+            }],
+            vocab: vec![
+                "rare".to_owned(),
+                "common".to_owned(),
+                "in".to_owned(),
+                "zzzz".to_owned(),
+            ],
+            unigrams: vec![(0, 10_000), (1, 10_000_000)],
+            bigrams: vec![(2, 0, 1_000), (2, 1, 100_000)],
+            left_pos: vec![],
+            right_pos: vec![],
+        };
+        let checker = ConfusionChecker::new(&model);
+        let diags = checker.grammar_diagnostics("", &analysis(&["in", "rare", "zzzz"]));
+        assert_eq!(
+            diags.len(),
+            1,
+            "expected 0/0 right context to be neutral: {diags:?}"
+        );
+        assert_eq!(diags[0].suggestions[0].replacement, "common");
     }
 }

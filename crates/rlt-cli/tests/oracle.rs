@@ -608,15 +608,16 @@ fn de_l3_confusion_precision_recall() {
         "ORACLE [de l3]: recall {tp}/{total} over {} sentences / {perturbations} perturbations; {fp} false positives",
         sentences.len(),
     );
-    // Measured with LanguageTool's own German n-grams (via tools/NgramDump.java): 1774/2925 = 60.6%
-    // recovered, 43 false positives. Floors guard both (a Leipzig fallback drops recall to ~1.9%).
+    // Measured with LanguageTool's own German n-grams (via tools/NgramDump.java) after Bayes
+    // right_pos normalization, u64/case-fold aggregation, and word_lr gating: 2168/2920 = 74.2%
+    // recovered, 35 false positives (up from 1774/2925 = 60.6%, 43 FP).
     assert!(
-        tp >= 1500,
-        "de L3 recall regressed: recovered {tp}; expected >= 1500"
+        tp >= 2100,
+        "de L3 recall regressed: recovered {tp}; expected >= 2100"
     );
     assert!(
-        fp <= 120,
-        "de L3 false positives regressed: {fp}; expected <= 120"
+        fp <= 40,
+        "de L3 false positives regressed: {fp}; expected <= 40"
     );
 }
 
@@ -761,14 +762,16 @@ fn es_l3_confusion_precision_recall() {
         "ORACLE [es l3]: recall {tp}/{total} over {} sentences / {perturbations} perturbations; {fp} false positives",
         sentences.len(),
     );
-    // Floors set just below the first measured values (filled after the build).
+    // Measured with LT's Spanish n-grams after exact Bayes right_pos normalization, u64/case-fold
+    // aggregation, and word_lr gating: 54/79 recovered, 1 false positive over 6399 sentences.
+    // The prior >=60 placeholder relied on un-normalized right_pos inflating `casa` (17.5x `caza`).
     assert!(
-        tp >= 60,
-        "es L3 recall regressed: recovered {tp}; expected >= 60"
+        tp >= 50,
+        "es L3 recall regressed: recovered {tp}; expected >= 50"
     );
     assert!(
-        fp <= 20,
-        "es L3 false positives regressed: {fp}; expected <= 20"
+        fp <= 5,
+        "es L3 false positives regressed: {fp}; expected <= 5"
     );
 }
 

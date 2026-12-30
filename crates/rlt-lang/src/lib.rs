@@ -574,6 +574,11 @@ impl LangConfig {
     pub fn confusion_path(&self) -> String {
         format!("resources/{}/confusion.rkyv", self.code)
     }
+    /// Optional compact bigram language model path for contextual L1 spelling reranking.
+    #[must_use]
+    pub fn spell_lm_path(&self) -> String {
+        format!("resources/{}/spell-lm.rkyv", self.code)
+    }
     /// The L4 neural-tagger artifact directory (English only).
     #[must_use]
     pub fn l4_dir(&self) -> String {
@@ -621,6 +626,21 @@ impl LangConfig {
     #[must_use]
     pub fn grammar_xml_path(&self) -> String {
         format!("{}/grammar.xml", self.lt_rules_dir())
+    }
+    /// Additional LT XML rule files loaded after `grammar.xml` (`style.xml`, plus default-variant
+    /// `en-US/{grammar,style}.xml` for English and `de-DE-AT/grammar.xml` for German). Appended in
+    /// order so `grammar.xml` rule indices used by the oracle stay unchanged.
+    #[must_use]
+    pub fn extra_grammar_xml_paths(&self) -> Vec<String> {
+        let dir = self.lt_rules_dir();
+        let mut paths = vec![format!("{dir}/style.xml")];
+        if self.code == "en" {
+            paths.push(format!("{dir}/en-US/grammar.xml"));
+            paths.push(format!("{dir}/en-US/style.xml"));
+        } else if self.code == "de" {
+            paths.push(format!("{dir}/de-DE-AT/grammar.xml"));
+        }
+        paths
     }
     /// Path of this language's `disambiguation.xml` in the LT checkout.
     #[must_use]

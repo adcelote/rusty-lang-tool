@@ -101,6 +101,16 @@ pub fn resource_paths(lang: &str) -> Option<Vec<&'static str>> {
     Some(paths)
 }
 
+/// Optional resource paths that enhance ranking when present in the runtime jars (without
+/// breaking older `spell.rkyv` artifacts that omit them).
+#[must_use]
+pub fn optional_resource_paths(lang: &str) -> Vec<&'static str> {
+    match lang {
+        "de" => vec![german::FREQ_DICT, german::FREQ_INFO],
+        _ => Vec::new(),
+    }
+}
+
 /// The verbs whose forms German's `LineExpander` needs (`ab_reisen` lines name `reisen`), read
 /// from `data`'s word lists; `cargo xtask build-spell` stores their forms in
 /// [`SpellData::verb_forms`].
@@ -206,6 +216,139 @@ impl LtSpelling {
             Checker::German(g) => g.is_misspelled(word),
             Checker::Spanish(s) => s.is_misspelled(word),
         }
+    }
+
+    /// Whether `phrase` is an exact entry in the language's plain-text spelling/ignore lists
+    /// (such as multi-word proper names in `spelling_global.txt`), bypassing single-token
+    /// heuristics like `ignore_numbers`, `ignore_camel_case`, and `ignore_all_uppercase`.
+    #[must_use]
+    pub fn is_known_multiword(&self, phrase: &str) -> bool {
+        match &self.checker {
+            Checker::English(e) => e.is_known_multiword(phrase),
+            Checker::German(g) => g.is_known_multiword(phrase),
+            Checker::Spanish(s) => s.is_known_multiword(phrase),
+        }
+    }
+
+    /// Frequency class 0..=25 from the language's binary Morfologik dictionary (`getFrequency`),
+    /// or `0` when unavailable (e.g. older German `spell.rkyv` artifacts without `de_DE.dict`).
+    #[must_use]
+    pub fn word_frequency(&self, word: &str) -> i32 {
+        match &self.checker {
+            Checker::English(e) => e.frequency(word),
+            Checker::German(g) => g.frequency(word),
+            Checker::Spanish(s) => s.frequency(word),
+        }
+    }
+
+    /// Distinct dictionary entries matching `word` ignoring single-character case (e.g.
+    /// `Youtube` -> `YouTube`, `ipod` -> `iPod`).
+    #[must_use]
+    pub fn exact_case_variants(&self, word: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut collect = |dict: &rlt_morfologik::Dictionary| {
+            for cand in rlt_morfologik::speller::exact_case_variants(dict, word) {
+                if cand != word && !self.is_misspelled(&cand) && !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        };
+        match &self.checker {
+            Checker::English(e) => {
+                collect(e.binary_dict());
+                if let Some(plain) = e.plain_dict() {
+                    collect(plain);
+                }
+            }
+            Checker::German(g) => {
+                if let Some(freq) = g.freq_dict() {
+                    collect(freq);
+                }
+            }
+            Checker::Spanish(s) => {
+                collect(s.binary_dict());
+                if let Some(plain) = s.plain_dict() {
+                    collect(plain);
+                }
+            }
+        }
+        out
+    }
+
+    /// Fallback suggestions from the language's binary Morfologik dictionary (using LT's
+    /// `replacement-pairs`, `equivalent-chars`, and frequency classes) filtered through
+    /// [`Self::is_misspelled`]. Intended for words where the primary edit-1/edit-2 search yields
+    /// zero candidates (e.g. words absent from `tagger.rkyv` or needing LT replacement pairs).
+    #[must_use]
+    pub fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+        let dict = match &self.checker {
+            Checker::English(e) => Some(e.binary_dict()),
+            Checker::German(g) => g.freq_dict(),
+            Checker::Spanish(s) => Some(s.binary_dict()),
+        };
+        let Some(dict) = dict else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let word_starts_hyphen = word.starts_with('-');
+        let word_ends_hyphen = word.ends_with('-');
+        let ok_cand = |cand: &str, word: &str| {
+            cand != word
+                && (word_starts_hyphen || !cand.starts_with('-'))
+                && (word_ends_hyphen || !cand.ends_with('-'))
+                && !self.is_misspelled(cand)
+        };
+        if let Ok(mut s1) = rlt_morfologik::speller::Speller::new(dict, 1) {
+            for cand in s1.find_replacements(word) {
+                if ok_cand(&cand, word) && !out.contains(&cand) {
+                    out.push(cand);
+                    if out.len() >= 5 {
+                        return out;
+                    }
+                }
+            }
+        }
+        let word_len = word.chars().count();
+        if out.is_empty() && word_len >= 3 {
+            if let Ok(mut s2) = rlt_morfologik::speller::Speller::new(dict, 2) {
+                let first_lc = word.chars().next().map(char::to_lowercase);
+                let same_first = |cand: &str| {
+                    first_lc
+                        .clone()
+                        .zip(cand.chars().next().map(char::to_lowercase))
+                        .is_some_and(|(a, b)| a.eq(b))
+                };
+                for cand in s2.find_replacements(word) {
+                    if ok_cand(&cand, word) && !out.contains(&cand) {
+                        out.push(cand);
+                        if out.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+                // On distance-2 fallbacks, prefer candidates keeping the initial letter (e.g.
+                // `kriminale` -> `kriminelle` ahead of higher-frequency `originale`).
+                out.sort_by_key(|c| !same_first(c));
+                out.truncate(5);
+            }
+        }
+        // Mirror LT 6.8 `MorfologikSpellerRule.getSuggestions`: fall back to edit distance 3 when
+        // distances 1 and 2 find nothing for words of length >= 5 (e.g. `Unforturntly` ->
+        // `Unfortunately`, `errounuosly` -> `erroneously`, `chracterictcs` -> `characteristics`).
+        // Guard the upper length so pathological compounds don't blow up `SEARCH_BUDGET`.
+        if out.is_empty() && (5..=24).contains(&word_len) {
+            if let Ok(mut s3) = rlt_morfologik::speller::Speller::new(dict, 3) {
+                for cand in s3.find_replacements(word) {
+                    if ok_cand(&cand, word) && !out.contains(&cand) {
+                        out.push(cand);
+                        if out.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// `MultitokenSpeller.getSuggestions(original, accepted_by_speller)`: suggestions for a phrase,

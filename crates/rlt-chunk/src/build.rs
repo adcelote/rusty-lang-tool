@@ -360,9 +360,7 @@ pub fn build_artifact(
     chunk: &Package,
 ) -> Result<Vec<u8>, BuildError> {
     let data = build_data(token, pos, chunk)?;
-    rkyv::to_bytes::<rkyv::rancor::Error>(&data)
-        .map(|b| b.to_vec())
-        .map_err(|e| BuildError::Serialize(e.to_string()))
+    crate::artifact::serialize_chunker_q16(&data).map_err(BuildError::Serialize)
 }
 
 /// [`build_artifact`] without the serialization.

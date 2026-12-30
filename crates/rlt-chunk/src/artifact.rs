@@ -98,6 +98,131 @@ pub struct ChunkerData {
     pub chunker_beam: u32,
 }
 
+/// Magic header (inside the [`rlt_ir::GZIP_MAGIC`] envelope) marking symmetric `i16`-quantized
+/// chunker artifacts (`RLCH2\0\0\0`). Artifacts without this prefix fall back to legacy `f64`
+/// [`ChunkerData`].
+const COMPACT_CHUNKER_MAGIC: &[u8; 8] = b"RLCH2\0\0\0";
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone)]
+struct GisDataQ16 {
+    outcomes: Interned,
+    preds: Interned,
+    patterns: Vec<Vec<u8>>,
+    pattern_counts: Vec<u32>,
+    /// Symmetric quantization scale: `param ≈ (q as f64) * scale`.
+    scale: f64,
+    /// Quantized parameters in `[-32767, 32767]`.
+    params_q16: Vec<i16>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone)]
+struct ChunkerDataQ16 {
+    format: u32,
+    tokenizer: GisDataQ16,
+    tokenizer_alnum_optimization: bool,
+    pos: GisDataQ16,
+    pos_beam: u32,
+    tag_dict_words: Interned,
+    tag_dict_tags: Vec<Vec<u16>>,
+    chunker: GisDataQ16,
+    chunker_beam: u32,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn quantize_gis(g: &GisData) -> GisDataQ16 {
+    let max_abs = g
+        .params
+        .iter()
+        .copied()
+        .map(f64::abs)
+        .fold(0.0f64, f64::max);
+    let scale = if max_abs > 0.0 {
+        max_abs / 32767.0
+    } else {
+        1.0
+    };
+    let params_q16 = g
+        .params
+        .iter()
+        .map(|&v| (v / scale).round().clamp(-32767.0, 32767.0) as i16)
+        .collect();
+    GisDataQ16 {
+        outcomes: g.outcomes.clone(),
+        preds: g.preds.clone(),
+        patterns: g.patterns.clone(),
+        pattern_counts: g.pattern_counts.clone(),
+        scale,
+        params_q16,
+    }
+}
+
+fn dequantize_gis(q: GisDataQ16) -> Result<GisData, String> {
+    if !q.scale.is_finite() || q.scale <= 0.0 {
+        return Err(format!("invalid chunker scale {}", q.scale));
+    }
+    let params = q
+        .params_q16
+        .into_iter()
+        .map(|v| f64::from(v) * q.scale)
+        .collect();
+    Ok(GisData {
+        outcomes: q.outcomes,
+        preds: q.preds,
+        patterns: q.patterns,
+        pattern_counts: q.pattern_counts,
+        params,
+    })
+}
+
+/// Serialize `data` with symmetric `i16` parameter quantization (`RLCH2`) inside an
+/// [`rlt_ir::GZIP_MAGIC`] envelope.
+///
+/// # Errors
+/// Returns an error message if serialization or gzip compression fails.
+pub fn serialize_chunker_q16(data: &ChunkerData) -> Result<Vec<u8>, String> {
+    let compact = ChunkerDataQ16 {
+        format: data.format,
+        tokenizer: quantize_gis(&data.tokenizer),
+        tokenizer_alnum_optimization: data.tokenizer_alnum_optimization,
+        pos: quantize_gis(&data.pos),
+        pos_beam: data.pos_beam,
+        tag_dict_words: data.tag_dict_words.clone(),
+        tag_dict_tags: data.tag_dict_tags.clone(),
+        chunker: quantize_gis(&data.chunker),
+        chunker_beam: data.chunker_beam,
+    };
+    let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&compact).map_err(|e| e.to_string())?;
+    let mut framed = Vec::with_capacity(COMPACT_CHUNKER_MAGIC.len() + payload.len());
+    framed.extend_from_slice(COMPACT_CHUNKER_MAGIC);
+    framed.extend_from_slice(&payload);
+    rlt_ir::wrap_gzip(&framed).map_err(|e| e.to_string())
+}
+
+/// Deserialize a chunker artifact, accepting gzipped `RLCH2` (`i16`), raw `RLCH2`, or legacy
+/// uncompressed `f64` [`ChunkerData`].
+pub(crate) fn deserialize_chunker(bytes: &[u8]) -> Result<ChunkerData, String> {
+    let decompressed = rlt_ir::unwrap_gzip(bytes).map_err(|e| e.to_string())?;
+    let inner = decompressed.as_deref().unwrap_or(bytes);
+    if let Some(rest) = inner.strip_prefix(COMPACT_CHUNKER_MAGIC) {
+        let q = rkyv::from_bytes::<ChunkerDataQ16, rkyv::rancor::Error>(&rlt_ir::align_bytes(rest))
+            .map_err(|e| e.to_string())?;
+        Ok(ChunkerData {
+            format: q.format,
+            tokenizer: dequantize_gis(q.tokenizer)?,
+            tokenizer_alnum_optimization: q.tokenizer_alnum_optimization,
+            pos: dequantize_gis(q.pos)?,
+            pos_beam: q.pos_beam,
+            tag_dict_words: q.tag_dict_words,
+            tag_dict_tags: q.tag_dict_tags,
+            chunker: dequantize_gis(q.chunker)?,
+            chunker_beam: q.chunker_beam,
+        })
+    } else {
+        rkyv::from_bytes::<ChunkerData, rkyv::rancor::Error>(&rlt_ir::align_bytes(inner))
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn hash_units(units: impl Iterator<Item = u16>) -> u64 {
     let mut h = FxHasher::default();
     for u in units {

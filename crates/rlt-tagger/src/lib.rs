@@ -18,7 +18,7 @@
 
 mod infer;
 
-pub use infer::{Meta, RtenTagSource, TaggerError};
+pub use infer::{EnsembleTagSource, Meta, RtenTagSource, TaggerError};
 
 use std::collections::HashMap;
 
@@ -86,6 +86,21 @@ pub struct WordPred {
 pub trait TagSource {
     /// Predict an edit/keep/error signal for every word in `words` (drawn from `text`).
     fn predict(&self, words: &[WordSpan], text: &str) -> Vec<WordPred>;
+
+    /// Predict optional virtual start-token (`[CLS]`) prediction alongside per-word predictions
+    /// in a single forward pass.
+    fn predict_with_start(
+        &self,
+        words: &[WordSpan],
+        text: &str,
+    ) -> (Option<WordPred>, Vec<WordPred>) {
+        (None, self.predict(words, text))
+    }
+
+    /// Optional `(total_passes, escalated_passes)` counter for cascading ensembles.
+    fn cascade_stats(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// The edit-tag vocabulary (index → tag string), e.g. loaded from the artifact's `labels.json`.
@@ -135,10 +150,24 @@ pub enum Edit {
     Singularize,
     /// `$TRANSFORM_SPLIT_HYPHEN` — replace hyphens with spaces.
     SplitHyphen,
+    /// `$MERGE_SPACE` — concatenate this word with the following word.
+    MergeSpace,
+    /// `$MERGE_HYPHEN` — join this word with the following word using `-`.
+    MergeHyphen,
     /// `$TRANSFORM_VERB_{from}_{to}` — verb-form change resolved via the [`VerbDict`] (the `tags`
     /// suffix, e.g. `"VB_VBZ"`).
     Verb(String),
-    /// A recognised-but-not-applied tag (`$MERGE_*`, `<PAD>`, `<OOV>`, …).
+    /// `$TRANSFORM_SUF_{old}_{new}` — replace a trailing suffix (`old` → `new`, no-op if the word
+    /// does not end with `old`).
+    Suffix {
+        /// Existing trailing suffix to strip.
+        old: String,
+        /// Replacement suffix to append.
+        new: String,
+    },
+    /// `$TRANSFORM_DIA_{n}{letter}...` — restore diacritics (Proofbird DE/ES/etc. models).
+    Diacritics(String),
+    /// A recognised-but-not-applied tag (`<PAD>`, `<OOV>`, …).
     Unsupported,
 }
 
@@ -167,6 +196,8 @@ fn parse_tag(tag: &str) -> Edit {
         "$TRANSFORM_AGREEMENT_PLURAL" => Edit::Pluralize,
         "$TRANSFORM_AGREEMENT_SINGULAR" => Edit::Singularize,
         "$TRANSFORM_SPLIT_HYPHEN" => Edit::SplitHyphen,
+        "$MERGE_SPACE" => Edit::MergeSpace,
+        "$MERGE_HYPHEN" => Edit::MergeHyphen,
         _ => {
             if let Some(t) = tag.strip_prefix("$APPEND_") {
                 Edit::Append(t.to_owned())
@@ -174,6 +205,17 @@ fn parse_tag(tag: &str) -> Edit {
                 Edit::Replace(t.to_owned())
             } else if let Some(tags) = tag.strip_prefix("$TRANSFORM_VERB_") {
                 Edit::Verb(tags.to_owned())
+            } else if let Some(body) = tag.strip_prefix("$TRANSFORM_SUF_") {
+                if let Some((old, new)) = body.split_once('_') {
+                    Edit::Suffix {
+                        old: old.to_owned(),
+                        new: new.to_owned(),
+                    }
+                } else {
+                    Edit::Unsupported
+                }
+            } else if let Some(body) = tag.strip_prefix("$TRANSFORM_DIA_") {
+                Edit::Diacritics(body.to_owned())
             } else {
                 Edit::Unsupported
             }
@@ -190,6 +232,14 @@ pub struct TaggerConfig {
     /// Confidence floor used as both the sentence gate (some word's detect error probability must
     /// reach this) and the token gate (an edit's own probability must reach this) — GECToR semantics.
     pub min_error_probability: f32,
+    /// Optional override for the sentence-level detect gate (`error_prob`); falls back to
+    /// [`Self::min_error_probability`].
+    pub min_detect_prob: Option<f32>,
+    /// Optional override for the per-token edit-probability gate (`edit_prob`); falls back to
+    /// [`Self::min_error_probability`].
+    pub min_edit_prob: Option<f32>,
+    /// Optional per-token detect-head floor (`pred.error_prob`); `None` disables per-token gating.
+    pub min_token_detect_prob: Option<f32>,
     /// Max refinement passes (GECToR re-tags its own output to catch cascading errors). 1 = single
     /// pass. Each pass re-runs inference, so this trades latency for recall.
     pub max_iterations: usize,
@@ -202,6 +252,9 @@ impl Default for TaggerConfig {
         Self {
             keep_confidence: 0.2,
             min_error_probability: 0.66,
+            min_detect_prob: None,
+            min_edit_prob: None,
+            min_token_detect_prob: None,
             max_iterations: 5,
         }
     }
@@ -214,6 +267,8 @@ pub struct Tagger<S: TagSource> {
     labels: Labels,
     config: TaggerConfig,
     verb_dict: VerbDict,
+    punctuation_split: bool,
+    priority: i32,
 }
 
 impl<S: TagSource> Tagger<S> {
@@ -225,7 +280,28 @@ impl<S: TagSource> Tagger<S> {
             labels,
             config,
             verb_dict: VerbDict::default(),
+            punctuation_split: false,
+            priority: 0,
         }
+    }
+
+    /// Return the active decoder config (e.g. bundle defaults loaded from `gector-meta.json`).
+    #[must_use]
+    pub const fn config(&self) -> TaggerConfig {
+        self.config
+    }
+
+    /// Borrow the underlying [`TagSource`] (e.g. to read ensemble cascade routing stats).
+    #[must_use]
+    pub const fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// Override the decoder thresholds/iteration limit.
+    #[must_use]
+    pub fn with_config(mut self, config: TaggerConfig) -> Self {
+        self.config = config;
+        self
     }
 
     /// Attach the verb-form dictionary so `$TRANSFORM_VERB_*` tags resolve.
@@ -235,11 +311,30 @@ impl<S: TagSource> Tagger<S> {
         self
     }
 
+    /// Split punctuation into standalone tokens (Proofbird BERT/WordPiece layout) instead of
+    /// whitespace-delimited words (gotutiyan RoBERTa layout).
+    #[must_use]
+    pub fn with_punctuation_split(mut self, enabled: bool) -> Self {
+        self.punctuation_split = enabled;
+        self
+    }
+
+    /// Set the diagnostic priority emitted for `Source::Neural` matches (default `0`).
+    #[must_use]
+    pub fn with_priority(mut self, priority: i32) -> Self {
+        self.priority = priority;
+        self
+    }
+
     /// Iteratively correct `text` (re-tagging its own output, GECToR-style, until it converges or
     /// hits `max_iterations`), then diff the result against the original to emit span-accurate
     /// diagnostics into `text`.
     fn decode(&self, text: &str) -> Vec<Diagnostic> {
-        let words = split_words(text);
+        let words = if self.punctuation_split {
+            split_words_punct(text)
+        } else {
+            split_words(text)
+        };
         if words.is_empty() {
             return Vec::new();
         }
@@ -250,53 +345,110 @@ impl<S: TagSource> Tagger<S> {
 
         let mut tokens = original.clone();
         for _ in 0..self.config.max_iterations.max(1) {
-            let preds = self.predict_tokens(&tokens);
-            let next = self.apply_edits(&tokens, &preds);
+            let (start_pred, preds) = self.predict_tokens(&tokens);
+            let next = self.apply_edits(&tokens, start_pred, &preds);
             if next == tokens {
                 break; // converged — no more corrections
             }
             tokens = next;
         }
-        diff_to_diagnostics(&words, &original, &tokens)
+        diff_to_diagnostics(
+            text,
+            &words,
+            &original,
+            &tokens,
+            self.punctuation_split,
+            self.priority,
+        )
     }
 
     /// Predict over the current token sequence by reconstructing a synthetic text + spans the
     /// backend can tokenize (tokens never contain whitespace, so the split round-trips).
-    fn predict_tokens(&self, tokens: &[String]) -> Vec<WordPred> {
+    fn predict_tokens(&self, tokens: &[String]) -> (Option<WordPred>, Vec<WordPred>) {
         if tokens.is_empty() {
-            return Vec::new();
+            return (None, Vec::new());
         }
-        let text = tokens.join(" ");
-        let words = split_words(&text);
-        self.source.predict(&words, &text)
+        let mut text = String::new();
+        let mut words = Vec::with_capacity(tokens.len());
+        for (i, tok) in tokens.iter().enumerate() {
+            if i > 0 {
+                text.push(' ');
+            }
+            let start = text.len();
+            text.push_str(tok);
+            words.push(WordSpan {
+                start,
+                end: text.len(),
+            });
+        }
+        self.source.predict_with_start(&words, &text)
     }
 
     /// Apply one pass of edits to `tokens` (GECToR's `edit_src_by_tags`): gated per the config, with
     /// `$DELETE` dropping a token and append/replace/split producing one or more.
-    fn apply_edits(&self, tokens: &[String], preds: &[WordPred]) -> Vec<String> {
+    fn apply_edits(
+        &self,
+        tokens: &[String],
+        start_pred: Option<WordPred>,
+        preds: &[WordPred],
+    ) -> Vec<String> {
         // Sentence-level error gate: unless some token is confidently erroneous, change nothing.
-        if !preds
-            .iter()
-            .any(|p| p.error_prob >= self.config.min_error_probability)
-        {
+        let min_detect = self
+            .config
+            .min_detect_prob
+            .unwrap_or(self.config.min_error_probability);
+        let min_edit = self
+            .config
+            .min_edit_prob
+            .unwrap_or(self.config.min_error_probability);
+        let min_tok_detect = self.config.min_token_detect_prob;
+        let start_triggers = start_pred.is_some_and(|p| p.error_prob >= min_detect);
+        if !start_triggers && !preds.iter().any(|p| p.error_prob >= min_detect) {
             return tokens.to_vec();
         }
         let mut out: Vec<String> = Vec::with_capacity(tokens.len());
-        for (tok, pred) in tokens.iter().zip(preds) {
+        if let Some(sp) = start_pred {
+            let keep = sp.edit_prob <= sp.keep_prob + self.config.keep_confidence
+                || sp.edit_prob < min_edit
+                || min_tok_detect.is_some_and(|f| sp.error_prob < f);
+            if !keep && let Edit::Append(t) = self.labels.edit(sp.edit_label) {
+                out.extend(t.split_whitespace().map(str::to_owned));
+            }
+        }
+        let mut i = 0usize;
+        while i < tokens.len().min(preds.len()) {
+            let tok = &tokens[i];
+            let pred = preds[i];
             // Keep unless the edit beats $KEEP by the margin AND clears the token confidence floor.
             let keep = pred.edit_prob <= pred.keep_prob + self.config.keep_confidence
-                || pred.edit_prob < self.config.min_error_probability;
+                || pred.edit_prob < min_edit
+                || min_tok_detect.is_some_and(|f| pred.error_prob < f);
             if keep {
                 out.push(tok.clone());
+                i += 1;
                 continue;
             }
             match self.labels.edit(pred.edit_label) {
-                Edit::Delete => {}
+                Edit::Delete => {
+                    if should_protect_from_delete(tokens, i) {
+                        out.push(tok.clone());
+                    }
+                }
                 Edit::Append(t) => {
                     out.push(tok.clone());
-                    out.extend(t.split_whitespace().map(str::to_owned));
+                    if !should_skip_duplicate_punct_append(tokens, i, &t) {
+                        out.extend(t.split_whitespace().map(str::to_owned));
+                    }
                 }
-                Edit::Replace(t) => out.extend(t.split_whitespace().map(str::to_owned)),
+                Edit::Replace(t) => {
+                    if should_skip_split_artifact(tok, &t)
+                        || should_skip_compound_punct_replace(tok, &t)
+                    {
+                        out.push(tok.clone());
+                    } else {
+                        out.extend(t.split_whitespace().map(str::to_owned));
+                    }
+                }
                 Edit::Case(op) => out.push(apply_case(tok, op)),
                 Edit::Pluralize => out.push(format!("{tok}s")),
                 Edit::Singularize => {
@@ -305,6 +457,22 @@ impl<S: TagSource> Tagger<S> {
                     out.push(s);
                 }
                 Edit::SplitHyphen => out.extend(tok.split('-').map(str::to_owned)),
+                Edit::MergeSpace => {
+                    if let Some(next) = tokens.get(i + 1) {
+                        out.push(format!("{tok}{next}"));
+                        i += 2;
+                        continue;
+                    }
+                    out.push(tok.clone());
+                }
+                Edit::MergeHyphen => {
+                    if let Some(next) = tokens.get(i + 1) {
+                        out.push(format!("{tok}-{next}"));
+                        i += 2;
+                        continue;
+                    }
+                    out.push(tok.clone());
+                }
                 Edit::Verb(tags) => {
                     out.push(
                         self.verb_dict
@@ -313,8 +481,17 @@ impl<S: TagSource> Tagger<S> {
                             .to_owned(),
                     );
                 }
+                Edit::Suffix { old, new } => {
+                    if let Some(stem) = tok.strip_suffix(&old) {
+                        out.push(format!("{stem}{new}"));
+                    } else {
+                        out.push(tok.clone());
+                    }
+                }
+                Edit::Diacritics(body) => out.push(apply_diacritics(tok, &body)),
                 Edit::Keep | Edit::Unsupported => out.push(tok.clone()),
             }
+            i += 1;
         }
         out
     }
@@ -326,13 +503,47 @@ impl<S: TagSource> GrammarChecker for Tagger<S> {
     }
 }
 
+/// Join tokens into surface text; when `punctuation_split` is true, closing punctuation hugs the
+/// preceding token and opening punctuation hugs the following token.
+fn join_tokens(tokens: &[String], punctuation_split: bool) -> String {
+    if !punctuation_split {
+        return tokens.join(" ");
+    }
+    let mut out = String::new();
+    let mut prev_opening = false;
+    for (i, tok) in tokens.iter().enumerate() {
+        let is_closing = is_closing_punct(tok);
+        let is_opening = is_opening_punct(tok);
+        if i > 0 && !is_closing && !prev_opening {
+            out.push(' ');
+        }
+        out.push_str(tok);
+        prev_opening = is_opening;
+    }
+    out
+}
+
+fn is_closing_punct(tok: &str) -> bool {
+    matches!(
+        tok,
+        "." | "," | ";" | ":" | "!" | "?" | ")" | "]" | "}" | "%" | "»" | "”"
+    )
+}
+
+fn is_opening_punct(tok: &str) -> bool {
+    matches!(tok, "(" | "[" | "{" | "“" | "«" | "\"" | "¿" | "¡")
+}
+
 /// Diff the original words against the corrected token sequence and emit one diagnostic per edit
 /// region, with byte spans into the original text. Insertions fold into the adjacent original word
 /// so each suggestion is a self-contained span replacement.
 fn diff_to_diagnostics(
+    text: &str,
     words: &[WordSpan],
     original: &[String],
     corrected: &[String],
+    punctuation_split: bool,
+    priority: i32,
 ) -> Vec<Diagnostic> {
     use similar::{Algorithm, DiffOp, capture_diff_slices};
 
@@ -342,28 +553,73 @@ fn diff_to_diagnostics(
             DiffOp::Equal { .. } => {}
             DiffOp::Delete {
                 old_index, old_len, ..
-            } => push_edit(&mut out, words, original, old_index, old_len, String::new()),
+            } => {
+                if old_len == 0 {
+                    continue;
+                }
+                let mut start = words[old_index].start;
+                let mut end = words[old_index + old_len - 1].end;
+                if punctuation_split {
+                    let prev = text[..start].chars().next_back();
+                    let next = text[end..].chars().next();
+                    if next == Some(' ') && (start == 0 || prev.is_some_and(char::is_whitespace)) {
+                        end += 1;
+                    } else if prev == Some(' ') {
+                        start -= 1;
+                    }
+                }
+                push_edit_span(&mut out, text, start, end, String::new(), priority);
+            }
             DiffOp::Replace {
                 old_index,
                 old_len,
                 new_index,
                 new_len,
             } => {
-                let repl = corrected[new_index..new_index + new_len].join(" ");
-                push_edit(&mut out, words, original, old_index, old_len, repl);
+                if old_len == 0 {
+                    continue;
+                }
+                let repl = join_tokens(
+                    &corrected[new_index..new_index + new_len],
+                    punctuation_split,
+                );
+                let start = words[old_index].start;
+                let end = words[old_index + old_len - 1].end;
+                push_edit_span(&mut out, text, start, end, repl, priority);
             }
             DiffOp::Insert {
                 old_index,
                 new_index,
                 new_len,
             } => {
-                let inserted = corrected[new_index..new_index + new_len].join(" ");
+                let inserted_slice = &corrected[new_index..new_index + new_len];
+                let inserted = join_tokens(inserted_slice, punctuation_split);
                 if old_index == 0 {
-                    let repl = format!("{inserted} {}", original[0]);
-                    push_edit(&mut out, words, original, 0, 1, repl);
+                    let sep = if punctuation_split && is_opening_punct(&inserted) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    let repl = format!("{inserted}{sep}{}", original[0]);
+                    push_edit_span(&mut out, text, words[0].start, words[0].end, repl, priority);
                 } else {
-                    let repl = format!("{} {inserted}", original[old_index - 1]);
-                    push_edit(&mut out, words, original, old_index - 1, 1, repl);
+                    let prev_tok = &original[old_index - 1];
+                    let sep = if punctuation_split
+                        && (is_closing_punct(&inserted) || is_opening_punct(prev_tok))
+                    {
+                        ""
+                    } else {
+                        " "
+                    };
+                    let repl = format!("{prev_tok}{sep}{inserted}");
+                    push_edit_span(
+                        &mut out,
+                        text,
+                        words[old_index - 1].start,
+                        words[old_index - 1].end,
+                        repl,
+                        priority,
+                    );
                 }
             }
         }
@@ -371,30 +627,54 @@ fn diff_to_diagnostics(
     out
 }
 
-/// Push a diagnostic spanning original words `[start, start + len)` with `replacement`, unless it is
-/// a no-op (the replacement already equals the original span text).
-fn push_edit(
+/// Push a diagnostic for byte span `[start, end)` unless it is a no-op or a tokenizer split
+/// artifact (e.g. `CO2 -> CO 2`, `2nd -> 2 nd`, `U.S. -> U. S.`, `haven't -> have n't`).
+fn push_edit_span(
     out: &mut Vec<Diagnostic>,
-    words: &[WordSpan],
-    original: &[String],
+    text: &str,
     start: usize,
-    len: usize,
+    end: usize,
     replacement: String,
+    priority: i32,
 ) {
-    if len == 0 || replacement == original[start..start + len].join(" ") {
+    let Some(orig) = text.get(start..end) else {
+        return;
+    };
+    if orig == replacement.as_str() || should_skip_split_artifact(orig, &replacement) {
         return;
     }
     out.push(Diagnostic {
-        span: Span {
-            start: words[start].start,
-            end: words[start + len - 1].end,
-        },
+        span: Span { start, end },
         code: "NEURAL".to_owned(),
         message: "Possible grammatical error.".to_owned(),
         suggestions: vec![Suggestion { replacement }],
         source: Source::Neural,
-        priority: 0,
+        priority,
     });
+}
+
+/// Suppress space-only tokenization splits emitted by GECToR models trained on PTB-tokenized
+/// corpora (`CO2 -> CO 2`, `2nd -> 2 nd`, `U.S. -> U. S.`, `haven't -> have n't`). On full
+/// BEA-2019 dev (`roberta-base-u8i8`), these three patterns were `1 TP / 30 FP` (`0/19` on
+/// alnum, `0/5` on internal-dot abbreviations, `1/6` on exact `n't` splits). Real word-boundary
+/// fixes like `alot -> a lot` and `.She -> . She` are preserved.
+fn should_skip_split_artifact(orig: &str, repl: &str) -> bool {
+    if !repl.contains(' ') || orig.contains(' ') {
+        return false;
+    }
+    if !orig.bytes().eq(repl.bytes().filter(|&b| b != b' ')) {
+        return false;
+    }
+    if orig.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let mut chars = orig.chars();
+    if chars.next().is_some() && chars.next_back().is_some() && chars.any(|c| c == '.') {
+        return true;
+    }
+    let lower = orig.to_lowercase();
+    (lower.ends_with("n't") || lower.ends_with("n\u{2019}t"))
+        && (repl.ends_with(" n't") || repl.ends_with(" n\u{2019}t"))
 }
 
 /// Apply a `$TRANSFORM_CASE_*` op to a word surface (matching gector's semantics).
@@ -421,6 +701,72 @@ fn capitalize(s: &str) -> String {
     })
 }
 
+/// Apply Proofbird's `$TRANSFORM_DIA_{n}{letter}...` tag: the `n`-th char (1-based) whose base
+/// letter matches `letter`'s base letter becomes `letter`, preserving case. Leaves `word` unchanged
+/// if `body` is malformed or out of range.
+fn apply_diacritics(word: &str, body: &str) -> String {
+    let mut items: Vec<(usize, char)> = Vec::new();
+    let mut chars_iter = body.chars().peekable();
+    while chars_iter.peek().is_some() {
+        let mut digits = String::new();
+        while let Some(&c) = chars_iter.peek() {
+            if c.is_ascii_digit() {
+                digits.push(c);
+                chars_iter.next();
+            } else {
+                break;
+            }
+        }
+        let Ok(n) = digits.parse::<usize>() else {
+            return word.to_owned();
+        };
+        let Some(letter) = chars_iter.next() else {
+            return word.to_owned();
+        };
+        if n == 0 {
+            return word.to_owned();
+        }
+        items.push((n, letter));
+    }
+    if items.is_empty() {
+        return word.to_owned();
+    }
+    let mut out: Vec<char> = word.chars().collect();
+    for (n, letter) in items {
+        let target_base = base_latin_lower(letter);
+        let hits: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &c)| (base_latin_lower(c) == target_base).then_some(idx))
+            .collect();
+        let Some(&at) = hits.get(n - 1) else {
+            return word.to_owned();
+        };
+        if out[at].is_uppercase() {
+            if let Some(up) = letter.to_uppercase().next() {
+                out[at] = up;
+            }
+        } else {
+            out[at] = letter;
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn base_latin_lower(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ñ' => 'n',
+        'ç' => 'c',
+        other => other,
+    }
+}
+
 /// Split `text` into whitespace-delimited words with their byte ranges (GECToR's pre-tokenization).
 #[must_use]
 pub fn split_words(text: &str) -> Vec<WordSpan> {
@@ -442,6 +788,196 @@ pub fn split_words(text: &str) -> Vec<WordSpan> {
         });
     }
     words
+}
+
+/// Split `text` into words (allowing one internal straight/curly apostrophe) and standalone
+/// punctuation tokens — matching Proofbird's `WORD = \w+(?:'\w+)?|[^\w\s]` tokenizer.
+#[must_use]
+pub fn split_words_punct(text: &str) -> Vec<WordSpan> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut it = text.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, nc)) = it.peek() {
+                if nc.is_alphanumeric() || nc == '_' {
+                    end = j + nc.len_utf8();
+                    it.next();
+                } else if (nc == '\'' || nc == '’')
+                    && bytes
+                        .get(j + nc.len_utf8()..)
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(|ac| ac.is_alphanumeric() || ac == '_')
+                {
+                    // Single internal apostrophe followed by word char.
+                    end = j + nc.len_utf8();
+                    it.next();
+                    while let Some(&(k, ac)) = it.peek() {
+                        if ac.is_alphanumeric() || ac == '_' {
+                            end = k + ac.len_utf8();
+                            it.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            out.push(WordSpan { start, end });
+        } else {
+            out.push(WordSpan {
+                start: i,
+                end: i + c.len_utf8(),
+            });
+        }
+    }
+    out
+}
+
+/// Suppress replacing a hyphenated or slash-joined compound token with bare punctuation
+/// (`two-loop -> "-"`, `tensor/scalar -> "/"`, `non-Gaussian -> "-"`). On `arxiv-clean` (999
+/// sents), this single guard eliminates 26 of 189 L4 false positives.
+fn should_skip_compound_punct_replace(orig: &str, repl: &str) -> bool {
+    matches!(repl, "-" | "/") && (orig.contains('-') || orig.contains('/'))
+}
+
+/// Suppress duplicate punctuation appends across iterative decoding (`x -> "x - -"`) and
+/// hyphen/punctuation appends directly before a token that already starts with that mark
+/// (`x -formalism -> "x - -formalism"`). On `arxiv-clean` (999 sents), this eliminates 24 of
+/// 189 L4 false positives.
+fn should_skip_duplicate_punct_append(tokens: &[String], idx: usize, appended: &str) -> bool {
+    if !matches!(appended, "-" | "," | ";" | ":" | "." | "?" | "!" | "/") {
+        return false;
+    }
+    if tokens[idx] == appended {
+        return true;
+    }
+    tokens.get(idx + 1).is_some_and(|n| n.starts_with(appended))
+}
+
+/// Guard against spurious `$DELETE` edits on numeric tokens (measurements, years, equation
+/// indices), non-doubled EN/DE/ES cardinal number words, hyphenated compounds (e.g.
+/// `self-consistent`, `non-negative`, `few-shot`), and `al.` in `et al.`.
+fn should_protect_from_delete(tokens: &[String], idx: usize) -> bool {
+    let tok = tokens[idx].as_str();
+    if tok.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if tok.contains('-') && tok.chars().any(char::is_alphabetic) {
+        return true;
+    }
+    if tok.eq_ignore_ascii_case("al.") && idx > 0 && tokens[idx - 1].eq_ignore_ascii_case("et") {
+        return true;
+    }
+    // Proofbird `keep_repeated_names`: repeated capitalized words mid-sentence (`Baden Baden`,
+    // `Lang Lang`) are proper names rather than doubled typos.
+    if idx > 0
+        && tok.chars().next().is_some_and(char::is_uppercase)
+        && (tokens.get(idx - 1).is_some_and(|p| p == tok)
+            || tokens.get(idx + 1).is_some_and(|n| n == tok))
+    {
+        return true;
+    }
+    let lower = tok.to_lowercase();
+    if !is_cardinal_number_word(&lower) {
+        return false;
+    }
+    let dup_prev = idx > 0 && tokens[idx - 1].eq_ignore_ascii_case(tok);
+    let dup_next = tokens
+        .get(idx + 1)
+        .is_some_and(|n| n.eq_ignore_ascii_case(tok));
+    !(dup_prev || dup_next)
+}
+
+fn is_cardinal_number_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        // English
+        "two"
+            | "three"
+            | "four"
+            | "five"
+            | "six"
+            | "seven"
+            | "eight"
+            | "nine"
+            | "ten"
+            | "eleven"
+            | "twelve"
+            | "twenty"
+            | "thirty"
+            | "forty"
+            | "fifty"
+            | "sixty"
+            | "seventy"
+            | "eighty"
+            | "ninety"
+            | "hundred"
+            | "thousand"
+            | "million"
+            | "millions"
+            | "billion"
+            | "billions"
+            // German
+            | "zwei"
+            | "drei"
+            | "vier"
+            | "fünf"
+            | "sechs"
+            | "sieben"
+            | "acht"
+            | "neun"
+            | "zehn"
+            | "elf"
+            | "zwölf"
+            | "zwanzig"
+            | "dreißig"
+            | "vierzig"
+            | "fünfzig"
+            | "sechzig"
+            | "siebzig"
+            | "achtzig"
+            | "neunzig"
+            | "hundert"
+            | "tausend"
+            | "millionen"
+            | "milliarde"
+            | "milliarden"
+            // Spanish
+            | "dos"
+            | "tres"
+            | "cuatro"
+            | "cinco"
+            | "seis"
+            | "siete"
+            | "ocho"
+            | "nueve"
+            | "diez"
+            | "once"
+            | "doce"
+            | "veinte"
+            | "treinta"
+            | "cuarenta"
+            | "cincuenta"
+            | "sesenta"
+            | "setenta"
+            | "ochenta"
+            | "noventa"
+            | "cien"
+            | "ciento"
+            | "cientos"
+            | "mil"
+            | "millón"
+            | "millones"
+    )
 }
 
 #[cfg(test)]
@@ -667,5 +1203,257 @@ mod tests {
             TaggerConfig::default(),
         );
         assert_eq!(diags, [], "expected no diagnostics, got {diags:?}");
+    }
+
+    #[test]
+    fn proofbird_suffix_diacritics_and_punct_split() {
+        let labels = Labels::new(vec![
+            "$KEEP".to_owned(),
+            "$TRANSFORM_SUF_o_a".to_owned(),
+            "$TRANSFORM_DIA_1ü".to_owned(),
+            "$APPEND_,".to_owned(),
+            "$DELETE".to_owned(),
+        ]);
+        assert_eq!(
+            labels.edit(1),
+            Edit::Suffix {
+                old: "o".to_owned(),
+                new: "a".to_owned()
+            }
+        );
+        assert_eq!(labels.edit(2), Edit::Diacritics("1ü".to_owned()));
+        assert_eq!(apply_diacritics("mude", "1ü"), "müde");
+        assert_eq!(apply_diacritics("Mude", "1ü"), "Müde");
+        assert_eq!(apply_diacritics("konnen", "1ö"), "können");
+        assert_eq!(apply_diacritics("mude", "2ü"), "mude"); // out of range -> unchanged
+
+        let spans = split_words_punct("Don't stop, please.");
+        let toks: Vec<&str> = spans
+            .iter()
+            .map(|w| &"Don't stop, please."[w.start..w.end])
+            .collect();
+        assert_eq!(toks, vec!["Don't", "stop", ",", "please", "."]);
+
+        let tagger = Tagger::new(
+            MockSource::new(vec![
+                WordPred {
+                    edit_label: 2,
+                    edit_prob: 0.9,
+                    keep_prob: 0.1,
+                    error_prob: 0.9,
+                }, // Mude -> Müde
+                WordPred {
+                    edit_label: 3,
+                    edit_prob: 0.9,
+                    keep_prob: 0.1,
+                    error_prob: 0.9,
+                }, // und -> und,
+                KEEP,
+                KEEP,
+                KEEP,
+            ]),
+            labels,
+            TaggerConfig {
+                keep_confidence: 0.0,
+                min_error_probability: 0.5,
+                max_iterations: 2,
+                ..TaggerConfig::default()
+            },
+        )
+        .with_punctuation_split(true)
+        .with_priority(-10);
+        let text = "Mude und ich gehe.";
+        let diags = tagger.grammar_diagnostics(text, &Analysis::default());
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!(&text[diags[0].span.start..diags[0].span.end], "Mude");
+        assert_eq!(diags[0].suggestions[0].replacement, "Müde");
+        assert_eq!(diags[0].priority, -10);
+        assert_eq!(&text[diags[1].span.start..diags[1].span.end], "und");
+        assert_eq!(diags[1].suggestions[0].replacement, "und,");
+    }
+
+    struct StartAppendSource {
+        start: WordPred,
+        called: Cell<bool>,
+    }
+    impl TagSource for StartAppendSource {
+        fn predict(&self, words: &[WordSpan], _text: &str) -> Vec<WordPred> {
+            vec![KEEP; words.len()]
+        }
+        fn predict_with_start(
+            &self,
+            words: &[WordSpan],
+            _text: &str,
+        ) -> (Option<WordPred>, Vec<WordPred>) {
+            let sp = if self.called.replace(true) {
+                None
+            } else {
+                Some(self.start)
+            };
+            (sp, vec![KEEP; words.len()])
+        }
+    }
+
+    #[test]
+    fn start_token_append_emits_leading_inverted_question_mark() {
+        let labels = Labels::new(vec!["$KEEP".to_owned(), "$APPEND_¿".to_owned()]);
+        let tagger = Tagger::new(
+            StartAppendSource {
+                start: WordPred {
+                    edit_label: 1,
+                    edit_prob: 0.95,
+                    keep_prob: 0.05,
+                    error_prob: 0.95,
+                },
+                called: Cell::new(false),
+            },
+            labels,
+            TaggerConfig {
+                keep_confidence: 0.0,
+                min_error_probability: 0.5,
+                max_iterations: 2,
+                ..TaggerConfig::default()
+            },
+        )
+        .with_punctuation_split(true);
+        let text = "Cómo estás?";
+        let diags = tagger.grammar_diagnostics(text, &Analysis::default());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(&text[diags[0].span.start..diags[0].span.end], "Cómo");
+        assert_eq!(diags[0].suggestions[0].replacement, "¿Cómo");
+    }
+
+    #[test]
+    fn delete_guard_protects_digits_and_non_doubled_number_words() {
+        let mk = |ss: &[&str]| ss.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+        assert!(should_protect_from_delete(&mk(&["in", "2024", "was"]), 1));
+        assert!(should_protect_from_delete(&mk(&["118", "118"]), 1));
+        assert!(should_protect_from_delete(
+            &mk(&["son", "nueve", "días"]),
+            1
+        ));
+        assert!(should_protect_from_delete(
+            &mk(&["mit", "drei", "Daten"]),
+            1
+        ));
+        assert!(should_protect_from_delete(&mk(&["has", "two", "cats"]), 1));
+        assert!(!should_protect_from_delete(&mk(&["has", "two", "two"]), 1));
+        assert!(!should_protect_from_delete(&mk(&["is", "very", "good"]), 1));
+        assert!(should_protect_from_delete(
+            &mk(&["the", "self-consistent", "model"]),
+            1
+        ));
+        assert!(should_protect_from_delete(
+            &mk(&["a", "non-negative", "number"]),
+            1
+        ));
+        assert!(should_protect_from_delete(&mk(&["et", "al.", "(2024)"]), 1));
+        assert!(!should_protect_from_delete(&mk(&["see", "al.", "below"]), 1));
+        assert!(should_protect_from_delete(
+            &mk(&["in", "Baden", "Baden", "today"]),
+            2
+        ));
+        assert!(!should_protect_from_delete(&mk(&["the", "the", "cat"]), 1));
+    }
+
+    #[test]
+    fn scientific_punct_and_append_guards_block_artifacts() {
+        let mk = |ss: &[&str]| ss.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+        assert!(should_skip_compound_punct_replace("two-loop", "-"));
+        assert!(should_skip_compound_punct_replace("tensor/scalar", "/"));
+        assert!(!should_skip_compound_punct_replace("two-loop", "two loops"));
+        assert!(!should_skip_compound_punct_replace("word", "-"));
+        assert!(should_skip_duplicate_punct_append(&mk(&["x", "-formalism"]), 0, "-"));
+        assert!(should_skip_duplicate_punct_append(&mk(&["x", "-", "ray"]), 1, "-"));
+        assert!(!should_skip_duplicate_punct_append(&mk(&["well", "known"]), 0, "-"));
+    }
+
+    #[test]
+    fn split_detect_edit_and_token_detect_thresholds_gate_independently() {
+        let high_edit_low_det = WordPred {
+            edit_label: 2,
+            edit_prob: 0.70,
+            keep_prob: 0.20,
+            error_prob: 0.35,
+        };
+        let high_both = WordPred {
+            edit_label: 2,
+            edit_prob: 0.70,
+            keep_prob: 0.20,
+            error_prob: 0.85,
+        };
+        let cfg = TaggerConfig {
+            keep_confidence: 0.1,
+            min_error_probability: 0.9,
+            min_detect_prob: Some(0.8),
+            min_edit_prob: Some(0.6),
+            min_token_detect_prob: Some(0.5),
+            max_iterations: 1,
+        };
+        // Token 0 passes sentence + token detect and edit floor; token 2 fails min_token_detect_prob.
+        let diags = run("beleive and beleive", vec![high_both, keep(), high_edit_low_det], cfg);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].span.start, 0);
+    }
+
+    #[test]
+    fn split_artifact_guard_blocks_ptb_splits_and_keeps_real_fixes() {
+        assert!(should_skip_split_artifact("CO2", "CO 2"));
+        assert!(should_skip_split_artifact("2nd", "2 nd"));
+        assert!(should_skip_split_artifact("12th", "12 th"));
+        assert!(should_skip_split_artifact("U.S.", "U. S."));
+        assert!(should_skip_split_artifact("U.K.", "U. K."));
+        assert!(should_skip_split_artifact("haven't", "have n't"));
+        assert!(should_skip_split_artifact("hasn\u{2019}t", "has n\u{2019}t"));
+        // Real fixes must remain untouched.
+        assert!(!should_skip_split_artifact("alot", "a lot"));
+        assert!(!should_skip_split_artifact(".She", ". She"));
+        assert!(!should_skip_split_artifact("haven't", "has n't"));
+        assert!(!should_skip_split_artifact("CO2", "carbon dioxide"));
+    }
+
+    #[test]
+    fn merge_space_and_merge_hyphen_combine_adjacent_tokens() {
+        struct MergeSource;
+        impl TagSource for MergeSource {
+            fn predict(&self, words: &[WordSpan], _text: &str) -> Vec<WordPred> {
+                let mut preds = vec![KEEP; words.len()];
+                preds[0] = WordPred {
+                    edit_label: 1,
+                    edit_prob: 0.95,
+                    keep_prob: 0.05,
+                    error_prob: 0.95,
+                };
+                preds[3] = WordPred {
+                    edit_label: 2,
+                    edit_prob: 0.95,
+                    keep_prob: 0.05,
+                    error_prob: 0.95,
+                };
+                preds
+            }
+        }
+        let labels = Labels::new(vec![
+            "$KEEP".to_owned(),
+            "$MERGE_SPACE".to_owned(),
+            "$MERGE_HYPHEN".to_owned(),
+        ]);
+        let tagger = Tagger::new(
+            MergeSource,
+            labels,
+            TaggerConfig {
+                keep_confidence: 0.0,
+                min_error_probability: 0.5,
+                max_iterations: 1,
+                ..TaggerConfig::default()
+            },
+        );
+        let text = "data set for real time";
+        let diags = tagger.grammar_diagnostics(text, &Analysis::default());
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!(&text[diags[0].span.start..diags[0].span.end], "data set");
+        assert_eq!(diags[0].suggestions[0].replacement, "dataset");
+        assert_eq!(&text[diags[1].span.start..diags[1].span.end], "real time");
+        assert_eq!(diags[1].suggestions[0].replacement, "real-time");
     }
 }

@@ -31,7 +31,8 @@ node_modules/
 # insta pending snapshots
 *.snap.new
 
-# L4 neural model artifacts (gector-derived; large + non-commercial) — per-language under resources/<lang>/
+# L4 neural model artifacts (gector-derived; large + non-commercial) — default + per-language under resources/<lang>/
+/resources/l4/
 /resources/*/l4/
 
 # Adaptability sweep working data (the committed report is web/src/routes/docs/fidelity/adaptability/+page.md)

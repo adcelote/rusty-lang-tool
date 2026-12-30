@@ -12,6 +12,8 @@ authors.workspace = true
 rkyv.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+# Pure-Rust gzip (already in Cargo.lock via rusty-lang-tool) for lossless compact artifacts (`RLGZ\x01`).
+flate2 = "1.0"
 # Optional: `Arbitrary` impls for the IR types, enabled only by the fuzz crate (structure-aware
 # fuzzing of the matcher / confusion checker). Kept out of normal/runtime builds.
 arbitrary = { workspace = true, optional = true }

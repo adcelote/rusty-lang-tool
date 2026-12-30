@@ -430,6 +430,9 @@ impl Engine for NativeEngine {
             if let Some(disambiguator) = &self.disambiguator {
                 disambiguator.disambiguate(&mut sentence);
             }
+            if let Some(spelling) = &self.spelling {
+                mark_known_multiwords(spelling, &mut sentence);
+            }
             tokens.append(&mut sentence);
         }
         Analysis { tokens }
@@ -452,6 +455,72 @@ impl Engine for NativeEngine {
             // candidates while guaranteeing every offered suggestion passes LT's speller.
             Some(spelling) => self.words.is_known(candidate) && !spelling.is_misspelled(candidate),
             None => self.words.is_known(candidate),
+        }
+    }
+
+    fn suggestion_frequency(&self, candidate: &str) -> i32 {
+        self.spelling
+            .as_ref()
+            .map_or(0, |spelling| spelling.word_frequency(candidate))
+    }
+
+    fn checks_two_letter_words(&self) -> bool {
+        self.spelling.is_some()
+    }
+
+    fn fallback_suggestions(&self, word: &str) -> Vec<String> {
+        self.spelling
+            .as_ref()
+            .map_or_else(Vec::new, |spelling| spelling.fallback_suggestions(word))
+    }
+
+    fn exact_case_variants(&self, word: &str) -> Vec<String> {
+        self.spelling
+            .as_ref()
+            .map_or_else(Vec::new, |spelling| spelling.exact_case_variants(word))
+    }
+
+    fn is_known_multiword(&self, phrase: &str) -> bool {
+        self.spelling
+            .as_ref()
+            .is_some_and(|spelling| spelling.is_known_multiword(phrase))
+    }
+}
+
+/// Marks tokens participating in a 2- or 3-word single-spaced phrase present verbatim in the
+/// language's plain-text spelling/ignore lists (`spelling_global.txt`, `multiwords.txt`), so both
+/// L1 spelling and L2 `SimpleReplaceRule` (`isIgnoredBySpeller`) skip proper names such as
+/// `"Jennifer Lopez"` or `"Selena Gomez"`.
+fn mark_known_multiwords(spelling: &rlt_spell::LtSpelling, tokens: &mut [Token]) {
+    let n = tokens.len();
+    let is_word = |t: &Token| t.span.start < t.span.end && !t.text.is_empty();
+    let mut phrase = String::new();
+    for len in 2..=3usize {
+        if n < len {
+            break;
+        }
+        for start in 0..=n - len {
+            let end = start + len;
+            let window = &tokens[start..end];
+            if !window.iter().all(is_word)
+                || !window
+                    .windows(2)
+                    .all(|w| w[0].span.end.saturating_add(1) == w[1].span.start)
+            {
+                continue;
+            }
+            phrase.clear();
+            for (k, tok) in window.iter().enumerate() {
+                if k > 0 {
+                    phrase.push(' ');
+                }
+                phrase.push_str(&tok.text);
+            }
+            if spelling.is_known_multiword(&phrase) {
+                for tok in &mut tokens[start..end] {
+                    tok.ignore_spelling = true;
+                }
+            }
         }
     }
 }

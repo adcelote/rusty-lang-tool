@@ -45,7 +45,7 @@ mod maxent;
 mod postag;
 mod tokenizer;
 
-pub use artifact::{ChunkerData, FORMAT_VERSION, GisData, Interned};
+pub use artifact::{ChunkerData, FORMAT_VERSION, GisData, Interned, serialize_chunker_q16};
 pub use english::{Analysis, EnglishChunker, LtToken};
 pub use maxent::ModelError;
 
