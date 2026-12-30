@@ -89,26 +89,95 @@ def d_head_kd_loss(
     return F.kl_div(s_logp, teacher_d_probs, reduction="none").sum(dim=-1, keepdim=True)
 
 
+def topk_keep_weights(
+    topk_idx: torch.Tensor,
+    topk_probs: torch.Tensor,
+    keep_id: int,
+    edit_weight: float = 1.0,
+    keep_thresh: float = 0.95,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Per-token KD weight `[B, T, 1]` from cached sparse top-K probabilities without densifying."""
+    target_device = device if device is not None else topk_probs.device
+    if edit_weight == 1.0:
+        return torch.ones((*topk_probs.shape[:2], 1), device=target_device, dtype=torch.float32)
+    idx = topk_idx.to(device=target_device, dtype=torch.long)
+    vals = topk_probs.to(device=target_device, dtype=torch.float32)
+    p_keep = torch.where(idx == keep_id, vals, torch.zeros_like(vals)).sum(dim=-1, keepdim=True)
+    return torch.where(p_keep < keep_thresh, edit_weight, 1.0).float()
+
+
+def sparse_kl_loss_from_topk(
+    student_logits: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_probs: torch.Tensor,
+    temp: float,
+    eps: float = 1e-7,
+) -> torch.Tensor:
+    """Exact `(K + 1)`-bucket KL divergence `[B, T, 1]` over top-K classes plus one residual tail bucket.
+
+    Avoids allocating dense `[B, T, C]` teacher tensors and never dumps missing tail mass onto `$KEEP`.
+    """
+    c = student_logits.shape[-1]
+    device = student_logits.device
+    s_logp = F.log_softmax(student_logits.float() / temp, dim=-1)
+    idx = topk_idx.to(device=device, dtype=torch.long).clamp(0, c - 1)
+    p_t_tk = topk_probs.to(device=device, dtype=torch.float32).clamp_min(0.0)
+
+    s_logp_tk = s_logp.gather(-1, idx)
+    s_p_tk = s_logp_tk.exp()
+
+    p_t_tail = (1.0 - p_t_tk.sum(dim=-1, keepdim=True)).clamp_min(0.0)
+    p_s_tail = (1.0 - s_p_tk.sum(dim=-1, keepdim=True)).clamp_min(eps)
+
+    kl_tk = torch.where(
+        p_t_tk > 0.0,
+        p_t_tk * (p_t_tk.clamp_min(eps).log() - s_logp_tk),
+        torch.zeros_like(p_t_tk),
+    ).sum(dim=-1, keepdim=True)
+    kl_tail = torch.where(
+        p_t_tail > 0.0,
+        p_t_tail * (p_t_tail.clamp_min(eps).log() - p_s_tail.log()),
+        torch.zeros_like(p_t_tail),
+    )
+    return (kl_tk + kl_tail).clamp_min(0.0)
+
+
 def reconstruct_sparse_probs(
     topk_idx: torch.Tensor,
     topk_probs: torch.Tensor,
     n_labels: int,
     keep_id: int,
     device: torch.device,
+    *,
+    tail_mode: str = "uniform",
 ) -> torch.Tensor:
     """Scatter cached sparse `[B, T, K]` probabilities back into `[B, T, n_labels]`.
 
-    Any residual mass `1 - sum(topk_probs)` is assigned safely to `keep_id` (if valid token).
+    Residual tail mass `1 - sum(topk_probs)` is **never** assigned to `keep_id` (which would
+    poison real error tokens with massive fake `$KEEP` probability at `T > 1`). Instead:
+    - `tail_mode="uniform"` (default): spreads residual mass uniformly across non-top-K classes.
+    - `tail_mode="renorm"`: renormalizes the cached top-K entries to sum to 1.0.
     """
-    b, t, _ = topk_idx.shape
+    del keep_id  # Retained in signature for backward compatibility; never dump tail onto $KEEP.
+    b, t, k = topk_idx.shape
     out = torch.zeros((b, t, n_labels), device=device, dtype=torch.float32)
-    idx = topk_idx.to(device=device, dtype=torch.long)
-    vals = topk_probs.to(device=device, dtype=torch.float32)
-    valid_pos = (vals.sum(dim=-1, keepdim=True) > 0).float()
-    out.scatter_add_(2, idx.clamp(0, n_labels - 1), vals)
-    rem = (1.0 - out.sum(dim=-1, keepdim=True)).clamp_min(0.0) * valid_pos
-    out[..., keep_id : keep_id + 1] = out[..., keep_id : keep_id + 1] + rem
-    return out
+    idx = topk_idx.to(device=device, dtype=torch.long).clamp(0, n_labels - 1)
+    vals = topk_probs.to(device=device, dtype=torch.float32).clamp_min(0.0)
+    mass = vals.sum(dim=-1, keepdim=True)
+    valid_pos = (mass > 0).float()
+    out.scatter_add_(2, idx, vals)
+    if tail_mode == "renorm":
+        return (out / mass.clamp_min(1e-7)) * valid_pos
+    if tail_mode == "uniform":
+        if k < n_labels:
+            rem = (1.0 - mass).clamp_min(0.0) * valid_pos
+            tail_val = rem / float(n_labels - k)
+            in_topk = torch.zeros((b, t, n_labels), device=device, dtype=torch.bool)
+            in_topk.scatter_(2, idx, True)
+            out = out + torch.where(in_topk, torch.zeros_like(out), tail_val)
+        return out
+    raise ValueError(f"unsupported tail_mode={tail_mode!r} (expected 'uniform' or 'renorm')")
 
 
 def _canonical_param_key(key: str) -> str:

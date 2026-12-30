@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import random
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,8 @@ from .kd_utils import (
     enable_qat,
     kl_loss_from_probs,
     reconstruct_sparse_probs,
+    sparse_kl_loss_from_topk,
+    topk_keep_weights,
 )
 from .paths import BEA_URL
 from .quantize import quantize_matmul_nbits_4bit, quantize_model
@@ -741,14 +744,16 @@ def main() -> None:
     parser.add_argument("--teacher-logits-cache", type=Path, help="Offline top-K sparse KD cache path (loads if present, builds+frees VRAM if absent)")
     parser.add_argument("--teacher-topk", type=int, default=32, help="Top-K labels kept in offline KD cache")
     parser.add_argument("--kd-mode", choices=("kl", "dkd"), default="kl", help="Distillation objective (DKD decouples target vs non-target)")
+    parser.add_argument("--kd-tail-mode", choices=("uniform", "renorm"), default="uniform", help="Tail handling when densifying sparse top-K KD cache for DKD")
     parser.add_argument("--dkd-alpha", type=float, default=1.0, help="TCKD weight for --kd-mode dkd")
-    parser.add_argument("--dkd-beta", type=float, default=8.0, help="NCKD weight for --kd-mode dkd")
+    parser.add_argument("--dkd-beta", type=float, default=2.0, help="NCKD weight for --kd-mode dkd")
     parser.add_argument("--edit-kd-weight", type=float, default=2.0, help="Multiplier on KD loss where p_teacher($KEEP) < threshold")
     parser.add_argument("--edit-kd-keep-thresh", type=float, default=0.95, help="Teacher $KEEP probability threshold for edit-weighted KD")
     parser.add_argument("--d-kd-weight", type=float, default=0.5, help="Weight on binary detection-head (`logits_d`) KD loss")
     parser.add_argument("--distill-alpha", type=float, default=0.5, help="KD loss blend weight when teachers/cache are provided")
     parser.add_argument("--distill-temp", type=float, default=2.0, help="Softmax temperature for KD")
     parser.add_argument("--ema-decay", type=float, default=0.0, help="Optional EMA shadow decay (e.g. 0.999; 0 disables)")
+    parser.add_argument("--save-ema", action="store_true", help="Also write model_ema.safetensors (~500 MB) alongside best model.safetensors")
     parser.add_argument("--qat-epochs", type=int, default=0, help="Enable rten-matched STE QAT for the final N epochs")
     parser.add_argument("--qat-bits", type=int, choices=(4, 8), help="QAT bit width (defaults to 4 for matmul-nbits-4, else 8)")
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -772,6 +777,15 @@ def main() -> None:
     args = parser.parse_args()
 
     validate_input_paths(args)
+    probe_dir = args.out_dir if args.out_dir.exists() else Path.cwd()
+    free_gib = shutil.disk_usage(probe_dir).free / (1024 ** 3)
+    min_gib = 1.8 if args.export_onnx else 1.0
+    if free_gib < min_gib:
+        print(
+            f"WARNING: only {free_gib:.2f} GiB free on disk at {probe_dir} "
+            f"(saving checkpoint + ONNX needs ~{min_gib:.1f} GiB peak).",
+            flush=True,
+        )
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -810,7 +824,19 @@ def main() -> None:
             raise ValueError(f"KD cache vocab mismatch in {cache_path}")
         cached_items = blob["items"]
         use_cached_kd = True
-        print(f"loaded offline top-{blob['topk']} KD cache ({len(cached_items)} examples) from {cache_path}", flush=True)
+        sample = cached_items[: min(200, len(cached_items))]
+        mass_vals = [
+            float(it["topk_probs"][it["valid"].bool()].sum(dim=-1).mean().item())
+            for it in sample
+            if bool(it["valid"].any())
+        ]
+        mean_mass = sum(mass_vals) / max(1, len(mass_vals))
+        print(
+            f"loaded offline top-{blob['topk']} KD cache ({len(cached_items)} examples, "
+            f"T={blob.get('temp', '?')}, mean_topk_mass={mean_mass:.3f}, tail={args.kd_tail_mode}) "
+            f"from {cache_path}",
+            flush=True,
+        )
     elif args.teacher_model and args.distill_alpha > 0.0:
         for i, t_repo in enumerate(args.teacher_model):
             t_model, t_tok, t_cfg = load_scianek(t_repo)
@@ -927,14 +953,24 @@ def main() -> None:
             labels = batch["labels"].to(device)
             d_labels = batch["d_labels"].to(device)
             optimizer.zero_grad(set_to_none=True)
-            t_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            t_out: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None
+            cached_sparse = False
             if use_cached_kd and args.distill_alpha > 0.0:
-                t_probs = reconstruct_sparse_probs(
-                    batch["kd_topk_idx"], batch["kd_topk_probs"], n_labels, keep_id, device
-                )
                 t_d_probs = batch["kd_d_probs"].to(device=device, dtype=torch.float32)
                 t_valid = batch["kd_valid"].to(device=device, dtype=torch.float32)
-                t_out = (t_probs, t_d_probs, t_valid)
+                if args.kd_mode == "kl":
+                    cached_sparse = True
+                    t_out = (None, t_d_probs, t_valid)
+                else:
+                    t_probs = reconstruct_sparse_probs(
+                        batch["kd_topk_idx"],
+                        batch["kd_topk_probs"],
+                        n_labels,
+                        keep_id,
+                        device,
+                        tail_mode=args.kd_tail_mode,
+                    )
+                    t_out = (t_probs, t_d_probs, t_valid)
             elif teachers and args.distill_alpha > 0.0:
                 t_out = teacher_soft_probs(teachers, batch, device, n_labels, args.distill_temp, amp_dtype)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
@@ -951,15 +987,29 @@ def main() -> None:
                 if t_out is not None:
                     t_probs, t_d_probs, t_valid = t_out
                     valid = (labels != -100).unsqueeze(-1).float() * t_valid
-                    tok_w = dense_kd_weights(t_probs, keep_id, args.edit_kd_weight, args.edit_kd_keep_thresh)
-                    w_valid = valid * tok_w
-                    denom = w_valid.sum().clamp_min(1.0)
-                    if args.kd_mode == "dkd":
-                        per_tok_kd = dkd_loss_from_probs(
-                            ll, t_probs, labels, args.distill_temp, args.dkd_alpha, args.dkd_beta
+                    if cached_sparse:
+                        tok_w = topk_keep_weights(
+                            batch["kd_topk_idx"],
+                            batch["kd_topk_probs"],
+                            keep_id,
+                            args.edit_kd_weight,
+                            args.edit_kd_keep_thresh,
+                            device=device,
+                        )
+                        per_tok_kd = sparse_kl_loss_from_topk(
+                            ll, batch["kd_topk_idx"], batch["kd_topk_probs"], args.distill_temp
                         )
                     else:
-                        per_tok_kd = kl_loss_from_probs(ll, t_probs, args.distill_temp)
+                        assert t_probs is not None
+                        tok_w = dense_kd_weights(t_probs, keep_id, args.edit_kd_weight, args.edit_kd_keep_thresh)
+                        if args.kd_mode == "dkd":
+                            per_tok_kd = dkd_loss_from_probs(
+                                ll, t_probs, labels, args.distill_temp, args.dkd_alpha, args.dkd_beta
+                            )
+                        else:
+                            per_tok_kd = kl_loss_from_probs(ll, t_probs, args.distill_temp)
+                    w_valid = valid * tok_w
+                    denom = w_valid.sum().clamp_min(1.0)
                     loss_kd = (per_tok_kd * w_valid).sum() / denom
                     if args.d_kd_weight > 0.0:
                         d_kd = d_head_kd_loss(ld, t_d_probs, args.distill_temp)
@@ -1011,16 +1061,15 @@ def main() -> None:
         ema.copy_to(model)
     elif best_state is not None:
         model.load_state_dict(best_state)
-        if ema is not None:
-            ema_path = args.out_dir / "model_ema.safetensors"
-            args.out_dir.mkdir(parents=True, exist_ok=True)
-            save_file({k: v.cpu() for k, v in ema.state_dict().items()}, str(ema_path))
-            print(f"saved EMA shadow weights -> {ema_path}", flush=True)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     save_file({k: v.cpu() for k, v in model.state_dict().items()}, str(args.out_dir / "model.safetensors"))
     (args.out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     tok.save(str(args.out_dir / "tokenizer.json"))
+    if ema is not None and best_state is not None and args.save_ema:
+        ema_path = args.out_dir / "model_ema.safetensors"
+        save_file({k: v.cpu() for k, v in ema.state_dict().items()}, str(ema_path))
+        print(f"saved EMA shadow weights -> {ema_path}", flush=True)
     if args.export_onnx:
         auto_q = recommended_quant_kwargs(cfg)
         wt = args.weight_type or auto_q["weight_type"]
