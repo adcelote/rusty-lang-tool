@@ -715,6 +715,14 @@ def teacher_soft_probs(
                 t_logits, t_d_logits = t_model(ids, mask)
             t_probs = F.softmax(t_logits.float() / temp, dim=-1)
             t_d_probs = F.softmax(t_d_logits.float() / temp, dim=-1)
+            fin = torch.isfinite(t_probs).all(dim=-1, keepdim=True) & torch.isfinite(t_d_probs).all(
+                dim=-1, keepdim=True
+            )
+            t_probs = torch.nan_to_num(t_probs, nan=0.0, posinf=0.0, neginf=0.0)
+            t_d_probs = torch.nan_to_num(t_d_probs, nan=0.0, posinf=0.0, neginf=0.0)
+            tok_w = s_word_valid * fin.float()
+            t_probs = t_probs * tok_w
+            t_d_probs = t_d_probs * tok_w
             valid_mask = remap_idx >= 0
             if bool(valid_mask.all()):
                 acc.index_add_(2, remap_idx, t_probs * weight)
@@ -723,7 +731,7 @@ def teacher_soft_probs(
                 dst_idx = remap_idx[src_idx]
                 acc.index_add_(2, dst_idx, t_probs.index_select(2, src_idx) * weight)
             d_acc.add_(t_d_probs * weight)
-            w_acc.add_(s_word_valid * weight)
+            w_acc.add_(tok_w * weight)
         else:
             t_ids = batch[f"t{t_idx}_ids"].to(device)
             t_mask = batch[f"t{t_idx}_mask"].to(device)
@@ -732,15 +740,24 @@ def teacher_soft_probs(
                 t_logits, t_d_logits = t_model(t_ids, t_mask)
             t_probs = F.softmax(t_logits.float() / temp, dim=-1)
             t_d_probs = F.softmax(t_d_logits.float() / temp, dim=-1)
+            fin = torch.isfinite(t_probs).all(dim=-1, keepdim=True) & torch.isfinite(t_d_probs).all(
+                dim=-1, keepdim=True
+            )
+            t_probs = torch.nan_to_num(t_probs, nan=0.0, posinf=0.0, neginf=0.0) * fin.float()
+            t_d_probs = torch.nan_to_num(t_d_probs, nan=0.0, posinf=0.0, neginf=0.0) * fin.float()
             aligned, covered = align_teacher_probs_by_word(
                 t_probs, t_word_idx, s_word_idx, remap_idx, n_labels
             )
             d_aligned, _ = align_teacher_probs_by_word(
                 t_d_probs, t_word_idx, s_word_idx, d_remap, 2
             )
-            acc.add_(aligned * weight)
-            d_acc.add_(d_aligned * weight)
-            w_acc.add_(covered * weight)
+            fin_s, _ = align_teacher_probs_by_word(
+                fin.float(), t_word_idx, s_word_idx, torch.tensor([0], dtype=torch.long, device=device), 1
+            )
+            tok_cov = covered * (fin_s > 0.5).float()
+            acc.add_(aligned * tok_cov * weight)
+            d_acc.add_(d_aligned * tok_cov * weight)
+            w_acc.add_(tok_cov * weight)
 
     denom = w_acc.clamp_min(1e-6)
     return acc / denom, d_acc / denom, (w_acc > 0).float()
@@ -793,6 +810,32 @@ def validate_input_paths(args: argparse.Namespace) -> None:
         "and extract `wi+locness/m2/*.m2` into `pipeline/data/` (or pass explicit paths).",
     ]
     raise SystemExit("\n".join(lines))
+
+
+def sanitize_kd_cache_items(items: list[dict[str, torch.Tensor]]) -> tuple[int, float]:
+    """Zero out non-finite KD cache entries, disable their `valid` bit, and return `(bad_tokens, mean_mass)`."""
+    bad_tokens = 0
+    mass_vals: list[float] = []
+    for idx, it in enumerate(items):
+        tk = it["topk_probs"]
+        dp = it["d_probs"]
+        val = it["valid"]
+        tk_bad = ~torch.isfinite(tk).all(dim=-1)
+        dp_bad = ~torch.isfinite(dp).all(dim=-1)
+        tok_bad = tk_bad | dp_bad
+        if bool(tok_bad.any()):
+            bad_tokens += int(tok_bad.sum().item())
+            tk = torch.nan_to_num(tk, nan=0.0, posinf=0.0, neginf=0.0)
+            dp = torch.nan_to_num(dp, nan=0.0, posinf=0.0, neginf=0.0)
+            val = val.clone()
+            val[tok_bad] = 0
+            it["topk_probs"] = tk
+            it["d_probs"] = dp
+            it["valid"] = val
+        if idx < 200 and bool(val.any()):
+            mass_vals.append(float(tk[val.bool()].float().sum(dim=-1).mean().item()))
+    mean_mass = sum(mass_vals) / max(1, len(mass_vals))
+    return bad_tokens, mean_mass
 
 
 @torch.no_grad()
@@ -848,6 +891,7 @@ def build_offline_kd_cache(
                 f"eta {_fmt_eta(eta)}{_vram_suffix(device)}",
                 flush=True,
             )
+    bad_tokens, mean_mass = sanitize_kd_cache_items(cached)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
@@ -859,7 +903,11 @@ def build_offline_kd_cache(
         },
         cache_path,
     )
-    print(f"saved offline top-{k} KD cache ({len(cached)} examples) -> {cache_path}", flush=True)
+    print(
+        f"saved offline top-{k} KD cache ({len(cached)} examples, "
+        f"mean_topk_mass={mean_mass:.3f}, nonfinite_tokens={bad_tokens}) -> {cache_path}",
+        flush=True,
+    )
     return cached
 
 
@@ -992,16 +1040,11 @@ def main() -> None:
             raise ValueError(f"KD cache vocab mismatch in {cache_path}")
         cached_items = blob["items"]
         use_cached_kd = True
-        sample = cached_items[: min(200, len(cached_items))]
-        mass_vals = [
-            float(it["topk_probs"][it["valid"].bool()].sum(dim=-1).mean().item())
-            for it in sample
-            if bool(it["valid"].any())
-        ]
-        mean_mass = sum(mass_vals) / max(1, len(mass_vals))
+        bad_tokens, mean_mass = sanitize_kd_cache_items(cached_items)
         print(
             f"loaded offline top-{blob['topk']} KD cache ({len(cached_items)} examples, "
-            f"T={blob.get('temp', '?')}, mean_topk_mass={mean_mass:.3f}, tail={args.kd_tail_mode}) "
+            f"T={blob.get('temp', '?')}, mean_topk_mass={mean_mass:.3f}, "
+            f"nonfinite_tokens={bad_tokens}, tail={args.kd_tail_mode}) "
             f"from {cache_path}",
             flush=True,
         )
@@ -1116,6 +1159,7 @@ def main() -> None:
     total_batches = len(loader)
     global_step = 0
     train_elapsed_acc = 0.0
+    nonfinite_grad_streak = 0
 
     model.train()
     for epoch in range(1, args.epochs + 1):
@@ -1155,60 +1199,90 @@ def main() -> None:
                 t_out = teacher_soft_probs(teachers, batch, device, n_labels, args.distill_temp, amp_dtype)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 ll, ld = model(ids, mask)
-                loss_hard: torch.Tensor | None = None
-                if bool((labels != -100).any()):
-                    loss_l = F.cross_entropy(
-                        ll.view(-1, n_labels),
-                        labels.view(-1),
-                        weight=class_weights,
-                        ignore_index=-100,
-                        label_smoothing=args.label_smoothing,
+            ll = ll.float()
+            ld = ld.float()
+            loss_hard: torch.Tensor | None = None
+            if bool((labels != -100).any()):
+                loss_l = F.cross_entropy(
+                    ll.view(-1, n_labels),
+                    labels.view(-1),
+                    weight=class_weights,
+                    ignore_index=-100,
+                    label_smoothing=args.label_smoothing,
+                )
+                loss_d = F.cross_entropy(ld.view(-1, 2), d_labels.view(-1), ignore_index=-100)
+                loss_hard = loss_l + args.d_loss_weight * loss_d
+            loss_kd_scaled: torch.Tensor | None = None
+            w_valid_sum = 0.0
+            if t_out is not None:
+                t_probs, t_d_probs, t_valid = t_out
+                valid = kd_mask.unsqueeze(-1).float() * t_valid
+                if cached_sparse:
+                    tok_w = topk_keep_weights(
+                        batch["kd_topk_idx"],
+                        batch["kd_topk_probs"],
+                        keep_id,
+                        args.edit_kd_weight,
+                        args.edit_kd_keep_thresh,
+                        device=device,
                     )
-                    loss_d = F.cross_entropy(ld.view(-1, 2), d_labels.view(-1), ignore_index=-100)
-                    loss_hard = loss_l + args.d_loss_weight * loss_d
-                loss_kd_scaled: torch.Tensor | None = None
-                if t_out is not None:
-                    t_probs, t_d_probs, t_valid = t_out
-                    valid = kd_mask.unsqueeze(-1).float() * t_valid
-                    if cached_sparse:
-                        tok_w = topk_keep_weights(
-                            batch["kd_topk_idx"],
-                            batch["kd_topk_probs"],
-                            keep_id,
-                            args.edit_kd_weight,
-                            args.edit_kd_keep_thresh,
-                            device=device,
-                        )
-                        per_tok_kd = sparse_kl_loss_from_topk(
-                            ll, batch["kd_topk_idx"], batch["kd_topk_probs"], args.distill_temp
+                    per_tok_kd = sparse_kl_loss_from_topk(
+                        ll, batch["kd_topk_idx"], batch["kd_topk_probs"], args.distill_temp
+                    )
+                else:
+                    assert t_probs is not None
+                    tok_w = dense_kd_weights(t_probs, keep_id, args.edit_kd_weight, args.edit_kd_keep_thresh)
+                    if args.kd_mode == "dkd":
+                        per_tok_kd = dkd_loss_from_probs(
+                            ll, t_probs, labels, args.distill_temp, args.dkd_alpha, args.dkd_beta
                         )
                     else:
-                        assert t_probs is not None
-                        tok_w = dense_kd_weights(t_probs, keep_id, args.edit_kd_weight, args.edit_kd_keep_thresh)
-                        if args.kd_mode == "dkd":
-                            per_tok_kd = dkd_loss_from_probs(
-                                ll, t_probs, labels, args.distill_temp, args.dkd_alpha, args.dkd_beta
-                            )
-                        else:
-                            per_tok_kd = kl_loss_from_probs(ll, t_probs, args.distill_temp)
-                    w_valid = valid * tok_w
-                    denom = w_valid.sum().clamp_min(1.0)
-                    loss_kd = (per_tok_kd * w_valid).sum() / denom
-                    if args.d_kd_weight > 0.0:
-                        d_kd = d_head_kd_loss(ld, t_d_probs, args.distill_temp)
-                        loss_kd = loss_kd + args.d_kd_weight * ((d_kd * w_valid).sum() / denom)
-                    loss_kd_scaled = (args.distill_temp ** 2) * loss_kd
-                if loss_hard is not None and loss_kd_scaled is not None:
-                    loss = (1.0 - args.distill_alpha) * loss_hard + args.distill_alpha * loss_kd_scaled
-                elif loss_kd_scaled is not None:
-                    loss = loss_kd_scaled
-                elif loss_hard is not None:
-                    loss = loss_hard
-                else:
-                    scheduler.step()
-                    continue
+                        per_tok_kd = kl_loss_from_probs(ll, t_probs, args.distill_temp)
+                w_valid = valid * tok_w
+                w_valid_sum = float(w_valid.sum().item())
+                denom = w_valid.sum().clamp_min(1.0)
+                loss_kd = (per_tok_kd * w_valid).sum() / denom
+                if args.d_kd_weight > 0.0:
+                    d_kd = d_head_kd_loss(ld, t_d_probs, args.distill_temp)
+                    loss_kd = loss_kd + args.d_kd_weight * ((d_kd * w_valid).sum() / denom)
+                loss_kd_scaled = (args.distill_temp ** 2) * loss_kd
+            if loss_hard is not None and loss_kd_scaled is not None:
+                loss = (1.0 - args.distill_alpha) * loss_hard + args.distill_alpha * loss_kd_scaled
+            elif loss_kd_scaled is not None:
+                loss = loss_kd_scaled
+            elif loss_hard is not None:
+                loss = loss_hard
+            else:
+                scheduler.step()
+                continue
+            if not bool(torch.isfinite(loss)):
+                tk_fin = bool(torch.isfinite(batch["kd_topk_probs"]).all()) if "kd_topk_probs" in batch else True
+                td_fin = bool(torch.isfinite(batch["kd_d_probs"]).all()) if "kd_d_probs" in batch else True
+                raise RuntimeError(
+                    f"Non-finite loss at ep {epoch} step {step}: loss={loss.item()} "
+                    f"loss_hard={None if loss_hard is None else loss_hard.item()} "
+                    f"loss_kd={None if loss_kd_scaled is None else loss_kd_scaled.item()} "
+                    f"ll_fin={bool(torch.isfinite(ll).all())} ld_fin={bool(torch.isfinite(ld).all())} "
+                    f"tk_fin={tk_fin} td_fin={td_fin} w_valid_sum={w_valid_sum:.1f}"
+                )
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            if not bool(torch.isfinite(grad_norm)):
+                optimizer.zero_grad(set_to_none=True)
+                nonfinite_grad_streak += 1
+                print(
+                    f"  [warn] skipping step with non-finite grad_norm={float(grad_norm)} "
+                    f"(ep {epoch} step {step}, streak={nonfinite_grad_streak})",
+                    flush=True,
+                )
+                if nonfinite_grad_streak >= 3:
+                    raise RuntimeError(
+                        f"Aborting after {nonfinite_grad_streak} consecutive non-finite gradient steps "
+                        f"(ep {epoch} step {step})."
+                    )
+                scheduler.step()
+                continue
+            nonfinite_grad_streak = 0
             optimizer.step()
             scheduler.step()
             if ema is not None:
@@ -1233,7 +1307,7 @@ def main() -> None:
         if dev_loader is not None:
             p, r, f05 = evaluate_token_f05(model, dev_loader, keep_id, device, amp_dtype)
             msg += f" | dev token P={p:.4f} R={r:.4f} F0.5={f05:.4f}"
-            if f05 > best_f05:
+            if math.isfinite(f05) and f05 > best_f05:
                 best_f05 = f05
                 best_state = copy_clean_state(model)
                 stale_epochs = 0
@@ -1251,6 +1325,10 @@ def main() -> None:
         ema.copy_to(model)
     elif best_state is not None:
         model.load_state_dict(best_state)
+
+    bad_params = [k for k, v in model.state_dict().items() if v.is_floating_point() and not bool(torch.isfinite(v).all())]
+    if bad_params:
+        raise RuntimeError(f"Refusing to save/export non-finite weights ({len(bad_params)} tensors, first={bad_params[0]})")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     save_file({k: v.cpu() for k, v in model.state_dict().items()}, str(args.out_dir / "model.safetensors"))
