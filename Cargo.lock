@@ -2064,6 +2064,7 @@ name = "rlt-ir"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "flate2",
  "rkyv",
  "serde",
  "thiserror 2.0.21",
