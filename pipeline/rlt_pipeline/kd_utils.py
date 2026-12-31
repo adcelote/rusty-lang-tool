@@ -377,10 +377,51 @@ def main() -> None:
     parser.add_argument("--soup", nargs="+", type=Path, required=True, help="Checkpoint directories")
     parser.add_argument("--weight", action="append", type=float, default=[], help="Optional weights matching --soup")
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--export-onnx", action="store_true", help="Also export ONNX bundle to <out-dir>/onnx")
+    parser.add_argument("--verb-dict", type=Path, help="Optional verb-form-vocab.txt to copy into <out-dir>/onnx")
+    parser.add_argument("--export-mode", choices=("int8", "matmul-nbits-4", "fp32"), default="int8")
+    parser.add_argument("--block-size", type=int, default=32)
+    parser.add_argument("--keep-fp32-heads", action="store_true", help="Keep large classifier MatMul heads in FP32")
+    parser.add_argument("--weight-type", choices=("quint8", "qint8"), help="Override auto backbone quant type")
+    parser.add_argument("--no-per-channel", action="store_true")
+    parser.add_argument("--reduce-range", action="store_true")
     args = parser.parse_args()
     weights = args.weight if args.weight else None
     out = build_model_soup(args.soup, args.out_dir, weights=weights)
-    print(f"wrote Model Soup ({len(args.soup)} checkpoints) -> {out}")
+    print(f"wrote Model Soup ({len(args.soup)} checkpoints) -> {out}", flush=True)
+    if args.export_onnx:
+        from .finetune_stage2 import export_onnx_int8, load_scianek, recommended_quant_kwargs
+
+        model, _, cfg = load_scianek(str(args.out_dir))
+        auto_q = recommended_quant_kwargs(cfg)
+        wt = args.weight_type or auto_q["weight_type"]
+        pc = auto_q["per_channel"] if not args.no_per_channel else False
+        rr = True if args.reduce_range else auto_q["reduce_range"]
+        export_onnx_int8(
+            model,
+            cfg,
+            args.out_dir / "tokenizer.json",
+            args.out_dir / "onnx",
+            export_mode=args.export_mode,
+            block_size=args.block_size,
+            weight_type=wt,
+            per_channel=pc,
+            reduce_range=rr,
+            keep_fp32_heads=args.keep_fp32_heads,
+        )
+        verb_src = args.verb_dict
+        if verb_src is None:
+            cand = args.soup[0] / "onnx" / "verb-form-vocab.txt"
+            if cand.is_file():
+                verb_src = cand
+        if verb_src is not None and verb_src.is_file():
+            shutil.copy2(verb_src, args.out_dir / "onnx" / "verb-form-vocab.txt")
+        print(
+            f"exported Model Soup ONNX bundle to {args.out_dir / 'onnx'} "
+            f"(mode={args.export_mode}, weight_type={wt}, per_channel={pc}, "
+            f"reduce_range={rr}, keep_fp32_heads={args.keep_fp32_heads})",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
