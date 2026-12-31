@@ -98,17 +98,19 @@ Pure Rust `rten 0.28.0`, MIT `scianek/gec-*` checkpoints (Sections 7d–7e of
 | **Mobile ≤ 400 MB (best)** | `rb-qhead + rl-4bit` (`tau=0.35`) | **`375.03 / 357.66`** | **`57.80%`** (`n=1000`) | — | `424.2 ms` |
 | **Desktop ≤ 500 MB (best)** | `rb-qhead + rl` (`tau=0.35`) | **`491.48 / 468.71`** | **`58.23%`** (`n=1000`) | **`64.48%`**\* | **`201.7 ms`** |
 | **Desktop < 1 GB (max)** | `rb + rl + mbl` | **`905.67 / 863.71`** | **`58.65%`** (`n=1000`) | **`65.12%`** | `472.4 ms` |
-| **Custom GPU Stage-2 / KD** | `rb-wifce-kd3m` *(non-commercial, `WI+LOCNESS+FCE`, `0.2/0.66/it2`)* | `~129 / ~123` | **`54.17%`** (`n=4,384`, vs. `53.45%` 0-ep base) | `[TBD]` | **`38.0 ms`** |
+| **Custom GPU 5-Large KD** | `gotu-rb-kd5large-a10` *(non-commercial, 5-Large FP32 KD, `0.0/0.60/it2`)* | `~129 / ~123` | **`55.82%`** (`n=4,384`, vs. `53.45%` scianek / `54.5%` upstream) | `[TBD]` | **`25.8 ms`** |
 
 *\* `CoNLL-2014 test` measured at `0.1/0.45` without cascade (`64.48%`).*
 
-> **Custom GPU Training Results (`scianek/gec-roberta-base`, full `4,384`-sentence `BEA-2019 dev` ERRANT, `L4-only`):**
-> - **0-epoch INT8 roundtrip baseline** (`0.2/0.66/it2`): `TP 2509 / FP 1493 / FN 4952`, `P 62.69%`, `R 33.63%`, **`F0.5 53.45%`** *(documented: `53.52%`)*.
+> **Custom GPU Training Progression (full `4,384`-sentence `BEA-2019 dev` ERRANT, `L4-only`, `~129 MB` INT8):**
+> - **`scianek/gec-roberta-base` 0-epoch INT8 roundtrip** (`0.2/0.66/it2`): `TP 2509 / FP 1493 / FN 4952`, `P 62.69%`, `R 33.63%`, **`F0.5 53.45%`** *(documented: `53.52%`; FP32 PyTorch: `55.61%`)*.
 > - **`rb-s2-verb-s42`** (pre-PR #132, `WI+LOCNESS`, no KD): best **`48.62%`** (`0.0/0.30`).
-> - **`rb-s2-fixed`** (PR #132 M2 `-100` masking + `scianek` calibration, `WI+LOCNESS`, no KD): **`50.62%`** (`0.1/0.45`).
-> - **`rb-wifce-a`** (PR #133 `WI+LOCNESS+FCE`, `--max-error-free-frac 0.25`, `lr=1e-6`, no KD): **`48.47%`** (`0.0/0.30`, `P 54.09%`, `R 34.24%`).
-> - **`rb-wifce-kd3m`** (PR #133 **3-model ensemble KD** `rb+rl+mbl`, `T=1.5`, `top-64`, `mean_topk_mass=0.965`, `alpha=0.7`, `--max-error-free-frac 0.25`, `lr=5e-6`, `157,855` non-finite cache tokens masked safely): **`54.17%`** (`0.2/0.66/it2`, `TP 2416 / FP 1294 / FN 5045`, **`P 65.12%`**, `R 32.38%`, `38.0 ms/sent`) — **`+0.72 pp` F0.5** and **`+2.43 pp` Precision (`-199` FPs)** over the 0-epoch baseline at identical INT8 size.
-> - *Next:* threshold sweep (`kc=0.20–0.35`, `me=0.66–0.85`), `fp32` cache rebuild (`nonfinite_tokens=0`), `CoNLL-2014 test`, and hybrid `L1+L2+L4` evaluation (`jfleg-test`, `en-spell-500`, `arxiv-clean`).
+> - **`rb-s2-fixed`** (PR #132 M2 `-100` masking + calibration, `WI+LOCNESS`, no KD): **`50.62%`** (`0.1/0.45`).
+> - **`rb-wifce-a`** (PR #133 `WI+LOCNESS+FCE`, `--max-error-free-frac 0.25`, `lr=1e-6`, no KD): **`48.47%`** (`0.0/0.30`).
+> - **`rb-wifce-kd3m`** (PR #133 3-model `bf16` KD `rb+rl+mbl`, `alpha=0.7`): **`54.17%`** (`0.2/0.66/it2`, `TP 2416 / FP 1294 / FN 5045`, `P 65.12%`, `R 32.38%`, `38.0 ms/sent`).
+> - **`gotu-rb-kd5large-a09`** (PR #137 5-Large sequential FP32 KD: `gotutiyan` DeBERTa/RoBERTa/XLNet-Large + `scianek` ModernBERT/DeBERTa-v3-Large, `nonfinite_tokens=0`, `mean_topk_mass=0.957`, `alpha=0.90`, `--select-by ema`): **`55.55%`** (`0.3/0.60/it2`, `P 66.68%`, `R 33.31%`).
+> - **`gotu-rb-kd5large-a10`** (same 5-Large FP32 cache, **pure KD `alpha=1.0`**, `--select-by ema`): **`55.82%`** (`0.0/0.60/it2`, `TP 2545 / FP 1289 / FN 4916`, **`P 66.38%`**, **`R 34.11%`**, **`25.8 ms/sent`**) — **`+2.37 pp`** over `scianek` INT8, **`+1.32 pp`** over upstream's `54.5%` baseline, and even edging past `scianek` FP32 PyTorch (`55.61%`) at `4×` smaller INT8 size.
+> - *Next:* check `--l4-max-iter 4` / `0-epoch gotutiyan` delta, `CoNLL-2014 test`, and hybrid `L1+L2+L4` (`jfleg-test`, `en-spell-500`, `arxiv-clean`).
 
 ---
 
