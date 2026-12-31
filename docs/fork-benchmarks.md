@@ -103,7 +103,7 @@ Pure Rust `rten 0.28.0` (Sections 7d–7e of
 | **Mobile ≤ 400 MB (MIT)** | `rb-qhead + rl-4bit` (`tau=0.35`) | `375.03 / 357.66` | `57.80%` (`n=1000`) | — | `424.2 ms` |
 | **Desktop ≤ 500 MB (MIT)** | `rb-qhead + rl` (`tau=0.35`) | `491.48 / 468.71` | `58.23%` (`n=1000`) | `64.48%`\* | `201.7 ms` |
 | **Desktop < 1 GB (MIT)** | `rb + rl + mbl` | `905.67 / 863.71` | `58.65%` (`n=1000`) | `65.12%` | `472.4 ms` |
-| **Custom GPU 5-Large KD** | `gotu-rb-kd5large-a10` *(non-commercial, `0.0/0.60/it2`)* | `~129 / ~123` | **`55.82%`** (`n=4,384`) | `[TBD]` | **`25.8 ms`** |
+| **Custom GPU 5-Large KD** | `gotu-rb-kd5large-v2` *(non-commercial, INT8 `0.0/0.55/it3`)* | `~129 / ~123` | **`55.91%`** (`n=4,384`; `a10` FP32: **`56.60%`**) | `[TBD]` | **`32.5 ms`** |
 
 *\* `CoNLL-2014 test` measured at `0.1/0.45` without cascade (`64.48%`).*
 
@@ -115,4 +115,5 @@ Pure Rust `rten 0.28.0` (Sections 7d–7e of
 - **`rb-wifce-a`** (PR #133 `WI+LOCNESS+FCE`, `--max-error-free-frac 0.25`, `lr=1e-6`, no KD): `48.47%` (`0.0/0.30`).
 - **`rb-wifce-kd3m`** (PR #133 3-model `bf16` KD `rb+rl+mbl`, `alpha=0.7`): `54.17%` (`0.2/0.66/it2`, `TP 2416 / FP 1294 / FN 5045`, `P 65.12%`, `R 32.38%`, `38.0 ms/sent`).
 - **`gotu-rb-kd5large-a09`** (PR #137 5-Large sequential FP32 KD: `gotutiyan` DeBERTa/RoBERTa/XLNet-Large + `scianek` ModernBERT/DeBERTa-v3-Large, `nonfinite_tokens=0`, `mean_topk_mass=0.957`, `alpha=0.90`, `--select-by ema`): `55.55%` (`0.3/0.60/it2`, `P 66.68%`, `R 33.31%`).
-- **`gotu-rb-kd5large-a10`** (same 5-Large FP32 cache, **pure KD `alpha=1.0`**, `--select-by ema`): **`55.82%`** (`0.0/0.60/it2`, `TP 2545 / FP 1289 / FN 4916`, `P 66.38%`, `R 34.11%`, `25.8 ms/sent`) — `+2.37 pp` over `scianek` INT8, `+1.32 pp` over the `54.5%` reference baseline, and edging past `scianek` FP32 PyTorch (`55.61%`) at `4×` smaller INT8 size.
+- **`gotu-rb-kd5large-a10`** (same 5-Large FP32 cache, **pure KD `alpha=1.0`**, `--select-by ema`): `55.82%` INT8 (`0.0/0.60/it2`, `25.8 ms/sent`; `55.78%` at `it3`) — and **`56.60%` in exact FP32** (`0.0/0.60/it3`, `TP 2538 / FP 1202 / FN 4923`, **`P 67.86%`**, `R 34.02%`, `31.3 ms/sent`), revealing a `-0.82 pp` dynamic-activation quantization tax.
+- **`gotu-rb-kd5large-v2`** (PR #139 `kd_on_unmappable=True`, 8 epochs, `lr=1e-5`, `edit_kd_weight=2.5`, 2 epochs 8-bit STE QAT, pure KD `alpha=1.0`, EMA): **`55.91%`** INT8 (`0.0/0.55/it3`, `TP 2714 / FP 1488 / FN 4747`, `P 64.59%`, `R 36.38%`, `32.5 ms/sent`); `a10 + v2` Model Soup INT8 reaches `55.86%` (`TP 2831`, `R 37.94%`).

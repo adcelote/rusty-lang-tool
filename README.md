@@ -101,7 +101,7 @@ scientific-prose alerts, and training logs live in
 | Tier | Bundle | Size (MB / MiB) | `BEA-2019 dev` | `CoNLL-2014 test` | Mean Latency |
 |---|---|---:|---:|---:|---:|
 | **Mobile ≤ 250 MB (MIT)** | `rb-qhead` (`scianek` INT8) | `129.16 / 123.18` | `53.45%` (`n=4,384`) / `56.23%` (`n=1,000`) | — | `66.4 ms` |
-| **Mobile ≤ 250 MB (KD, non-comm.)** | `gotu-rb-kd5large-a10` (5-Large FP32 KD) | `~129 / ~123` | **`55.82%`** (`n=4,384`) | `[TBD]` | **`25.8 ms`** |
+| **Mobile ≤ 250 MB (KD, non-comm.)** | `gotu-rb-kd5large-v2` (5-Large FP32 KD) | `~129 / ~123` | **`55.91%`** INT8 / **`56.60%`** `a10` FP32 (`n=4,384`) | `[TBD]` | **`25.8–32.5 ms`** |
 | **Desktop ≤ 500 MB (MIT)** | `rb-qhead + rl` cascade (`tau=0.35`) | `491.48 / 468.71` | `58.23%` (`n=1,000`) | `64.48%` | `201.7 ms` |
 | **Desktop < 1 GB (MIT)** | `rb + rl + mbl` ensemble | `905.67 / 863.71` | `58.65%` (`n=1,000`) | `65.12%` | `472.4 ms` |
 
