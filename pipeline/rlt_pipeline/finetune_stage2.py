@@ -52,7 +52,7 @@ from .kd_utils import (
     topk_keep_weights,
 )
 from .paths import BEA_URL
-from .quantize import quantize_matmul_nbits_4bit, quantize_model
+from .quantize import quantize_matmul_nbits_4bit, quantize_model, quantize_w8a32
 
 
 class GecTagger(nn.Module):
@@ -617,8 +617,12 @@ def export_onnx_int8(
     if export_mode == "fp32":
         fp32.replace(out_onnx)
         return
-    if export_mode == "matmul-nbits-4":
-        quantize_matmul_nbits_4bit(str(fp32), str(out_onnx), block_size=block_size)
+    if export_mode == "w8a32":
+        exclude = ("/label_proj_layer/MatMul",) if keep_fp32_heads else ()
+        quantize_w8a32(str(fp32), str(out_onnx), exclude_nodes=exclude)
+    elif export_mode == "matmul-nbits-4":
+        exclude = ("/label_proj_layer/MatMul",) if keep_fp32_heads else ()
+        quantize_matmul_nbits_4bit(str(fp32), str(out_onnx), block_size=block_size, exclude_nodes=exclude)
     else:
         quantize_model(
             str(fp32),
@@ -1328,7 +1332,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--export-onnx", action="store_true")
-    parser.add_argument("--export-mode", choices=("int8", "matmul-nbits-4", "fp32"), default="int8")
+    parser.add_argument("--export-mode", choices=("int8", "w8a32", "matmul-nbits-4", "fp32"), default="int8")
     parser.add_argument("--block-size", type=int, default=32)
     parser.add_argument("--keep-fp32-heads", action="store_true", help="Keep large classifier MatMul heads in FP32 during INT8 export")
     parser.add_argument("--weight-type", choices=("quint8", "qint8"), help="Override auto backbone quant type")

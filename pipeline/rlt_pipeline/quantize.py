@@ -216,15 +216,111 @@ def quantize_matmul_nbits_4bit(
     return replaced
 
 
+def quantize_w8a32(
+    src: str,
+    dst: str,
+    *,
+    min_elements: int = 16_384,
+    quantize_gather: bool = True,
+    exclude_nodes: tuple[str, ...] = (),
+) -> int:
+    """Quantize constant-weight `MatMul` layers to per-channel symmetric INT8 with FP32 activations.
+
+    Stores weights on disk as `INT8` (`~129 MB` for RoBERTa-base — identical to dynamic INT8) and
+    inserts standard ONNX `DequantizeLinear(axis=1)` nodes before FP32 `MatMul`. `rten 0.28.0`
+    folds `DequantizeLinear` once at load time and prepacks the FP32 GEMM weights, eliminating
+    dynamic per-tensor activation quantization noise while preserving the `~129 MB` download size.
+    """
+    from onnx import helper
+
+    if quantize_gather:
+        quantize_dynamic(
+            model_input=src,
+            model_output=dst,
+            weight_type=QuantType.QUInt8,
+            op_types_to_quantize=["Gather"],
+        )
+        model = onnx.load(dst)
+    else:
+        model = onnx.load(src)
+
+    inits = {init.name: init for init in model.graph.initializer}
+    used_inits: set[str] = set()
+    dequantized: dict[str, str] = {}
+    replaced = 0
+    new_nodes = []
+    exclude_set = set(exclude_nodes)
+
+    for node in model.graph.node:
+        if (
+            node.op_type == "MatMul"
+            and node.name not in exclude_set
+            and len(node.input) == 2
+            and node.input[1] in inits
+        ):
+            w_init = inits[node.input[1]]
+            if (
+                w_init.data_type == TensorProto.FLOAT
+                and len(w_init.dims) == 2
+                and w_init.dims[0] * w_init.dims[1] >= min_elements
+            ):
+                w_name = w_init.name
+                if w_name not in dequantized:
+                    w_arr = numpy_helper.to_array(w_init).astype(np.float32)
+                    max_abs = np.max(np.abs(w_arr), axis=0)
+                    scales = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float32)
+                    q_i8 = np.clip(np.rint(w_arr / scales[None, :]), -127, 127).astype(np.int8)
+                    q_name = f"{w_name}_w8_q"
+                    s_name = f"{w_name}_w8_s"
+                    dq_out = f"{w_name}_w8_fp32"
+                    model.graph.initializer.append(numpy_helper.from_array(q_i8, name=q_name))
+                    model.graph.initializer.append(numpy_helper.from_array(scales, name=s_name))
+                    dq_node = helper.make_node(
+                        "DequantizeLinear",
+                        inputs=[q_name, s_name],
+                        outputs=[dq_out],
+                        name=f"{node.name}_dequant_w8",
+                        axis=1,
+                    )
+                    new_nodes.append(dq_node)
+                    dequantized[w_name] = dq_out
+                mm_node = helper.make_node(
+                    "MatMul",
+                    inputs=[node.input[0], dequantized[w_name]],
+                    outputs=list(node.output),
+                    name=node.name,
+                )
+                new_nodes.append(mm_node)
+                used_inits.add(node.input[0])
+                replaced += 1
+                continue
+        new_nodes.append(node)
+        for inp in node.input:
+            used_inits.add(inp)
+
+    del model.graph.node[:]
+    model.graph.node.extend(new_nodes)
+    kept_inits = [
+        init
+        for init in model.graph.initializer
+        if init.name in used_inits or init.name.endswith(("_w8_q", "_w8_s"))
+    ]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept_inits)
+
+    onnx.save(model, dst)
+    return replaced
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Quantize exported GECToR ONNX graph for rten.")
     parser.add_argument("--input", default=str(ONNX_FP32), help="FP32 ONNX input path")
     parser.add_argument("--output", default=str(ONNX_INT8), help="INT8/4-bit ONNX output path")
     parser.add_argument(
         "--mode",
-        choices=("int8", "matmul-nbits-4"),
+        choices=("int8", "w8a32", "matmul-nbits-4"),
         default="int8",
-        help="Quantization mode (`int8` MatMulInteger or `matmul-nbits-4` weight-only 4-bit).",
+        help="Quantization mode (`int8` MatMulInteger, `w8a32` INT8 weights + FP32 acts, or `matmul-nbits-4` 4-bit).",
     )
     parser.add_argument(
         "--block-size",
@@ -261,6 +357,16 @@ def main() -> None:
     dst = Path(args.output)
     assert src.exists(), f"run export first; missing {src}"
     fp32 = src.stat().st_size / 1e6
+    if args.mode == "w8a32":
+        exclude = ("/label_proj_layer/MatMul",) if args.keep_fp32_heads else ()
+        replaced = quantize_w8a32(str(src), str(dst), exclude_nodes=exclude)
+        out_mb = dst.stat().st_size / 1e6
+        out_mib = dst.stat().st_size / (1024 * 1024)
+        print(
+            f"wrote {dst} ({out_mb:.2f} MB / {out_mib:.2f} MiB, from {fp32:.1f} MB fp32; "
+            f"mode=w8a32, replaced={replaced})"
+        )
+        return
     if args.mode == "matmul-nbits-4":
         exclude = ("/label_proj_layer/MatMul",) if args.keep_fp32_heads else ()
         replaced = quantize_matmul_nbits_4bit(

@@ -379,7 +379,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--export-onnx", action="store_true", help="Also export ONNX bundle to <out-dir>/onnx")
     parser.add_argument("--verb-dict", type=Path, help="Optional verb-form-vocab.txt to copy into <out-dir>/onnx")
-    parser.add_argument("--export-mode", choices=("int8", "matmul-nbits-4", "fp32"), default="int8")
+    parser.add_argument("--export-mode", choices=("int8", "w8a32", "matmul-nbits-4", "fp32"), default="int8")
     parser.add_argument("--block-size", type=int, default=32)
     parser.add_argument("--keep-fp32-heads", action="store_true", help="Keep large classifier MatMul heads in FP32")
     parser.add_argument("--weight-type", choices=("quint8", "qint8"), help="Override auto backbone quant type")
