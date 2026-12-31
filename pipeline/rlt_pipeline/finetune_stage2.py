@@ -369,6 +369,7 @@ class M2TagDataset(Dataset[dict[str, Any]]):
         teacher_tokenizers: list[tuple[int, Tokenizer]] | None = None,
         teacher_max_len: int | None = None,
         kd_only_flags: list[bool] | None = None,
+        kd_on_unmappable: bool = True,
     ) -> None:
         self.items: list[dict[str, Any]] = []
         self.mapped_edits = 0
@@ -397,12 +398,16 @@ class M2TagDataset(Dataset[dict[str, Any]]):
             else:
                 tags, d_tags = edits_to_word_tags(src_tokens, edits, label2id, verb_rev)
                 for wi in wids:
-                    if wi < 0 or tags[wi] is None or d_tags[wi] < 0:
-                        if wi >= 0 and tags[wi] is None:
-                            self.masked_tokens += 1
+                    if wi < 0:
                         lab_ids.append(-100)
                         det_ids.append(-100)
                         kd_mask.append(0)
+                    elif tags[wi] is None or d_tags[wi] < 0:
+                        if tags[wi] is None:
+                            self.masked_tokens += 1
+                        lab_ids.append(-100)
+                        det_ids.append(-100)
+                        kd_mask.append(1 if kd_on_unmappable else 0)
                     else:
                         tag_str = tags[wi]
                         assert tag_str is not None
@@ -567,6 +572,7 @@ def export_onnx_int8(
     weight_type: str = "quint8",
     per_channel: bool = True,
     reduce_range: bool = False,
+    keep_fp32_heads: bool = False,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     n_labels = model.label_proj_layer.out_features
@@ -592,9 +598,10 @@ def export_onnx_int8(
     fp32 = out_dir / "model.fp32.onnx"
     out_onnx = out_dir / "model.int8.onnx"
     model.eval().cpu()
+    dummy_hi = min(1000, int(getattr(model.bert.config, "vocab_size", 1000)))
     torch.onnx.export(
         model,
-        (torch.randint(0, 1000, (1, 16), dtype=torch.long), torch.ones((1, 16), dtype=torch.long)),
+        (torch.randint(0, max(1, dummy_hi), (1, 16), dtype=torch.long), torch.ones((1, 16), dtype=torch.long)),
         str(fp32),
         input_names=["input_ids", "attention_mask"],
         output_names=["logits_labels", "logits_d"],
@@ -607,6 +614,9 @@ def export_onnx_int8(
         opset_version=17,
         dynamo=False,
     )
+    if export_mode == "fp32":
+        fp32.replace(out_onnx)
+        return
     if export_mode == "matmul-nbits-4":
         quantize_matmul_nbits_4bit(str(fp32), str(out_onnx), block_size=block_size)
     else:
@@ -616,6 +626,7 @@ def export_onnx_int8(
             weight_type=weight_type,
             per_channel=per_channel,
             reduce_range=reduce_range,
+            quantize_remaining_heads=not keep_fp32_heads,
         )
     fp32.unlink()
 
@@ -1224,10 +1235,59 @@ def build_offline_kd_cache_sequential(
     return cached
 
 
+def _save_and_export_bundle(
+    model: GecTagger,
+    cfg: dict[str, Any],
+    tok: Tokenizer,
+    args: argparse.Namespace,
+    *,
+    ema: ModelEma | None = None,
+    best_state: dict[str, torch.Tensor] | None = None,
+) -> None:
+    """Validate weights, save safetensors checkpoint, and optionally export ONNX bundle."""
+    bad_params = [k for k, v in model.state_dict().items() if v.is_floating_point() and not bool(torch.isfinite(v).all())]
+    if bad_params:
+        raise RuntimeError(f"Refusing to save/export non-finite weights ({len(bad_params)} tensors, first={bad_params[0]})")
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    save_file({k: v.cpu() for k, v in model.state_dict().items()}, str(args.out_dir / "model.safetensors"))
+    (args.out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    tok.save(str(args.out_dir / "tokenizer.json"))
+    if ema is not None and best_state is not None and args.save_ema:
+        ema_path = args.out_dir / "model_ema.safetensors"
+        save_file({k: v.cpu() for k, v in ema.state_dict().items()}, str(ema_path))
+        print(f"saved EMA shadow weights -> {ema_path}", flush=True)
+    if args.export_onnx:
+        auto_q = recommended_quant_kwargs(cfg)
+        wt = args.weight_type or auto_q["weight_type"]
+        pc = auto_q["per_channel"] if not args.no_per_channel else False
+        rr = True if args.reduce_range else auto_q["reduce_range"]
+        export_onnx_int8(
+            model,
+            cfg,
+            args.out_dir / "tokenizer.json",
+            args.out_dir / "onnx",
+            export_mode=args.export_mode,
+            block_size=args.block_size,
+            weight_type=wt,
+            per_channel=pc,
+            reduce_range=rr,
+            keep_fp32_heads=args.keep_fp32_heads,
+        )
+        if args.verb_dict is not None and args.verb_dict.is_file():
+            shutil.copy2(args.verb_dict, args.out_dir / "onnx" / "verb-form-vocab.txt")
+        print(
+            f"exported ONNX bundle to {args.out_dir / 'onnx'} "
+            f"(mode={args.export_mode}, weight_type={wt}, per_channel={pc}, "
+            f"reduce_range={rr}, keep_fp32_heads={args.keep_fp32_heads})",
+            flush=True,
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage-2 GPU fine-tuning for scianek/gec-* taggers.")
     parser.add_argument("--base-model", default="scianek/gec-roberta-base")
-    parser.add_argument("--train-m2", action="append", required=True, help="Repeatable M2 train file")
+    parser.add_argument("--train-m2", action="append", default=[], help="Repeatable M2 train file (required when --epochs > 0)")
     parser.add_argument("--dev-m2", type=Path, help="Optional dev M2 file for per-epoch F0.5 early stopping")
     parser.add_argument("--clean-jsonl", type=Path, help="Optional clean prose JSONL (e.g. arxiv_clean.jsonl)")
     parser.add_argument("--clean-ratio", type=float, default=0.0, help="Fraction of clean prose mixed into train")
@@ -1268,8 +1328,9 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--export-onnx", action="store_true")
-    parser.add_argument("--export-mode", choices=("int8", "matmul-nbits-4"), default="int8")
+    parser.add_argument("--export-mode", choices=("int8", "matmul-nbits-4", "fp32"), default="int8")
     parser.add_argument("--block-size", type=int, default=32)
+    parser.add_argument("--keep-fp32-heads", action="store_true", help="Keep large classifier MatMul heads in FP32 during INT8 export")
     parser.add_argument("--weight-type", choices=("quint8", "qint8"), help="Override auto backbone quant type")
     parser.add_argument("--no-per-channel", action="store_true")
     parser.add_argument("--reduce-range", action="store_true")
@@ -1277,7 +1338,9 @@ def main() -> None:
     args = parser.parse_args()
 
     validate_input_paths(args)
-    if args.select_by == "ema" and args.ema_decay <= 0.0:
+    if args.epochs > 0 and not args.train_m2 and not args.unlabeled_jsonl:
+        raise SystemExit("ERROR: --train-m2 (or --unlabeled-jsonl) is required when --epochs > 0.")
+    if args.epochs > 0 and args.select_by == "ema" and args.ema_decay <= 0.0:
         raise SystemExit("ERROR: --select-by ema requires --ema-decay > 0.")
     if args.unlabeled_jsonl and args.kd_mode == "dkd":
         raise SystemExit("ERROR: --unlabeled-jsonl requires --kd-mode kl (DKD needs gold target labels).")
@@ -1305,6 +1368,10 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if args.bf16 and device.type == "cuda" else None
 
     model, tok, cfg = load_scianek(args.base_model)
+    if args.epochs == 0:
+        print(f"export-only run (--epochs 0) for {args.base_model}", flush=True)
+        _save_and_export_bundle(model, cfg, tok, args)
+        return
     n_labels = model.label_proj_layer.out_features
     id2l = cfg["id2label"]
     label2id = {id2l[str(i)]: i for i in range(n_labels)}
@@ -1392,6 +1459,7 @@ def main() -> None:
             mode_str = "same-tokenizer fast path" if same_tok else "cross-tokenizer word-aligned"
             print(f"loaded teacher {t_repo} (weight={w}, {mode_str})", flush=True)
 
+    kd_on_unmappable = args.kd_mode == "kl"
     ds = M2TagDataset(
         examples,
         tok,
@@ -1401,10 +1469,11 @@ def main() -> None:
         teacher_tokenizers=cross_toks,
         teacher_max_len=args.teacher_max_len,
         kd_only_flags=kd_only_flags,
+        kd_on_unmappable=kd_on_unmappable,
     )
     print(
         f"train M2 tags: mapped_edits={ds.mapped_edits} masked_unmappable={ds.masked_tokens} "
-        f"keep={ds.keep_tokens} kd_only_sents={ds.kd_only_examples}",
+        f"keep={ds.keep_tokens} kd_only_sents={ds.kd_only_examples} kd_on_unmappable={kd_on_unmappable}",
         flush=True,
     )
     pad_id = get_pad_id(tok)
@@ -1667,41 +1736,7 @@ def main() -> None:
     elif ema is not None:
         ema.copy_to(model)
 
-    bad_params = [k for k, v in model.state_dict().items() if v.is_floating_point() and not bool(torch.isfinite(v).all())]
-    if bad_params:
-        raise RuntimeError(f"Refusing to save/export non-finite weights ({len(bad_params)} tensors, first={bad_params[0]})")
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    save_file({k: v.cpu() for k, v in model.state_dict().items()}, str(args.out_dir / "model.safetensors"))
-    (args.out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    tok.save(str(args.out_dir / "tokenizer.json"))
-    if ema is not None and best_state is not None and args.save_ema:
-        ema_path = args.out_dir / "model_ema.safetensors"
-        save_file({k: v.cpu() for k, v in ema.state_dict().items()}, str(ema_path))
-        print(f"saved EMA shadow weights -> {ema_path}", flush=True)
-    if args.export_onnx:
-        auto_q = recommended_quant_kwargs(cfg)
-        wt = args.weight_type or auto_q["weight_type"]
-        pc = auto_q["per_channel"] if not args.no_per_channel else False
-        rr = True if args.reduce_range else auto_q["reduce_range"]
-        export_onnx_int8(
-            model,
-            cfg,
-            args.out_dir / "tokenizer.json",
-            args.out_dir / "onnx",
-            export_mode=args.export_mode,
-            block_size=args.block_size,
-            weight_type=wt,
-            per_channel=pc,
-            reduce_range=rr,
-        )
-        if args.verb_dict is not None and args.verb_dict.is_file():
-            shutil.copy2(args.verb_dict, args.out_dir / "onnx" / "verb-form-vocab.txt")
-        print(
-            f"exported ONNX bundle to {args.out_dir / 'onnx'} "
-            f"(mode={args.export_mode}, weight_type={wt}, per_channel={pc}, reduce_range={rr})",
-            flush=True,
-        )
+    _save_and_export_bundle(model, cfg, tok, args, ema=ema, best_state=best_state)
 
 
 if __name__ == "__main__":
