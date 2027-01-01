@@ -67,12 +67,13 @@ using the **100% commercial-safe** trilingual L4 stack (`351.11 MB` / `334.85 Mi
 EN `scianek/gec-roberta-base` MIT `129.16 MB`, DE `proofbird/gector-bert-de` Apache-2.0 `111.67 MB`,
 ES `proofbird/gector-bert-es` CC BY 4.0 `110.28 MB`, `--no-confusion --sci-glossary --l4-sequential`):
 
-| Lang | Suite | LT `6.8` | Fork (`L1+L2`) | Fork (**Full Hybrid w/ L4**) | Delta vs. LT `6.8` | Fork (custom GPU L4) |
+| Lang | Suite | LT `6.8` | Fork (`L1+L2`) | Fork (Commercial-Safe L4) | Delta vs. LT `6.8` | Fork (**Custom EN L4 `w8a32`**) |
 |---|---|---:|---:|---:|---:|---:|
-| **`en`** | `en-spell-500` | `55.60%` | `61.2%` | **`61.3%`** (`33.0 ms` mean) | `+5.7 pp` | `[TBD]` |
-| **`en`** | `jfleg-test` | `33.02%` | `33.5%` | **`35.2%`** (`65.1 ms` mean) | `+2.2 pp` | `[TBD]` |
-| **`de`** | `fm-test` (full, 2,337) | `30.91%` | `32.8%` | **`36.0%`** (`59.5 ms` mean) | `+5.1 pp` | `[TBD]` |
-| **`es`** | `cows-es-full` (4,978) | `22.40%` | `22.4%` | **`24.7%`** (`46.7 ms` mean) | `+2.3 pp` | `[TBD]` |
+| **`en`** | `en-spell-500` | `55.60%` | `61.2%` | `61.3%` (`33.0 ms` mean) | `+5.7 pp` | **`61.3%`** (`+spell-lm`, `277/163`; `60.8%` w/o LM) |
+| **`en`** | `jfleg-test` | `33.02%` | `33.5%` | `35.2%` (`65.1 ms` mean) | `+2.2 pp` | **`38.8%`** (`+5.8 pp` vs LT; **`39.1%`** `+spell-lm`) |
+| **`en`** | `jfleg-dev` | `26.83%` | `26.6%` | `28.7%` | `+1.8 pp` | **`30.4%`** (`+3.6 pp` vs LT, `451/896`) |
+| **`de`** | `fm-test` (full, 2,337) | `30.91%` | `32.8%` | **`36.0%`** (`59.5 ms` mean) | `+5.1 pp` | `[next]` |
+| **`es`** | `cows-es-full` (4,978) | `22.40%` | `22.4%` | **`24.7%`** (`46.7 ms` mean) | `+2.3 pp` | `[planned]` |
 
 *Added L4-only precision on learner corpora: `65.5%` on DE (`+148 TP / +78 FP`) and `70.1%` on ES (`+136 TP / +58 FP`).*
 
@@ -86,7 +87,7 @@ ES `proofbird/gector-bert-es` CC BY 4.0 `110.28 MB`, `--no-confusion --sci-gloss
 | `de_sci_500` (DE, 352) | `208` / `254` | **`132`** / `304` | **`132`** (`-36.5%` vs. `f88ee68`) / `304` | `131` / `212` |
 | `es_sci_500` (ES, 500) | `294` / `350` | `285` / `430` | **`283`** / `428` | `315` / `392` |
 
-*With L4 scientific/proper-name guards (Section 7f, `eval-real`), total alerts drop to `634` on `arxiv-clean`, `225` on `de_sci_500`, and `364` on `es_sci_500`.*
+*With L4 scientific/proper-name guards (Section 7f, `eval-real`), total Full-Hybrid alerts drop to `634` (`142` L4) on `arxiv-clean` with `scianek` — and even lower to **`621` (`129` L4, `12.9%` alert rate, `-23` vs. LT `6.8`)** with `Adcelote/rlt-gec-en-roberta-base-w8a32` — plus `225` on `de_sci_500` and `364` on `es_sci_500`.*
 
 ---
 
@@ -103,7 +104,7 @@ Pure Rust `rten 0.28.0` (Sections 7d–7e of
 | **Mobile ≤ 400 MB (MIT)** | `rb-qhead + rl-4bit` (`tau=0.35`) | `375.03 / 357.66` | `57.80%` (`n=1000`) | — | `424.2 ms` |
 | **Desktop ≤ 500 MB (MIT)** | `rb-qhead + rl` (`tau=0.35`) | `491.48 / 468.71` | `58.23%` (`n=1000`) | `64.48%`\* | `201.7 ms` |
 | **Desktop < 1 GB (MIT)** | `rb + rl + mbl` | `905.67 / 863.71` | `58.65%` (`n=1000`) | `65.12%` | `472.4 ms` |
-| **Custom GPU 5-Large KD** | `gotu-rb-kd5large-154k` *(non-commercial, `w8a32` `0.0/0.60/it3`)* | `~129 / ~123` | **`57.50%`** (`n=4,384`, `P 68.5% / R 35.0%`) | `[TBD]` | `~34–42 ms` |
+| **Custom GPU 5-Large KD** | [`Adcelote/rlt-gec-en-roberta-base-w8a32`](https://huggingface.co/Adcelote/rlt-gec-en-roberta-base-w8a32) *(non-commercial, `w8a32`)* | `~129 / ~123` | **`57.50%`** (`n=4,384`, `0.0/0.60/it3`) | **`65.34%`** (`0.0/0.50/it3`; `64.96%` @ `0.60`) | `~34–42 ms` |
 
 *\* `CoNLL-2014 test` measured at `0.1/0.45` without cascade (`64.48%`).*
 
@@ -117,4 +118,7 @@ Pure Rust `rten 0.28.0` (Sections 7d–7e of
 - **`gotu-rb-kd5large-a09`** (PR #137 5-Large sequential FP32 KD: `gotutiyan` DeBERTa/RoBERTa/XLNet-Large + `scianek` ModernBERT/DeBERTa-v3-Large, `nonfinite_tokens=0`, `mean_topk_mass=0.957`, `alpha=0.90`, `--select-by ema`): `55.55%` (`0.3/0.60/it2`, `P 66.68%`, `R 33.31%`).
 - **`gotu-rb-kd5large-a10`** (same 5-Large FP32 cache, **pure KD `alpha=1.0`**, `--select-by ema`): `55.82%` INT8 (`0.0/0.60/it2`, `25.8 ms/sent`) → `56.35%` `w8a32` (`0.0/0.55/it3`, `33.6 ms/sent`) vs. `56.60%` exact FP32 (`0.0/0.60/it3`, `P 67.86%`, `31.3 ms/sent`).
 - **`gotu-rb-kd5large-v2`** (PR #139 `kd_on_unmappable=True`, 8 epochs, `lr=1e-5`, `edit_kd_weight=2.5`, 2 epochs `w8a32`-matched 8-bit symmetric STE QAT, pure KD `alpha=1.0`, EMA): `55.91%` INT8 (`0.0/0.55/it3`, `32.5 ms/sent`) → `56.94%` `w8a32` (`0.0/0.55/it3`, `TP 2768 / FP 1443 / FN 4693`, `P 65.73%`, `R 37.10%`); `a10 + v2` Model Soup `w8a32`: `56.97%` (`0.0/0.60/it3`, `P 68.08%`).
-- **`gotu-rb-kd5large-154k`** (PR #139 + #141, `146,237` sentences = `WI+LOCNESS + FCE` + `92,301` leak-free `CoEdIT-GEC + C4_200M`, 5-Large FP32 KD `nonfinite_tokens=0`, 6 epochs + 2 epochs `w8a32`-matched 8-bit STE QAT, `edit_kd_weight=1.5`, EMA, `w8a32` `~129 MB` on disk): **`57.50%`** (`0.0/0.60/it3`, `TP 2613 / FP 1202 / FN 4848`, **`P 68.49%`**, **`R 35.02%`**; `0.0/0.55/it3`: `57.37%` at `34.0 ms/sent`) — **`+4.05 pp`** over `scianek` INT8 (`53.45%`), **`+3.00 pp`** over upstream's `54.5%` baseline, and surpassing the `1.7 GB` FP32 `scianek/gec-deberta-v3-large` teacher (`57.36%`) at `13×` smaller disk size.
+- **`gotu-rb-kd5large-154k` ([`Adcelote/rlt-gec-en-roberta-base-w8a32`](https://huggingface.co/Adcelote/rlt-gec-en-roberta-base-w8a32))** (PR #139 + #141, `146,237` sentences = `WI+LOCNESS + FCE` + `92,301` leak-free `CoEdIT-GEC + C4_200M`, 5-Large FP32 KD `nonfinite_tokens=0`, 6 epochs + 2 epochs `w8a32`-matched 8-bit STE QAT, `edit_kd_weight=1.5`, EMA, `w8a32` `~129 MB` on disk):
+  - **`BEA-2019 dev` (`4,384`, ERRANT):** **`57.50%`** (`0.0/0.60/it3`, `TP 2613 / FP 1202 / FN 4848`, `P 68.49%`, `R 35.02%`) — `+4.05 pp` over `scianek` INT8 (`53.45%`), `+3.00 pp` over upstream `54.5%`, ahead of `1.7 GB` FP32 `DeBERTa-v3-Large` (`57.36%`).
+  - **`CoNLL-2014 test` (`1,312`, `m2scorer.py`):** **`65.34%`** (`0.0/0.50/it3`, `P 74.37% / R 43.99%`; `65.31%` @ `0.55`; `64.96%` @ `0.60`, `P 77.43%`) — surpassing our `906 MB` 3-model ensemble (`65.12%`) and `1.6 GB` FP32 `ModernBERT-Large` (`65.33%`) at `7×–12×` smaller disk size.
+  - **Full Hybrid `L1+L2+L4` (2-vCPU VM, `--no-confusion --sci-glossary --l4-sequential`):** `jfleg-test` **`38.8%`** (`+5.8 pp` vs. LT `6.8`; **`39.1%`** with `--spell-lm`), `jfleg-dev` **`30.4%`** (`+3.6 pp` vs. LT), `en-spell-500` **`61.3%`** (`+spell-lm`, `+5.7 pp` vs. LT), and `arxiv-clean` **`621`** total alerts (`129` L4 = `12.9%`, fewer FPs than both `scianek` `634` and LT `6.8` `644`).
