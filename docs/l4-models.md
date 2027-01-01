@@ -13,7 +13,7 @@ dropped into `resources/<lang>/l4/` (or passed explicitly via `CheckerBuilder::l
 | **Commercial-Safe Default (`scianek/gec-roberta-base`)** | `en` | **MIT** | `129.16 MB` (`123.18 MiB`) | `53.45%` INT8 | Safe for commercial apps; build via `pipeline/` |
 | **Commercial-Safe DE (`proofbird/gector-bert-de`)** | `de` | **Apache-2.0** | `111.67 MB` (`106.50 MiB`) | `36.0%` `fm-test` Hybrid (`+5.1 pp` vs LT 6.8) | Proofbird layout (`config.json`) |
 | **Commercial-Safe ES (`proofbird/gector-bert-es`)** | `es` | **CC BY 4.0** | `110.28 MB` (`105.17 MiB`) | `24.7%` `cows-es-full` Hybrid (`+2.3 pp` vs LT 6.8) | Proofbird layout (`config.json`) |
-| **High-Accuracy Research ([`Adcelote/rlt-gec-en-roberta-base-w8a32`](https://huggingface.co/Adcelote/rlt-gec-en-roberta-base-w8a32))** | `en` | **Non-commercial research**\* | `~129 MB` (`~123 MiB`) | **`57.50%`** (`P 68.49% / R 35.02%`) | Prebuilt 5-file `w8a32` bundle w/ calibrated `meta.json` (`34–42 ms/sent`) |
+| **High-Accuracy Research ([`Adcelote/rlt-gec-en-roberta-base-w8a32`](https://huggingface.co/Adcelote/rlt-gec-en-roberta-base-w8a32))** | `en` | **Non-commercial research**\* | `~129 MB` (`~123 MiB`) | **`57.50%`** BEA-19 / **`65.34%`** CoNLL-14 | `jfleg-test` Hybrid **`38.8%`** (`39.1%` `+spell-lm`); `arxiv-clean` `12.9%` L4 FPs |
 
 *\* [`Adcelote/rlt-gec-en-roberta-base-w8a32`](https://huggingface.co/Adcelote/rlt-gec-en-roberta-base-w8a32)
 (`gotu-rb-kd5large-154k`) is distilled from `gotutiyan/gector-*-5k` on `WI+LOCNESS`, `FCE v2.1`,

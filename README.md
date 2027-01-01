@@ -87,21 +87,21 @@ scientific-prose alerts, and training logs live in
   envelope shrink shared `L1+L2` core artifacts to **`21.76 MB`** (`24.99 MB` including new Spanish
   `es/spell.rkyv` + `es/synth.rkyv`; `34.99 MB` across all 22 artifacts including `spell-lm` &
   `confusion`), with `120–252 MiB` cold-start peak RSS vs. `327–852 MiB` for LanguageTool `6.8` JVM.
-- **Full hybrid GEC (`L1+L2` + commercial-safe trilingual L4, `351.11 MB` EN+DE+ES vs. LT `6.8`):**
+- **Full hybrid GEC (`L1+L2` + L4 vs. LT `6.8`):**
 
-| Lang | Suite | LT `6.8` | Fork (`L1+L2`) | Fork (**Full Hybrid w/ L4**) | Delta vs. LT `6.8` |
+| Lang | Suite | LT `6.8` | Fork (`L1+L2`) | Fork (Commercial-Safe L4) | Fork (**Custom EN L4 `w8a32`**) |
 |---|---|---:|---:|---:|---:|
-| **`en`** | `en-spell-500` | `55.60%` | `61.2%` | **`61.3%`** (`33.0 ms` mean) | `+5.7 pp` |
-| **`en`** | `jfleg-test` | `33.02%` | `33.5%` | **`35.2%`** (`65.1 ms` mean) | `+2.2 pp` |
-| **`de`** | `fm-test` (2,337) | `30.91%` | `32.8%` | **`36.0%`** (`59.5 ms` mean) | `+5.1 pp` |
-| **`es`** | `cows-es-full` (4,978) | `22.40%` | `22.4%` | **`24.7%`** (`46.7 ms` mean) | `+2.3 pp` |
+| **`en`** | `en-spell-500` | `55.60%` | `61.2%` | `61.3%` (`+5.7 pp`) | **`61.3%`** (`+spell-lm`, `+5.7 pp`) |
+| **`en`** | `jfleg-test` | `33.02%` | `33.5%` | `35.2%` (`+2.2 pp`) | **`38.8%`** (`+5.8 pp`; **`39.1%`** `+spell-lm`) |
+| **`de`** | `fm-test` (2,337) | `30.91%` | `32.8%` | **`36.0%`** (`+5.1 pp`) | `[next]` |
+| **`es`** | `cows-es-full` (4,978) | `22.40%` | `22.4%` | **`24.7%`** (`+2.3 pp`) | `[planned]` |
 
 - **Neural L4 size budgets (pure-Rust `rten 0.28.0`, `BEA-2019 dev` ERRANT & `CoNLL-2014 test`):**
 
 | Tier | Bundle | Size (MB / MiB) | `BEA-2019 dev` | `CoNLL-2014 test` | Mean Latency |
 |---|---|---:|---:|---:|---:|
 | **Mobile ≤ 250 MB (MIT)** | `rb-qhead` (`scianek` INT8) | `129.16 / 123.18` | `53.45%` (`n=4,384`) / `56.23%` (`n=1,000`) | — | `66.4 ms` |
-| **Mobile ≤ 250 MB (KD, non-comm.)** | [`Adcelote/rlt-gec-en-roberta-base-w8a32`](https://huggingface.co/Adcelote/rlt-gec-en-roberta-base-w8a32) (`146k` KD + QAT) | `~129 / ~123` | **`57.50%`** (`n=4,384`, `P 68.5% / R 35.0%`) | `[TBD]` | `~34–42 ms` |
+| **Mobile ≤ 250 MB (KD, non-comm.)** | [`Adcelote/rlt-gec-en-roberta-base-w8a32`](https://huggingface.co/Adcelote/rlt-gec-en-roberta-base-w8a32) (`146k` KD + QAT) | `~129 / ~123` | **`57.50%`** (`n=4,384`, `P 68.5% / R 35.0%`) | **`65.34%`** (`64.96%` @ `0.60`) | `~34–42 ms` |
 | **Desktop ≤ 500 MB (MIT)** | `rb-qhead + rl` cascade (`tau=0.35`) | `491.48 / 468.71` | `58.23%` (`n=1,000`) | `64.48%` | `201.7 ms` |
 | **Desktop < 1 GB (MIT)** | `rb + rl + mbl` ensemble | `905.67 / 863.71` | `58.65%` (`n=1,000`) | `65.12%` | `472.4 ms` |
 
