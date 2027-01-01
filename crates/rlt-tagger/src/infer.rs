@@ -30,6 +30,33 @@ pub struct Meta {
     /// models; `false` for Proofbird BERT/WordPiece models where `[CLS]` stands for `$START`).
     #[serde(default = "default_true")]
     pub prepend_start: bool,
+    /// Optional model-calibrated `keep_confidence` override (falls back to `TaggerConfig::default()`).
+    #[serde(default)]
+    pub keep_confidence: Option<f32>,
+    /// Optional model-calibrated `min_error_probability` override.
+    #[serde(default)]
+    pub min_error_probability: Option<f32>,
+    /// Optional model-calibrated `max_iterations` override.
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
+}
+
+impl Meta {
+    /// Build a [`TaggerConfig`] applying any calibrated thresholds embedded in `meta.json`.
+    #[must_use]
+    pub fn tagger_config(&self) -> TaggerConfig {
+        let mut cfg = TaggerConfig::default();
+        if let Some(v) = self.keep_confidence {
+            cfg.keep_confidence = v;
+        }
+        if let Some(v) = self.min_error_probability {
+            cfg.min_error_probability = v;
+        }
+        if let Some(v) = self.max_iterations {
+            cfg.max_iterations = v;
+        }
+        cfg
+    }
 }
 
 fn default_start_token() -> String {
@@ -760,11 +787,12 @@ impl Tagger<RtenTagSource> {
         let tokenizer = Tokenizer::from_bytes(tokenizer_json).map_err(backend)?;
         let labels: Vec<String> = serde_json::from_slice(labels_json)?;
         let meta: Meta = serde_json::from_slice(meta_json)?;
+        let config = meta.tagger_config();
         let verb_dict = VerbDict::parse(&String::from_utf8_lossy(verb_dict));
         Ok(Tagger::new(
             RtenTagSource::new(model, tokenizer, meta),
             Labels::new(labels),
-            TaggerConfig::default(),
+            config,
         )
         .with_verb_dict(verb_dict))
     }
@@ -887,6 +915,9 @@ fn parse_proofbird_config(
         detect_incorrect_index,
         start_token: default_start_token(),
         prepend_start: false,
+        keep_confidence: None,
+        min_error_probability: None,
+        max_iterations: None,
     };
     let tagger_cfg = TaggerConfig {
         keep_confidence: defaults.keep_confidence.unwrap_or(0.0),
@@ -963,5 +994,35 @@ mod tests {
                 "expected {expect_substr:?} in diagnostics for {path}: {diags:?}"
             );
         }
+    }
+
+    #[test]
+    fn meta_tagger_config_defaults_and_overrides() {
+        let legacy: Meta = serde_json::from_str(
+            r#"{"keep_label_index": 0, "detect_incorrect_index": 1}"#,
+        )
+        .expect("parse legacy meta.json");
+        let def = TaggerConfig::default();
+        assert_eq!(legacy.tagger_config().keep_confidence, def.keep_confidence);
+        assert_eq!(
+            legacy.tagger_config().min_error_probability,
+            def.min_error_probability
+        );
+        assert_eq!(legacy.tagger_config().max_iterations, def.max_iterations);
+
+        let calibrated: Meta = serde_json::from_str(
+            r#"{
+                "keep_label_index": 0,
+                "detect_incorrect_index": 1,
+                "keep_confidence": 0.0,
+                "min_error_probability": 0.60,
+                "max_iterations": 3
+            }"#,
+        )
+        .expect("parse calibrated meta.json");
+        let cfg = calibrated.tagger_config();
+        assert!((cfg.keep_confidence - 0.0).abs() < 1e-6);
+        assert!((cfg.min_error_probability - 0.60).abs() < 1e-6);
+        assert_eq!(cfg.max_iterations, 3);
     }
 }
