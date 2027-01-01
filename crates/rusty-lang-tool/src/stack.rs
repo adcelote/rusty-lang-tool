@@ -33,12 +33,26 @@ pub struct LanguageBytes {
     pub spell: Vec<u8>,
 }
 
-type Stack = Checker<WithConfusion<Composite<NativeEngine, IrMatcher>>>;
+type BaseStack = Checker<WithConfusion<Composite<NativeEngine, IrMatcher>>>;
+
+#[cfg(feature = "l4")]
+type L4Stack = Checker<
+    rlt_core::WithGrammar<
+        WithConfusion<Composite<NativeEngine, IrMatcher>>,
+        rlt_tagger::Tagger<rlt_tagger::RtenTagSource>,
+    >,
+>;
+
+enum StackKind {
+    Base(Box<BaseStack>),
+    #[cfg(feature = "l4")]
+    WithL4(Box<L4Stack>),
+}
 
 /// A built language: the full cascade, ready to check text. `Send + Sync`, so one instance can
 /// serve checks from several threads.
 pub(crate) struct LanguageChecker {
-    stack: Stack,
+    stack: StackKind,
 }
 
 fn invalid(code: &str, what: &str, err: impl std::fmt::Display) -> Error {
@@ -74,6 +88,7 @@ impl LanguageChecker {
         code: &str,
         bytes: &LanguageBytes,
         clock: Option<&Arc<dyn Clock>>,
+        #[cfg(feature = "l4")] l4_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
         let cfg = config(code)?;
         let mut engine = NativeEngine::from_bytes(cfg, &bytes.segment_srx, &bytes.tagger)
@@ -135,18 +150,35 @@ impl LanguageChecker {
             };
             Ok((engine, matcher, confusion))
         })?;
-        Ok(Self {
-            stack: Checker::with_spell(
-                WithConfusion::new(Composite::new(engine, matcher), confusion),
+        let confused = WithConfusion::new(Composite::new(engine, matcher), confusion);
+        #[cfg(feature = "l4")]
+        if let Some(dir) = l4_dir {
+            let tagger = rlt_tagger::Tagger::from_dir(dir)
+                .map_err(|e| invalid(code, "the L4 neural tagger", e))?;
+            let stack = Checker::with_spell(
+                rlt_core::WithGrammar::new(confused, tagger),
                 cfg.spell.alphabet,
                 cfg.spell.message,
             )
-            .with_spell_priority(cfg.spell_priority()),
+            .with_spell_priority(cfg.spell_priority());
+            return Ok(Self {
+                stack: StackKind::WithL4(Box::new(stack)),
+            });
+        }
+        Ok(Self {
+            stack: StackKind::Base(Box::new(
+                Checker::with_spell(confused, cfg.spell.alphabet, cfg.spell.message)
+                    .with_spell_priority(cfg.spell_priority()),
+            )),
         })
     }
 
     pub(crate) fn check(&self, text: &str) -> Vec<rlt_core::Diagnostic> {
-        self.stack.check(text)
+        match &self.stack {
+            StackKind::Base(s) => s.check(text),
+            #[cfg(feature = "l4")]
+            StackKind::WithL4(s) => s.check(text),
+        }
     }
 }
 

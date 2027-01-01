@@ -14,11 +14,14 @@ categories = ["text-processing"]
 default = ["http"]
 # Download artifacts from http(s) sources (ureq, rustls). Without it only directory sources work.
 http = ["dep:ureq"]
+# Enable optional L4 neural GECToR tagger (`rlt-tagger` / pure-Rust `rten`).
+l4 = ["dep:rlt-tagger"]
 
 [dependencies]
 rlt-core.workspace = true
 rlt-native.workspace = true
 rlt-lang.workspace = true
+rlt-tagger = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -1,5 +1,7 @@
 //! [`Checker`]: load languages and check text.
 
+#[cfg(feature = "l4")]
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -35,6 +37,8 @@ pub struct CheckerBuilder {
     events: Option<EventSink>,
     clock: Option<Arc<dyn Clock>>,
     backoff: fn(u32) -> std::time::Duration,
+    #[cfg(feature = "l4")]
+    l4_dirs: BTreeMap<String, PathBuf>,
 }
 
 /// Defaults shared by both ways of building a checker.
@@ -55,6 +59,8 @@ impl Default for CheckerBuilder {
             events: None,
             clock: None,
             backoff: default_backoff,
+            #[cfg(feature = "l4")]
+            l4_dirs: BTreeMap::new(),
         }
     }
 }
@@ -144,6 +150,14 @@ impl CheckerBuilder {
         self
     }
 
+    /// Attach a local L4 neural GECToR bundle directory (`model.int8.onnx`, `tokenizer.json`,
+    /// `labels.json`/`meta.json` or Proofbird `config.json`) for `lang`.
+    #[cfg(feature = "l4")]
+    pub fn l4_dir(mut self, lang: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
+        self.l4_dirs.insert(lang.into(), dir.into());
+        self
+    }
+
     /// Validate the options and read the manifest.
     ///
     /// # Errors
@@ -175,13 +189,18 @@ impl CheckerBuilder {
             events: events.clone(),
             backoff: self.backoff,
         };
-        let checker = Checker::new(
+        #[allow(unused_mut)]
+        let mut checker = Checker::new(
             Provider::Store(store),
             languages,
             self.max_live,
             self.max_text_len,
             events,
         );
+        #[cfg(feature = "l4")]
+        {
+            checker.l4_dirs = self.l4_dirs;
+        }
         Ok(match self.clock {
             Some(clock) => checker.with_clock(clock),
             None => checker,
@@ -386,6 +405,9 @@ pub struct Checker {
     current: Mutex<Option<CancelToken>>,
     /// Today's date for the date rules; `None`: the matcher's default (the system clock).
     clock: Option<Arc<dyn Clock>>,
+    /// Per-language optional L4 neural GECToR bundle directories.
+    #[cfg(feature = "l4")]
+    l4_dirs: BTreeMap<String, PathBuf>,
 }
 
 impl Checker {
@@ -437,6 +459,8 @@ impl Checker {
             active: RwLock::new(None),
             current: Mutex::new(None),
             clock: None,
+            #[cfg(feature = "l4")]
+            l4_dirs: BTreeMap::new(),
         }
     }
 
@@ -445,6 +469,15 @@ impl Checker {
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    /// Attach a local L4 neural GECToR bundle directory for `lang` (for a checker from
+    /// [`from_resources`](Self::from_resources) or [`Checker::builder`]).
+    #[cfg(feature = "l4")]
+    #[must_use]
+    pub fn with_l4_dir(mut self, lang: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
+        self.l4_dirs.insert(lang.into(), dir.into());
         self
     }
 
@@ -553,7 +586,23 @@ impl Checker {
     ) -> Result<LanguageChecker> {
         let bytes = self.provider.bytes(code, cancel, progress)?;
         cancel.check()?;
-        LanguageChecker::build(code, &bytes, self.clock.as_ref())
+        #[cfg(feature = "l4")]
+        let auto_l4 = match &self.provider {
+            Provider::Resources(dir) => {
+                let candidate = dir.join(code).join("l4");
+                candidate.join("model.int8.onnx").is_file().then_some(candidate)
+            }
+            Provider::Store(_) => None,
+        };
+        #[cfg(feature = "l4")]
+        let l4_dir = self.l4_dirs.get(code).map(PathBuf::as_path).or(auto_l4.as_deref());
+        LanguageChecker::build(
+            code,
+            &bytes,
+            self.clock.as_ref(),
+            #[cfg(feature = "l4")]
+            l4_dir,
+        )
     }
 
     fn activate(&self, entry: (String, Arc<LanguageChecker>)) {

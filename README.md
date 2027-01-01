@@ -105,6 +105,10 @@ scientific-prose alerts, and training logs live in
 | **Desktop ≤ 500 MB (MIT)** | `rb-qhead + rl` cascade (`tau=0.35`) | `491.48 / 468.71` | `58.23%` (`n=1,000`) | `64.48%` | `201.7 ms` |
 | **Desktop < 1 GB (MIT)** | `rb + rl + mbl` ensemble | `905.67 / 863.71` | `58.65%` (`n=1,000`) | `65.12%` | `472.4 ms` |
 
+See **[`docs/l4-models.md`](docs/l4-models.md)** for the full L4 model options catalog
+(**commercial-safe MIT/Apache-2.0/CC-BY-4.0** vs. **non-commercial high-accuracy `~129 MB` `w8a32`**),
+calibrated `meta.json` defaults, and Rust (`features = ["l4"]`) / CLI / WASM integration snippets.
+
 ---
 
 ## Acknowledgements
